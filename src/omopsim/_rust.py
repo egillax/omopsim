@@ -28,6 +28,36 @@ def validate_spec_json(spec_json: str) -> str:
     return cast(str, native().validate_spec_json(spec_json))
 
 
+def canonical_spec_and_sha256(spec_json: str) -> tuple[str, str]:
+    """Validate and return ``(canonical_json, sha256_hex)`` computed in Rust."""
+    return cast(tuple[str, str], native().canonical_spec_and_sha256(spec_json))
+
+
+def compute_bio_spec_sha256(spec_json: str, vocab_dir: str | None = None) -> str:
+    """Compute the Layer-1 biological-only SHA-256 digest in Rust."""
+    return cast(str, native().compute_bio_spec_sha256(spec_json, vocab_dir))
+
+
+def site_preset_json(name: str, cdm_source_name: str | None = None) -> str:
+    """Return the canonical JSON for a built-in Rust ``SiteProfileSpec`` preset."""
+    return cast(str, native().site_preset_json(name, cdm_source_name))
+
+
+def core_vocab_sha256() -> str:
+    """Return the content SHA-256 digest across all bundled Tier-0 core vocabulary Parquets."""
+    return cast(str, native().core_vocab_sha256())
+
+
+def athena_vocab_sha256(vocab_dir: str) -> str:
+    """Return the content SHA-256 digest for a compiled Tier-1 Athena Parquet directory."""
+    return cast(str, native().athena_vocab_sha256(vocab_dir))
+
+
+def write_core_vocab_parquet(cdm_dir: str, *, is_v55: bool) -> None:
+    """Write embedded Tier-0 vocabulary Parquet tables from Rust directly into ``cdm_dir``."""
+    native().write_core_vocab_parquet(cdm_dir, is_v55)
+
+
 def generate_parquet(
     spec_json: str,
     spec_sha256: str,

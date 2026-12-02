@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from omopsim import _rust
 from omopsim._errors import SpecificationError, VocabularyError
 from omopsim.vocab._athena import CompiledAthenaSummary, compile_athena
 
@@ -62,9 +63,34 @@ class Vocab:
             raise SpecificationError("Vocab.athena() requires a non-empty path")
         return cls(tier="athena", path=Path(path))
 
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> Vocab:
+        """Reconstruct a validated ``Vocab`` from a spec or config dictionary."""
+        tier = str(data.get("tier", "core"))
+        if tier == "core":
+            return cls.core()
+        if tier == "athena":
+            raw_path = data.get("path")
+            if raw_path is None or not str(raw_path).strip():
+                raise SpecificationError("vocab.tier='athena' requires a non-empty 'path'")
+            return cls.athena(str(raw_path))
+        raise SpecificationError(f"Unknown Vocab tier {tier!r}; expected 'core' or 'athena'")
+
+    def content_sha256(self) -> str | None:
+        """Return a content-based SHA-256 digest of this vocabulary's Parquet indices."""
+        if self.tier == "core":
+            return _rust.core_vocab_sha256()
+        if self.path is None or not self.path.is_dir():
+            return None
+        try:
+            return _rust.athena_vocab_sha256(str(self.path))
+        except ValueError:
+            return None
+
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``VocabSpec`` dictionary."""
         return {
             "tier": self.tier,
             "path": None if self.path is None else str(self.path),
+            "content_sha256": self.content_sha256(),
         }

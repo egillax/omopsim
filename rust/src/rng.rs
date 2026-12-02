@@ -35,6 +35,41 @@ impl StreamDomain {
     }
 }
 
+/// Feature-level substream tags for `dgp_version >= 2`.
+///
+/// Keying each Layer-1 and Layer-2 subsystem onto its own independent `SplitMix64 -> PCG64`
+/// substream ensures that enabling or modifying one feature (e.g. negative controls, background
+/// cloud size, misclassification, SCCS, or drug-utilization modules) NEVER reshuffles RNG draws
+/// in unrelated subsystems.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum FeatureTag {
+    BioDemographics = 0x1001_524E_475F_4445,
+    BioChronic = 0x1002_524E_475F_4348,
+    BioTreatments = 0x1003_524E_475F_5458,
+    BioAcute = 0x1004_524E_475F_4143,
+    BioNegativeControls = 0x1005_524E_475F_4E43,
+    BioBackground = 0x1006_524E_475F_4247,
+    BioBackgroundDrugs = 0x100B_524E_475F_4244,
+    BioMortality = 0x1007_524E_475F_4D54,
+    BioLabs = 0x1008_524E_475F_4C42,
+    BioRecognition = 0x1009_524E_475F_5243,
+    BioSccs = 0x100A_524E_475F_5343,
+    SiteObsPeriods = 0x2001_524E_475F_4F50,
+    SiteDeath = 0x2002_524E_475F_4454,
+    SiteConditions = 0x2003_524E_475F_434E,
+    SiteNegativeControlConditions = 0x2004_524E_475F_4E43,
+    SiteBackgroundConditions = 0x2005_524E_475F_4247,
+    SiteTreatments = 0x2006_524E_475F_5458,
+    SiteBackgroundTreatments = 0x2007_524E_475F_4254,
+    SiteWellness = 0x2008_524E_475F_574C,
+    SiteAgnielMnar = 0x2009_524E_475F_4D4E,
+    SiteLabs = 0x200A_524E_475F_4C42,
+    SiteMisclassification = 0x200B_524E_475F_4D43,
+    SiteDus = 0x200C_524E_475F_4455,
+    SiteInpatient = 0x200D_524E_475F_4950,
+}
+
 /// SplitMix64 mixing generator used solely for deterministic key expansion.
 #[derive(Clone, Copy, Debug)]
 struct SplitMix64 {
@@ -76,6 +111,25 @@ impl Pcg64 {
             seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
                 ^ person_id.wrapping_mul(0x94D0_49BB_1331_11EB)
                 ^ (domain as u64),
+        );
+        let init_state = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+        let init_seq = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+        Self::from_seed_and_seq(init_state, init_seq)
+    }
+
+    /// Derive a deterministic per-person, per-domain, per-feature substream (`dgp_version >= 2`).
+    #[inline]
+    pub fn for_person_feature(
+        seed: u64,
+        person_id: u64,
+        domain: StreamDomain,
+        tag: FeatureTag,
+    ) -> Self {
+        let mut sm = SplitMix64::new(
+            seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
+                ^ person_id.wrapping_mul(0x94D0_49BB_1331_11EB)
+                ^ (domain as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ (tag as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         );
         let init_state = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
         let init_seq = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());

@@ -22,7 +22,7 @@ use crate::hazards::{
     DEATH_SPIKE_SEPSIS, DEATH_SPIKE_SEPSIS_DAYS, DEATH_SPIKE_STROKE, DEATH_SPIKE_STROKE_DAYS,
     GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS, OA_NSAID_INIT_ANNUAL_RATE,
 };
-use crate::rng::{provider_iv_normal, Pcg64};
+use crate::rng::{provider_iv_normal, FeatureTag, Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 
 pub const BG_COND_BASE_ID: i32 = 2_000_001_000;
@@ -314,6 +314,12 @@ pub fn simulate_latent_person(
     bg_cloud_size: usize,
     rng: &mut Pcg64,
 ) -> LatentPerson {
+    let rebind_bio = |r: &mut Pcg64, tag: FeatureTag| {
+        if spec.dgp_version >= 2 {
+            *r = Pcg64::for_person_feature(spec.seed, person_id as u64, StreamDomain::Biology, tag);
+        }
+    };
+    rebind_bio(rng, FeatureTag::BioDemographics);
     // -----------------------------------------------------------------------
     // Stage 1: Baseline demographics, 5-factor Gaussian copula, & independent IVs
     // -----------------------------------------------------------------------
@@ -424,6 +430,7 @@ pub fn simulate_latent_person(
     // -----------------------------------------------------------------------
     // Stage 2: Upstream Chronic Diseases (strictly forward-in-time piecewise hazards)
     // -----------------------------------------------------------------------
+    rebind_bio(rng, FeatureTag::BioChronic);
     let htn_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         htn_annual_rate(u, age, spec)
     });
@@ -625,6 +632,7 @@ pub fn simulate_latent_person(
     // -----------------------------------------------------------------------
     // Stage 3: Treatments (strictly after onset, exact P(A = a_i | X_i) propensities)
     // -----------------------------------------------------------------------
+    rebind_bio(rng, FeatureTag::BioTreatments);
     if let Some(d) = htn_day {
         let tx_start = d + 7;
         if tx_start <= cal_end {
@@ -962,6 +970,7 @@ pub fn simulate_latent_person(
     // -----------------------------------------------------------------------
     // Stage 4: Acute Clinical Outcomes & Exact-Null Negative Controls (strictly causal!)
     // -----------------------------------------------------------------------
+    rebind_bio(rng, FeatureTag::BioAcute);
     // 4a. Acute Myocardial Infarction (age >= 25, elevated strictly after CAD/HTN/T2DM)
     let mut ami_cuts = Vec::with_capacity(3);
     if let Some(d) = cad_day {
@@ -1221,6 +1230,7 @@ pub fn simulate_latent_person(
     }
 
     // 4f. Exact-Null Negative Control Outcomes (HR == 1.00 wrt every drug, confounded by u_unobs)
+    rebind_bio(rng, FeatureTag::BioNegativeControls);
     let n_nc = spec
         .clinical
         .negative_control_count
@@ -1251,6 +1261,7 @@ pub fn simulate_latent_person(
     }
 
     // 4g. Zipf Background Condition Cloud (dynamic size lifted for Athena) & Background Drugs
+    rebind_bio(rng, FeatureTag::BioBackground);
     if bg_cloud_size > 0 && cal_end_excl > cal_start {
         let mut bg_intervals = Vec::with_capacity(nc_pts.len());
         for win in nc_pts.windows(2) {
@@ -1276,6 +1287,7 @@ pub fn simulate_latent_person(
         }
     }
 
+    rebind_bio(rng, FeatureTag::BioBackgroundDrugs);
     let bg_scale = (0.20 * age_std_start + 0.25 * care_seeking).exp();
     for (idx, &bg_drug) in BACKGROUND_DRUGS.iter().enumerate() {
         let rate = (0.025 / ((idx as f64) + 1.2)) * bg_scale;
@@ -1305,6 +1317,7 @@ pub fn simulate_latent_person(
     // Stage 5: Competing Piecewise-Gompertz Mortality over `[cal_start + 1, cal_end_excl)`
     // (Everyone is alive at baseline `cal_start`; death occurs strictly in `[cal_start + 1, cal_end]`)
     // -----------------------------------------------------------------------
+    rebind_bio(rng, FeatureTag::BioMortality);
     let base_death_eta = death_linear_predictor(u, u_unobs, spec);
     let mut death_mods = Vec::with_capacity(10);
     if let Some(d) = chf_day {

@@ -182,6 +182,28 @@ class OracleHandle:
             raise SpecificationError(f"oracle_metadata.parquet in {self.path} is empty or invalid")
         return str(meta.column("spec_json").to_pylist()[0])
 
+    def dgp_version(self) -> int:
+        """Return the DGP version recorded in ``oracle_metadata`` (defaults to ``1`` on v0.1)."""
+        meta = pq.read_table(self.path / "oracle_metadata.parquet")
+        if meta.num_rows == 0 or "dgp_version" not in meta.column_names:
+            return 1
+        val = meta.column("dgp_version").to_pylist()[0]
+        return 1 if val is None else int(val)
+
+    def bio_spec_sha256(self) -> str | None:
+        """Return the Layer-1 biological-only SHA-256 recorded in ``oracle_metadata``."""
+        meta = pq.read_table(self.path / "oracle_metadata.parquet")
+        if meta.num_rows == 0 or "bio_spec_sha256" not in meta.column_names:
+            return None
+        return str(meta.column("bio_spec_sha256").to_pylist()[0])
+
+    def vocab_content_sha256(self) -> str | None:
+        """Return the vocabulary content SHA-256 recorded in ``oracle_metadata``."""
+        meta = pq.read_table(self.path / "oracle_metadata.parquet")
+        if meta.num_rows == 0 or "vocab_content_sha256" not in meta.column_names:
+            return None
+        return str(meta.column("vocab_content_sha256").to_pylist()[0])
+
     def person_table(self) -> pa.Table:
         """Read ``oracle_person.parquet`` as a PyArrow table."""
         return pq.read_table(self.path / "oracle_person.parquet")

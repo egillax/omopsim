@@ -214,7 +214,7 @@ pub fn death_linear_predictor(u: [f64; 5], u_unobs: f64, spec: &SimulationSpec) 
         + 0.20 * u[3]
         + 0.42 * u[4]
         + 0.25 * spec.clinical.unmeasured_confounding * u_unobs
-        + spec.site.baseline_hazard_multiplier.ln()
+        + spec.effective_baseline_hazard_multiplier().ln()
 }
 
 /// Instantaneous Gompertz mortality hazard (per year) at age `age_years`.
@@ -564,7 +564,7 @@ pub fn gi_bleed_annual_rate(
         }
         + if on_ppi { GI_BLEED_PPI_LOG_HR } else { 0.0 }
         + 0.65 * gamma_u * u_unobs
-        + spec.site.baseline_hazard_multiplier.ln();
+        + spec.effective_baseline_hazard_multiplier().ln();
     let celecoxib_log_hr = gi_hr_ov.unwrap_or(-0.35);
     let drug_effect = match nsaid_arm {
         NsaidArm::None => 0.0,
@@ -613,7 +613,7 @@ pub fn stroke_annual_rate(
         + if has_htn { 0.35 } else { 0.0 }
         + drug_log_hr
         + 0.40 * gamma_u * u_unobs
-        + spec.site.baseline_hazard_multiplier.ln();
+        + spec.effective_baseline_hazard_multiplier().ln();
     0.0040 * afib_mult * eta.exp()
 }
 
@@ -637,7 +637,7 @@ pub fn ami_annual_rate(
         + if has_cad { 0.80 } else { 0.0 }
         + if has_htn { 0.30 } else { 0.0 }
         + if has_t2dm { 0.35 } else { 0.0 }
-        + spec.site.baseline_hazard_multiplier.ln();
+        + spec.effective_baseline_hazard_multiplier().ln();
     0.0040 * cm_mult * eta.exp()
 }
 

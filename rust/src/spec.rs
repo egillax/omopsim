@@ -7,20 +7,33 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::parse_iso_date;
 
 pub const SPEC_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_DGP_VERSION: u32 = 2;
 pub const MAX_POPULATION_N: usize = 100_000_000;
 pub const MAX_CHUNK_SIZE: usize = 10_000_000;
+
+fn default_dgp_version_legacy() -> u32 {
+    1
+}
 
 fn default_cdm_version() -> String {
     "5.4".to_string()
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SimulationSpec {
     pub schema_version: u32,
+    #[serde(default = "default_dgp_version_legacy")]
+    pub dgp_version: u32,
     #[serde(default = "default_cdm_version")]
     pub cdm_version: String,
     pub seed: u64,
     pub chunk_size: usize,
+    #[serde(default)]
+    pub allow_int64_keys: bool,
     pub population: PopulationSpec,
     pub clinical: ClinicalSpec,
     pub site: SiteProfileSpec,
@@ -36,6 +49,8 @@ pub struct PopulationSpec {
     pub female_fraction: f64,
     pub deprivation_std: f64,
     pub age_shift_years: f64,
+    #[serde(default)]
+    pub person_id_offset: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,10 +67,12 @@ pub struct ClinicalSpec {
     pub unmeasured_confounding: f64,
     pub negative_control_count: usize,
     pub background_cloud_size: usize,
+    #[serde(default = "default_one")]
+    pub baseline_hazard_multiplier: f64,
     pub overrides: Vec<PathwayOverrideSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct EtlQuirksSpec {
     pub drop_unit_concept_id: bool,
     pub drop_reference_ranges: bool,
@@ -75,6 +92,7 @@ pub struct SiteProfileSpec {
     pub outpatient_death_capture: f64,
     pub discharge_coding_lag_days: f64,
     pub ltfu_frailty_slope: f64,
+    #[serde(default = "default_one")]
     pub baseline_hazard_multiplier: f64,
     pub quirks: EtlQuirksSpec,
 }
@@ -83,6 +101,8 @@ pub struct SiteProfileSpec {
 pub struct VocabSpec {
     pub tier: String,
     pub path: Option<String>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
 }
 
 impl SimulationSpec {
@@ -100,12 +120,30 @@ impl SimulationSpec {
         self.cdm_version == "5.5"
     }
 
+    /// Resolve the effective Layer-1 baseline hazard multiplier, preferring
+    /// `clinical.baseline_hazard_multiplier` while preserving v0.1 backwards compatibility
+    /// with the deprecated `site.baseline_hazard_multiplier` field.
+    #[inline]
+    pub fn effective_baseline_hazard_multiplier(&self) -> f64 {
+        if (self.clinical.baseline_hazard_multiplier - 1.0).abs() > 1e-12 {
+            self.clinical.baseline_hazard_multiplier
+        } else {
+            self.site.baseline_hazard_multiplier
+        }
+    }
+
     /// Enforce structural invariants before simulation begins.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SPEC_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported schema_version {} (expected {})",
                 self.schema_version, SPEC_SCHEMA_VERSION
+            ));
+        }
+        if !matches!(self.dgp_version, 1 | 2) {
+            return Err(format!(
+                "unsupported dgp_version {} (expected 1 or 2)",
+                self.dgp_version
             ));
         }
         if !matches!(self.cdm_version.as_str(), "5.4" | "5.5") {
@@ -124,6 +162,27 @@ impl SimulationSpec {
             return Err(format!(
                 "population.n must be in 1..={MAX_POPULATION_N}, got {}",
                 self.population.n
+            ));
+        }
+        if self.population.person_id_offset < 0 {
+            return Err(format!(
+                "population.person_id_offset must be >= 0, got {}",
+                self.population.person_id_offset
+            ));
+        }
+        let max_pid = self
+            .population
+            .person_id_offset
+            .checked_add(self.population.n as i64)
+            .ok_or_else(|| "population.person_id_offset + n overflows i64".to_string())?;
+        if !self.allow_int64_keys && max_pid > i64::from(i32::MAX) {
+            return Err(format!(
+                "person_id_offset ({}) + population.n ({}) = {} exceeds int32 limit ({}); \
+                 pass allow_int64_keys=true to opt into 64-bit keys",
+                self.population.person_id_offset,
+                self.population.n,
+                max_pid,
+                i32::MAX
             ));
         }
         let cal_start = parse_iso_date(&self.population.calendar_start)?;
@@ -175,6 +234,14 @@ impl SimulationSpec {
         {
             return Err(
                 "clinical.unmeasured_confounding must be finite and in [0.0, 15.0]".to_string(),
+            );
+        }
+        if !self.clinical.baseline_hazard_multiplier.is_finite()
+            || self.clinical.baseline_hazard_multiplier <= 0.0
+            || self.clinical.baseline_hazard_multiplier > 100.0
+        {
+            return Err(
+                "clinical.baseline_hazard_multiplier must be finite and in (0.0, 100.0]".to_string(),
             );
         }
         let mut seen_pathways: HashSet<&str> = HashSet::new();
@@ -288,6 +355,17 @@ impl SimulationSpec {
                 "site.baseline_hazard_multiplier must be finite and in (0.0, 100.0]".to_string(),
             );
         }
+        if (self.clinical.baseline_hazard_multiplier - 1.0).abs() > 1e-12
+            && (self.site.baseline_hazard_multiplier - 1.0).abs() > 1e-12
+            && (self.clinical.baseline_hazard_multiplier - self.site.baseline_hazard_multiplier)
+                .abs()
+                > 1e-12
+        {
+            return Err(format!(
+                "conflicting baseline_hazard_multiplier on clinical ({}) and deprecated site ({})",
+                self.clinical.baseline_hazard_multiplier, self.site.baseline_hazard_multiplier
+            ));
+        }
         if !self.site.quirks.day0_outcome_leakage_prob.is_finite()
             || !(0.0..=1.0).contains(&self.site.quirks.day0_outcome_leakage_prob)
         {
@@ -319,9 +397,11 @@ mod tests {
     fn sample_spec() -> SimulationSpec {
         SimulationSpec {
             schema_version: SPEC_SCHEMA_VERSION,
+            dgp_version: DEFAULT_DGP_VERSION,
             cdm_version: "5.4".to_string(),
             seed: 42,
             chunk_size: 8192,
+            allow_int64_keys: false,
             population: PopulationSpec {
                 n: 1000,
                 calendar_start: "2016-01-01".to_string(),
@@ -330,12 +410,14 @@ mod tests {
                 female_fraction: 0.51,
                 deprivation_std: 1.0,
                 age_shift_years: 0.0,
+                person_id_offset: 0,
             },
             clinical: ClinicalSpec {
                 model: "general_population".to_string(),
                 unmeasured_confounding: 0.5,
                 negative_control_count: 25,
                 background_cloud_size: 1500,
+                baseline_hazard_multiplier: 1.0,
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -360,6 +442,7 @@ mod tests {
             vocab: VocabSpec {
                 tier: "core".to_string(),
                 path: None,
+                content_sha256: None,
             },
         }
     }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{
     Date32Builder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
-    TimestampMicrosecondBuilder, UInt64Builder,
+    TimestampMicrosecondBuilder, UInt32Builder, UInt64Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -24,8 +24,10 @@ use rayon::prelude::*;
 
 use crate::biology::{simulate_latent_person, BG_COND_MAX_COUNT};
 use crate::calendar::{days_to_timestamp_us, days_to_ymd, parse_iso_date};
+use crate::core_vocab::{athena_dir_content_sha256, core_vocab_content_sha256};
 use crate::lens::{project_to_omop, ObservedPerson, TYPE_DEATH_CERT};
-use crate::rng::{Pcg64, StreamDomain};
+use crate::presets::bio_spec_sha256;
+use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 use crate::vocab_index::VocabIndex;
 
@@ -907,21 +909,32 @@ fn write_oracle_metadata(
     spec: &SimulationSpec,
     spec_json: &str,
     spec_sha256: &str,
+    bio_sha256: &str,
+    vocab_content_sha256: &str,
 ) -> Result<(), String> {
     let schema = Arc::new(Schema::new(vec![
         f("spec_json", DataType::Utf8, false),
         f("spec_sha256", DataType::Utf8, false),
+        f("bio_spec_sha256", DataType::Utf8, false),
+        f("vocab_content_sha256", DataType::Utf8, false),
+        f("dgp_version", DataType::UInt32, false),
         f("seed", DataType::UInt64, false),
         f("omopsim_version", DataType::Utf8, false),
         f("vocab_tier", DataType::Utf8, false),
     ]));
     let mut b_json = StringBuilder::new();
     let mut b_sha = StringBuilder::new();
+    let mut b_bsha = StringBuilder::new();
+    let mut b_vsha = StringBuilder::new();
+    let mut b_dgp = UInt32Builder::new();
     let mut b_seed = UInt64Builder::new();
     let mut b_ver = StringBuilder::new();
     let mut b_tier = StringBuilder::new();
     b_json.append_value(spec_json);
     b_sha.append_value(spec_sha256);
+    b_bsha.append_value(bio_sha256);
+    b_vsha.append_value(vocab_content_sha256);
+    b_dgp.append_value(spec.dgp_version);
     b_seed.append_value(spec.seed);
     b_ver.append_value(env!("CARGO_PKG_VERSION"));
     b_tier.append_value(&spec.vocab.tier);
@@ -931,6 +944,9 @@ fn write_oracle_metadata(
         vec![
             Arc::new(b_json.finish()),
             Arc::new(b_sha.finish()),
+            Arc::new(b_bsha.finish()),
+            Arc::new(b_vsha.finish()),
+            Arc::new(b_dgp.finish()),
             Arc::new(b_seed.finish()),
             Arc::new(b_ver.finish()),
             Arc::new(b_tier.finish()),
@@ -959,6 +975,62 @@ struct SeqIds {
     payer_plan: i64,
 }
 
+impl SeqIds {
+    /// Preflight-check every clinical table primary key against `i32::MAX` (when `allow_int64_keys`
+    /// is false) and `i64::MAX` before allocating or flushing a chunk.
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_chunk(
+        &self,
+        allow_int64_keys: bool,
+        n_op: usize,
+        n_pp: usize,
+        n_v: usize,
+        n_vd: usize,
+        n_c: usize,
+        n_ce: usize,
+        n_dr: usize,
+        n_de: usize,
+        n_m: usize,
+        n_o: usize,
+        n_pr: usize,
+    ) -> Result<(), String> {
+        let limit = if allow_int64_keys {
+            i64::MAX
+        } else {
+            i64::from(i32::MAX)
+        };
+        let checks: [(&str, i64, usize); 11] = [
+            ("observation_period", self.obs_period, n_op),
+            ("payer_plan_period", self.payer_plan, n_pp),
+            ("visit_occurrence", self.visit, n_v),
+            ("visit_detail", self.visit_detail, n_vd),
+            ("condition_occurrence", self.condition, n_c),
+            ("condition_era", self.condition_era, n_ce),
+            ("drug_exposure", self.drug, n_dr),
+            ("drug_era", self.drug_era, n_de),
+            ("measurement", self.measurement, n_m),
+            ("observation", self.observation, n_o),
+            ("procedure_occurrence", self.procedure, n_pr),
+        ];
+        for (table, current, add) in checks {
+            let add_i64 = i64::try_from(add)
+                .map_err(|_| format!("table '{table}' chunk size {add} overflows i64"))?;
+            let next_max = current
+                .checked_add(add_i64)
+                .ok_or_else(|| format!("table '{table}' primary key overflows i64"))?;
+            if next_max > limit {
+                return Err(format!(
+                    "table '{table}' sequential primary key would reach {next_max}, exceeding \
+                     int32 safety limit ({}) for HADES/R Andromeda compatibility; pass \
+                     allow_int64_keys=true to opt into 64-bit primary keys",
+                    i32::MAX
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Execute the full chunk-parallel simulation and stream Parquet tables to `out_dir`.
 pub fn generate_to_parquet(
     spec: &SimulationSpec,
@@ -984,6 +1056,14 @@ pub fn generate_to_parquet(
     let vocab = VocabIndex::load_optional(vocab_dir)?;
     let bg_cloud_size =
         vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
+    let bio_sha = bio_spec_sha256(spec, bg_cloud_size)?;
+    let vocab_sha = if let Some(ref existing) = spec.vocab.content_sha256 {
+        existing.clone()
+    } else if let Some(vdir) = vocab_dir {
+        athena_dir_content_sha256(vdir)?
+    } else {
+        core_vocab_content_sha256()
+    };
 
     let cdm_dir = out_dir.join("cdm");
     fs::create_dir_all(&cdm_dir)
@@ -1000,7 +1080,7 @@ pub fn generate_to_parquet(
 
     write_dimension_tables(&cdm_dir, spec, &vocab, spec_sha256, cal_end)?;
     if write_oracle {
-        write_oracle_metadata(&oracle_dir, spec, spec_json, spec_sha256)?;
+        write_oracle_metadata(&oracle_dir, spec, spec_json, spec_sha256, &bio_sha, &vocab_sha)?;
     }
 
     // Open streaming ArrowWriters for all populated clinical & oracle tables
@@ -1067,11 +1147,20 @@ pub fn generate_to_parquet(
                 .into_par_iter()
                 .map(|pid| {
                     let mut bio_rng = Pcg64::for_person(spec.seed, pid as u64, StreamDomain::Biology);
-                    let mut bio_lab_rng = Pcg64::for_person(
-                        spec.seed ^ 0x4C41_4253_5F30_3031,
-                        pid as u64,
-                        StreamDomain::Biology,
-                    );
+                    let mut bio_lab_rng = if spec.dgp_version >= 2 {
+                        Pcg64::for_person_feature(
+                            spec.seed,
+                            pid as u64,
+                            StreamDomain::Biology,
+                            FeatureTag::BioLabs,
+                        )
+                    } else {
+                        Pcg64::for_person(
+                            spec.seed ^ 0x4C41_4253_5F30_3031,
+                            pid as u64,
+                            StreamDomain::Biology,
+                        )
+                    };
                     let mut site_rng =
                         Pcg64::for_person(spec.seed, pid as u64, StreamDomain::SiteObservation);
                     let latent = simulate_latent_person(
@@ -1101,9 +1190,13 @@ pub fn generate_to_parquet(
         };
 
         // Flush this chunk into Parquet writers in parallel with deterministic sequential IDs
+        let pid_offset = spec.population.person_id_offset;
+        let allow_i64 = spec.allow_int64_keys;
         let mut do_flush = || {
             flush_chunk(
                 is_v55,
+                pid_offset,
+                allow_i64,
                 &chunk_persons,
                 &mut seq,
                 &mut stats,
@@ -1167,6 +1260,8 @@ pub fn generate_to_parquet(
 #[allow(clippy::too_many_arguments)]
 fn flush_chunk(
     is_v55: bool,
+    pid_offset: i64,
+    allow_int64_keys: bool,
     persons: &[ObservedPerson],
     seq: &mut SeqIds,
     stats: &mut GenerationStats,
@@ -1189,6 +1284,10 @@ fn flush_chunk(
 ) -> Result<(), String> {
     let n = persons.len();
     let n_op: usize = persons.iter().map(|p| p.obs_periods.len()).sum();
+    let n_pp: usize = persons
+        .iter()
+        .map(|p| if p.emit_payer_plan { p.obs_periods.len() } else { 0 })
+        .sum();
     let n_v: usize = persons.iter().map(|p| p.visits.len()).sum();
     let n_vd: usize = persons.iter().map(|p| p.visit_details.len()).sum();
     let n_c: usize = persons.iter().map(|p| p.conditions.len()).sum();
@@ -1198,6 +1297,21 @@ fn flush_chunk(
     let n_m: usize = persons.iter().map(|p| p.measurements.len()).sum();
     let n_o: usize = persons.iter().map(|p| p.observations.len()).sum();
     let n_pr: usize = persons.iter().map(|p| p.procedures.len()).sum();
+
+    seq.preflight_chunk(
+        allow_int64_keys,
+        n_op,
+        n_pp,
+        n_v,
+        n_vd,
+        n_c,
+        n_ce,
+        n_dr,
+        n_de,
+        n_m,
+        n_o,
+        n_pr,
+    )?;
 
     let mut fmt_buf = String::with_capacity(32);
 
@@ -1462,7 +1576,7 @@ fn flush_chunk(
 
     for obs in persons {
         let lp = &obs.latent;
-        let pid = lp.person_id;
+        let pid = lp.person_id + pid_offset;
         let (yob, mob, dob) = days_to_ymd(lp.birth_day);
 
         p_id.append_value(pid);
@@ -2214,4 +2328,30 @@ fn flush_chunk(
         .try_for_each(|(w, batch)| w.write(&batch).map_err(|e| e.to_string()))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seq_ids_enforces_int32_ceiling_and_allows_int64_opt_in() {
+        let seq = SeqIds {
+            measurement: i64::from(i32::MAX) - 3,
+            ..Default::default()
+        };
+        // Adding 3 reaches exact i32::MAX -> allowed
+        assert!(seq
+            .preflight_chunk(false, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0)
+            .is_ok());
+        // Adding 4 exceeds i32::MAX -> rejected loudly when allow_int64_keys = false
+        let err = seq
+            .preflight_chunk(false, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0)
+            .unwrap_err();
+        assert!(err.contains("measurement") && err.contains("int32"));
+        // Opt-in 64-bit keys allows exceeding i32::MAX
+        assert!(seq
+            .preflight_chunk(true, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0)
+            .is_ok());
+    }
 }

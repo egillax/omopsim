@@ -37,12 +37,14 @@ class Population:
     """Target synthetic population demographics and study calendar window.
 
     Attributes:
-        n: Number of distinct persons to simulate (``person_id`` in ``1..=n``).
+        n: Number of distinct persons to simulate (``person_id`` in ``offset+1..=offset+n``).
         calendar: Inclusive ``(start_date, end_date)`` ISO-8601 strings ``YYYY-MM-DD``.
         age_dist: Named baseline age pyramid.
         female_fraction: Marginal female proportion (OMOP ``8532`` vs ``8507``).
         deprivation_std: Standard deviation of latent socioeconomic deprivation ``S_i``.
         age_shift_years: Optional site-level mean age shift in years (for case-mix shift).
+        person_id_offset: Optional non-negative writer-only additive offset on emitted
+            ``person_id`` values (RNG stays keyed on local ``1..=n`` for prefix stability).
     """
 
     n: int = 10_000
@@ -51,6 +53,7 @@ class Population:
     female_fraction: float = 0.51
     deprivation_std: float = 1.0
     age_shift_years: float = 0.0
+    person_id_offset: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -89,6 +92,38 @@ class Population:
                 f"Population.age_shift_years must be finite and in [-50, 50], "
                 f"got {self.age_shift_years}"
             )
+        if (
+            isinstance(self.person_id_offset, bool)
+            or not isinstance(self.person_id_offset, int)
+            or self.person_id_offset < 0
+        ):
+            raise SpecificationError(
+                f"Population.person_id_offset must be a non-negative integer, "
+                f"got {self.person_id_offset!r}"
+            )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> Population:
+        """Reconstruct a validated ``Population`` from a spec or config dictionary."""
+        if "calendar" in data:
+            raw_cal = data["calendar"]
+            if not isinstance(raw_cal, (list, tuple)) or len(raw_cal) != 2:
+                raise SpecificationError("population.calendar must be a 2-element [start, end]")
+            cal = (str(raw_cal[0]), str(raw_cal[1]))
+        else:
+            cal = (
+                str(data.get("calendar_start", "2016-01-01")),
+                str(data.get("calendar_end", "2024-12-31")),
+            )
+        return cls(
+            n=data.get("n", 10_000),
+            calendar=cal,
+            age_dist=data.get("age_dist", "general_adult"),
+            female_fraction=float(data.get("female_fraction", 0.51)),
+            deprivation_std=float(data.get("deprivation_std", 1.0)),
+            age_shift_years=float(data.get("age_shift_years", 0.0)),
+            person_id_offset=data.get("person_id_offset", 0),
+        )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``PopulationSpec`` dictionary."""
@@ -100,4 +135,5 @@ class Population:
             "female_fraction": float(self.female_fraction),
             "deprivation_std": float(self.deprivation_std),
             "age_shift_years": float(self.age_shift_years),
+            "person_id_offset": self.person_id_offset,
         }

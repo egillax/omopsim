@@ -10,6 +10,10 @@ description = "Native Rust continuous-time DGP, oracle, and Parquet engine for o
 name = "_native"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "omopsim-cli"
+path = "src/bin/omopsim_cli.rs"
+
 [features]
 default = []
 extension-module = ["dep:pyo3", "dep:numpy", "pyo3/extension-module"]
