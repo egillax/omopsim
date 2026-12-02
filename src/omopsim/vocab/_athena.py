@@ -31,6 +31,9 @@ _REQUIRED_ATHENA_TABLES: tuple[str, ...] = (
 _OPTIONAL_ATHENA_TABLES: tuple[str, ...] = (
     "concept_synonym",
     "drug_strength",
+    "pack_content",
+    "concept_metadata",
+    "concept_relationship_metadata",
 )
 
 # Core Layer-1 pathway anchor condition_concept_ids scattered into granular Athena leaf codes
@@ -403,6 +406,92 @@ def _compile_csvs_with_duckdb(
                         CAST(NULL AS VARCHAR) AS invalid_reason
                     WHERE 1 = 0
                 ) TO {_sql_path(ds_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+
+        # 10. pack_content (OMOP CDM v5.5 optional -> empty schema-valid table if omitted)
+        pc_out = dst_dir / "pack_content.parquet"
+        if "pack_content" in csv_map:
+            pc_csv = _read_athena_csv_sql(
+                csv_map["pack_content"],
+                "{'pack_concept_id': 'INTEGER', 'drug_concept_id': 'INTEGER', "
+                "'amount': 'INTEGER', 'box_size': 'INTEGER'}",
+            )
+            con.execute(
+                f"COPY (SELECT * FROM {pc_csv}) TO {_sql_path(pc_out)} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        else:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        CAST(NULL AS INTEGER) AS pack_concept_id,
+                        CAST(NULL AS INTEGER) AS drug_concept_id,
+                        CAST(NULL AS INTEGER) AS amount,
+                        CAST(NULL AS INTEGER) AS box_size
+                    WHERE 1 = 0
+                ) TO {_sql_path(pc_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+
+        # 11. concept_metadata (OMOP CDM v5.5 optional -> empty schema-valid table if omitted)
+        cm_out = dst_dir / "concept_metadata.parquet"
+        if "concept_metadata" in csv_map:
+            cm_csv = _read_athena_csv_sql(
+                csv_map["concept_metadata"],
+                "{'concept_id': 'INTEGER', 'concept_category': 'VARCHAR', "
+                "'reuse_status': 'VARCHAR'}",
+            )
+            con.execute(
+                f"COPY (SELECT * FROM {cm_csv}) TO {_sql_path(cm_out)} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        else:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        CAST(NULL AS INTEGER) AS concept_id,
+                        CAST(NULL AS VARCHAR) AS concept_category,
+                        CAST(NULL AS VARCHAR) AS reuse_status
+                    WHERE 1 = 0
+                ) TO {_sql_path(cm_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+
+        # 12. concept_relationship_metadata (OMOP CDM v5.5 optional)
+        crm_out = dst_dir / "concept_relationship_metadata.parquet"
+        if "concept_relationship_metadata" in csv_map:
+            crm_csv = _read_athena_csv_sql(
+                csv_map["concept_relationship_metadata"],
+                "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', "
+                "'relationship_id': 'VARCHAR', 'relationship_predicate_id': 'VARCHAR', "
+                "'relationship_group': 'INTEGER', 'mapping_source': 'VARCHAR', "
+                "'confidence': 'DOUBLE', 'mapping_tool': 'VARCHAR', "
+                "'mapper': 'VARCHAR', 'reviewer': 'VARCHAR'}",
+            )
+            con.execute(
+                f"COPY (SELECT * FROM {crm_csv}) TO {_sql_path(crm_out)} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        else:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        CAST(NULL AS INTEGER) AS concept_id_1,
+                        CAST(NULL AS INTEGER) AS concept_id_2,
+                        CAST(NULL AS VARCHAR) AS relationship_id,
+                        CAST(NULL AS VARCHAR) AS relationship_predicate_id,
+                        CAST(NULL AS INTEGER) AS relationship_group,
+                        CAST(NULL AS VARCHAR) AS mapping_source,
+                        CAST(NULL AS DOUBLE) AS confidence,
+                        CAST(NULL AS VARCHAR) AS mapping_tool,
+                        CAST(NULL AS VARCHAR) AS mapper,
+                        CAST(NULL AS VARCHAR) AS reviewer
+                    WHERE 1 = 0
+                ) TO {_sql_path(crm_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
                 """
             )
 

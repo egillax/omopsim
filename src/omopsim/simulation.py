@@ -15,6 +15,7 @@ from omopsim._errors import SpecificationError, VocabularyError
 from omopsim._spec import SPEC_SCHEMA_VERSION, canonical_spec_json, spec_sha256
 from omopsim.clinical import ClinicalModel
 from omopsim.io import (
+    CdmVersion,
     copy_vocab_to_cdm,
     load_parquet_into_duckdb,
     load_parquet_into_postgresql,
@@ -121,10 +122,15 @@ class Simulation:
     clinical: ClinicalModel = field(default_factory=ClinicalModel.general_population)
     site: SiteProfile = field(default_factory=lambda: SiteProfile.preset("gp"))
     vocab: Vocab = field(default_factory=Vocab.core)
+    cdm_version: CdmVersion = "5.4"
     seed: int = 42
     chunk_size: int = 8_192
 
     def __post_init__(self) -> None:
+        if self.cdm_version not in ("5.4", "5.5"):
+            raise SpecificationError(
+                f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
+            )
         if self.seed < 0 or self.seed >= (1 << 64):
             raise SpecificationError(f"Simulation.seed must be a u64 integer, got {self.seed}")
         if self.chunk_size < 1:
@@ -134,6 +140,7 @@ class Simulation:
         """Serialize the complete simulation into the canonical Rust spec dictionary."""
         return {
             "schema_version": SPEC_SCHEMA_VERSION,
+            "cdm_version": self.cdm_version,
             "seed": self.seed,
             "chunk_size": self.chunk_size,
             "population": self.population.to_spec_dict(),
@@ -205,7 +212,7 @@ class Simulation:
             oracle=oracle,
             num_threads=num_threads,
         )
-        copy_vocab_to_cdm(vocab_dir, target_dir / "cdm")
+        copy_vocab_to_cdm(vocab_dir, target_dir / "cdm", cdm_version=self.cdm_version)
 
         oracle_handle = (
             OracleHandle(path=target_dir / "oracle", spec_sha256=digest) if oracle else None

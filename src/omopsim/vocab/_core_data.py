@@ -124,6 +124,39 @@ DRUG_STRENGTH_SCHEMA = pa.schema(
     ]
 )
 
+# OMOP CDM v5.5 additional vocabulary tables
+PACK_CONTENT_SCHEMA = pa.schema(
+    [
+        ("pack_concept_id", pa.int32()),
+        ("drug_concept_id", pa.int32()),
+        ("amount", pa.int32()),
+        ("box_size", pa.int32()),
+    ]
+)
+
+CONCEPT_METADATA_SCHEMA = pa.schema(
+    [
+        ("concept_id", pa.int32()),
+        ("concept_category", pa.string()),
+        ("reuse_status", pa.string()),
+    ]
+)
+
+CONCEPT_RELATIONSHIP_METADATA_SCHEMA = pa.schema(
+    [
+        ("concept_id_1", pa.int32()),
+        ("concept_id_2", pa.int32()),
+        ("relationship_id", pa.string()),
+        ("relationship_predicate_id", pa.string()),
+        ("relationship_group", pa.int32()),
+        ("mapping_source", pa.string()),
+        ("confidence", pa.float64()),
+        ("mapping_tool", pa.string()),
+        ("mapper", pa.string()),
+        ("reviewer", pa.string()),
+    ]
+)
+
 
 class _ConceptRow(NamedTuple):
     concept_id: int
@@ -1038,6 +1071,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
     ),
     # CDM version & Language
     _ConceptRow(756265, "OMOP CDM Version 5.4.0", "Metadata", "CDM", "CDM", "S", "CDM v5.4.0"),
+    _ConceptRow(902984, "OMOP CDM Version 5.5.0", "Metadata", "CDM", "CDM", "S", "CDM v5.5.0"),
     _ConceptRow(
         4180186, "English language", "Language", "SNOMED", "Qualifier Value", "S", "CORE_LANG_EN"
     ),
@@ -1541,6 +1575,41 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
         schema=DRUG_STRENGTH_SCHEMA,
     )
 
+    pack_content_table = pa.table(
+        {
+            "pack_concept_id": pa.array([], type=pa.int32()),
+            "drug_concept_id": pa.array([], type=pa.int32()),
+            "amount": pa.array([], type=pa.int32()),
+            "box_size": pa.array([], type=pa.int32()),
+        },
+        schema=PACK_CONTENT_SCHEMA,
+    )
+
+    concept_metadata_table = pa.table(
+        {
+            "concept_id": pa.array([], type=pa.int32()),
+            "concept_category": pa.array([], type=pa.string()),
+            "reuse_status": pa.array([], type=pa.string()),
+        },
+        schema=CONCEPT_METADATA_SCHEMA,
+    )
+
+    concept_relationship_metadata_table = pa.table(
+        {
+            "concept_id_1": pa.array([], type=pa.int32()),
+            "concept_id_2": pa.array([], type=pa.int32()),
+            "relationship_id": pa.array([], type=pa.string()),
+            "relationship_predicate_id": pa.array([], type=pa.string()),
+            "relationship_group": pa.array([], type=pa.int32()),
+            "mapping_source": pa.array([], type=pa.string()),
+            "confidence": pa.array([], type=pa.float64()),
+            "mapping_tool": pa.array([], type=pa.string()),
+            "mapper": pa.array([], type=pa.string()),
+            "reviewer": pa.array([], type=pa.string()),
+        },
+        schema=CONCEPT_RELATIONSHIP_METADATA_SCHEMA,
+    )
+
     return {
         "concept": concept_table,
         "vocabulary": vocabulary_table,
@@ -1551,6 +1620,9 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
         "concept_ancestor": concept_ancestor_table,
         "concept_synonym": concept_synonym_table,
         "drug_strength": drug_strength_table,
+        "pack_content": pack_content_table,
+        "concept_metadata": concept_metadata_table,
+        "concept_relationship_metadata": concept_relationship_metadata_table,
     }
 
 
