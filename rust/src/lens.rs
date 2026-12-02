@@ -123,6 +123,7 @@ fn condition_source_mapping(concept_id: i32, day: i32) -> (i32, &'static str) {
         380731 => (35207618, "H66.90", 35207618, "H66.90"),
         135333 => (35205543, "B35.3", 35205543, "B35.3"),
         138384 => (35208561, "L50.9", 35208561, "L50.9"),
+        c if c >= 2_000_001_000 => (0, "BG_CODE", 0, "BG_CODE"),
         _ => (0, "UNMAPPED", 0, "UNMAPPED"),
     };
     if use_icd9 { (id9, code9) } else { (id10, code10) }
@@ -467,92 +468,129 @@ fn build_drug_eras(drugs: &[DrugRec]) -> Vec<DrugEraRec> {
     eras
 }
 
-/// Evaluate coupled patient biomarker value at `day` given latent state & active diseases.
-#[allow(clippy::too_many_arguments)]
-fn sample_biomarker(
-    lab: LabMeta,
-    latent: &LatentPerson,
-    day: i32,
-    is_acute_ip: bool,
-    has_htn: bool,
-    has_t2dm: bool,
-    has_ckd: bool,
-    has_gibleed: bool,
-    has_ami: bool,
-    has_inf: bool,
-    rng: &mut Pcg64,
-) -> f64 {
-    let age = ((day - latent.birth_day) as f64 / DAYS_PER_YEAR).max(1.0);
-    let female = latent.gender_concept_id == GENDER_FEMALE;
-    let z = rng.next_standard_normal();
-    let raw = match lab.concept_id {
-        3038553 => {
-            // BMI (kg/m2)
-            26.2 + 3.4 * latent.u[0] + if has_t2dm { 2.6 } else { 0.0 } + 0.04 * (age - 50.0) + 1.8 * z
+/// Exact per-patient Ornstein-Uhlenbeck longitudinal biomarker state tracker.
+///
+/// Tracks continuous-time transitions across visits:
+/// `Y(t) = mu(t) + (Y_prev - mu_prev) * exp(-theta * dt) + sd_stat * sqrt(1 - exp(-2*theta*dt)) * Z`
+/// yielding realistic within-person autocorrelation across visits while preserving acute spikes.
+#[derive(Default)]
+struct OuTracker {
+    prev: [Option<(i32, f64, f64)>; 10], // (day, value, mu_at_day)
+}
+
+impl OuTracker {
+    #[inline]
+    fn slot(concept_id: i32) -> Option<(usize, f64, f64)> {
+        // Returns (slot_index, theta_per_year, stationary_sd)
+        match concept_id {
+            3038553 => Some((0, 0.25, 1.8)),  // BMI: very slow drift
+            3004249 => Some((1, 0.90, 7.5)),  // SBP
+            3012888 => Some((2, 0.90, 4.8)),  // DBP
+            3004410 => Some((3, 0.65, 0.38)), // HbA1c
+            3049187 => Some((4, 0.30, 6.5)),  // eGFR: slow drift
+            3016723 => Some((5, 0.45, 0.11)), // Creatinine
+            3028288 => Some((6, 0.55, 15.0)), // LDL
+            3000963 => Some((7, 2.50, 0.75)), // Hemoglobin
+            3020460 => Some((8, 18.0, 2.0)),  // CRP: fast acute recovery
+            3033745 => Some((9, 24.0, 0.01)), // Troponin: fast acute recovery
+            _ => None,
         }
-        3004249 => {
-            // SBP (mmHg)
-            122.0 + 9.5 * latent.u[0] + 0.35 * (age - 50.0) + if has_htn { 16.0 } else { 0.0 } + 7.5 * z
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &mut self,
+        lab: LabMeta,
+        latent: &LatentPerson,
+        day: i32,
+        is_acute_ip: bool,
+        has_htn: bool,
+        has_t2dm: bool,
+        has_ckd: bool,
+        has_gibleed: bool,
+        has_ami: bool,
+        has_inf: bool,
+        rng: &mut Pcg64,
+    ) -> f64 {
+        let age = ((day - latent.birth_day) as f64 / DAYS_PER_YEAR).max(1.0);
+        let female = latent.gender_concept_id == GENDER_FEMALE;
+        let z = rng.next_standard_normal();
+
+        // Acute positive-skewed biomarkers (CRP, Troponin) use direct acute spike model
+        if lab.concept_id == 3020460 {
+            let base = 1.5
+                + 1.2 * latent.u[3].max(0.0)
+                + if has_inf && is_acute_ip { 68.0 } else { 0.0 };
+            let raw = (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0);
+            return (raw * 100.0).round() / 100.0;
         }
-        3012888 => {
-            // DBP (mmHg)
-            76.0 + 5.0 * latent.u[0] + if has_htn { 8.5 } else { 0.0 } + 4.8 * z
-        }
-        3004410 => {
-            // HbA1c (%)
-            5.35 + 0.35 * latent.u[0] + if has_t2dm { 1.85 } else { 0.0 } + 0.35 * z
-        }
-        3049187 => {
-            // eGFR (mL/min/1.73m2)
-            94.0 - 0.65 * (age - 40.0).max(0.0) - 10.5 * latent.u[1] - if has_ckd { 34.0 } else { 0.0 } + 6.5 * z
-        }
-        3016723 => {
-            // Creatinine (mg/dL)
-            (0.88 - if female { 0.14 } else { 0.0 })
-                + 0.18 * latent.u[1].max(-1.0)
-                + if has_ckd { 0.95 } else { 0.0 }
-                + 0.10 * z
-        }
-        3028288 => {
-            // LDL (mg/dL)
-            108.0 + 24.0 * latent.u[0] + 15.0 * z
-        }
-        3000963 => {
-            // Hemoglobin (g/dL) - drops sharply on GI bleed
-            (if female { 13.3 } else { 14.8 })
-                - 0.45 * latent.u[4]
-                - if has_gibleed && is_acute_ip { 3.8 } else { 0.0 }
-                + 0.75 * z
-        }
-        3020460 => {
-            // CRP (mg/L) - spikes sharply on acute infection/sepsis
-            let base = 1.5 + 1.2 * latent.u[3].max(0.0) + if has_inf && is_acute_ip { 68.0 } else { 0.0 };
-            base + (base * 0.25 + 1.0) * z.abs()
-        }
-        3033745 => {
-            // Troponin I (ng/mL) - spikes sharply on acute MI
-            if has_ami && is_acute_ip {
+        if lab.concept_id == 3033745 {
+            let raw = if has_ami && is_acute_ip {
                 2.5 + 1.8 * z.abs()
             } else {
                 0.012 + 0.008 * z.abs()
             }
+            .clamp(0.001, 50.0);
+            return (raw * 100.0).round() / 100.0;
         }
-        _ => 0.5 * (lab.range_low + lab.range_high) + z,
-    };
-    let clamped = match lab.concept_id {
-        3038553 => raw.clamp(14.0, 62.0),
-        3004249 => raw.clamp(75.0, 230.0),
-        3012888 => raw.clamp(45.0, 135.0),
-        3004410 => raw.clamp(3.8, 15.0),
-        3049187 => raw.clamp(8.0, 140.0),
-        3016723 => raw.clamp(0.35, 11.0),
-        3028288 => raw.clamp(30.0, 290.0),
-        3000963 => raw.clamp(5.0, 20.0),
-        3020460 => raw.clamp(0.1, 350.0),
-        3033745 => raw.clamp(0.001, 50.0),
-        _ => raw,
-    };
-    (clamped * 100.0).round() / 100.0
+
+        let mu = match lab.concept_id {
+            3038553 => {
+                26.2 + 3.4 * latent.u[0] + if has_t2dm { 2.6 } else { 0.0 } + 0.04 * (age - 50.0)
+            }
+            3004249 => {
+                122.0 + 9.5 * latent.u[0] + 0.35 * (age - 50.0) + if has_htn { 16.0 } else { 0.0 }
+            }
+            3012888 => 76.0 + 5.0 * latent.u[0] + if has_htn { 8.5 } else { 0.0 },
+            3004410 => 5.35 + 0.35 * latent.u[0] + if has_t2dm { 1.85 } else { 0.0 },
+            3049187 => {
+                94.0 - 0.65 * (age - 40.0).max(0.0)
+                    - 10.5 * latent.u[1]
+                    - if has_ckd { 34.0 } else { 0.0 }
+            }
+            3016723 => {
+                (0.88 - if female { 0.14 } else { 0.0 })
+                    + 0.18 * latent.u[1].max(-1.0)
+                    + if has_ckd { 0.95 } else { 0.0 }
+            }
+            3028288 => 108.0 + 24.0 * latent.u[0],
+            3000963 => {
+                (if female { 13.3 } else { 14.8 })
+                    - 0.45 * latent.u[4]
+                    - if has_gibleed && is_acute_ip { 3.8 } else { 0.0 }
+            }
+            _ => 0.5 * (lab.range_low + lab.range_high),
+        };
+
+        let raw = if let Some((slot, theta, sd_stat)) = Self::slot(lab.concept_id) {
+            let val = match self.prev[slot] {
+                Some((prev_day, prev_val, prev_mu)) if day >= prev_day => {
+                    let dt = ((day - prev_day) as f64 / DAYS_PER_YEAR).max(1.0 / 365.25);
+                    let phi = (-theta * dt).exp();
+                    let cond_sd = sd_stat * (1.0 - phi * phi).max(0.0).sqrt();
+                    mu + (prev_val - prev_mu) * phi + cond_sd * z
+                }
+                _ => mu + sd_stat * z,
+            };
+            self.prev[slot] = Some((day, val, mu));
+            val
+        } else {
+            mu + z
+        };
+
+        let clamped = match lab.concept_id {
+            3038553 => raw.clamp(14.0, 62.0),
+            3004249 => raw.clamp(75.0, 230.0),
+            3012888 => raw.clamp(45.0, 135.0),
+            3004410 => raw.clamp(3.8, 15.0),
+            3049187 => raw.clamp(8.0, 140.0),
+            3016723 => raw.clamp(0.35, 11.0),
+            3028288 => raw.clamp(30.0, 290.0),
+            3000963 => raw.clamp(5.0, 20.0),
+            _ => raw,
+        };
+        (clamped * 100.0).round() / 100.0
+    }
 }
 
 /// Project a `LatentPerson` through Layer 2 (`SiteProfileSpec`) into OMOP CDM v5.4 records.
@@ -623,7 +661,9 @@ pub fn project_to_omop(
         (idx, end)
     };
 
-    // Helper: emit a measurement respecting site lab completeness & ETL quirks
+    let mut ou_tracker = OuTracker::default();
+
+    // Helper: emit a measurement respecting site lab completeness, OU continuity, & ETL quirks
     let mut emit_lab = |lab: LabMeta,
                         day: i32,
                         visit_idx: usize,
@@ -636,7 +676,7 @@ pub fn project_to_omop(
                         has_inf: bool,
                         rng_inner: &mut Pcg64| {
         let value = if rng_inner.next_bernoulli(spec.site.lab_value_completeness) {
-            Some(sample_biomarker(
+            Some(ou_tracker.sample(
                 lab,
                 &latent,
                 day,
@@ -935,6 +975,36 @@ pub fn project_to_omop(
             let step = (270.0 + rng.next_exponential() * 240.0 * (-0.2 * latent.care_seeking).exp())
                 .clamp(90.0, 730.0) as i32;
             cur += step;
+        }
+    }
+
+    // 3b. Agniel (2018) MNAR lab ordering intensity in EHR (frailty & pre-mortality acuity panels)
+    if spec.site.observation_mode == "open_world_encounter" {
+        let acuity = (0.65 * latent.u[4] + 0.45 * latent.u[0] + 0.35 * latent.u[1]).clamp(-2.0, 4.0);
+        let extra_panels = if latent.true_death_day.is_some() {
+            3 + ((acuity.max(0.0) * 1.8) as usize).min(5)
+        } else if acuity > 0.35 {
+            1 + ((acuity * 1.1) as usize).min(4)
+        } else {
+            0
+        };
+        if extra_panels > 0 {
+            let p_ref = &obs_periods[obs_periods.len() - 1];
+            let anchor_end = latent
+                .true_death_day
+                .map(|dd| dd.min(p_ref.end_day))
+                .unwrap_or(p_ref.end_day);
+            for k in 0..extra_panels {
+                let offset = 7 + (k as i32) * 28 + (rng.next_u64() % 21) as i32;
+                let day = (anchor_end - offset).clamp(p_ref.start_day, p_ref.end_day);
+                let (v_idx, _) = add_visit(VISIT_ER, day, 0, p_ref.end_day);
+                let has_htn = has_cond_by(COND_HTN, day);
+                let has_t2dm = has_cond_by(COND_T2DM, day);
+                let has_ckd = has_cond_by(COND_CKD, day);
+                emit_lab(LAB_CREAT, day, v_idx, true, has_htn, has_t2dm, has_ckd, false, false, false, rng);
+                emit_lab(LAB_HGB, day, v_idx, true, has_htn, has_t2dm, has_ckd, false, false, false, rng);
+                emit_lab(LAB_CRP, day, v_idx, true, has_htn, has_t2dm, has_ckd, false, false, false, rng);
+            }
         }
     }
 
