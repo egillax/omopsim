@@ -1,0 +1,143 @@
+"""Declarative Layer-1 clinical and biological DGP specification."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any
+
+from omopsim._errors import SpecificationError
+
+KNOWN_PATHWAYS: frozenset[str] = frozenset(
+    {
+        "cardiometabolic_renal",
+        "afib_stroke",
+        "oa_nsaid_gibleed",
+        "depression_mental_health",
+        "respiratory_infection",
+        "aging_dementia",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PathwayOverride:
+    """Optional parameter override for a pathway inside the general-population DGP.
+
+    Attributes:
+        pathway: Canonical pathway identifier (e.g. ``"oa_nsaid_gibleed"``).
+        prevalence_multiplier: Positive multiplier on baseline incidence/prevalence.
+        true_log_hr: Optional override for the primary treatment log-hazard ratio.
+        confounding_strength: Optional override for unmeasured confounding weight ``gamma_u``.
+    """
+
+    pathway: str
+    prevalence_multiplier: float = 1.0
+    true_log_hr: float | None = None
+    confounding_strength: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.pathway not in KNOWN_PATHWAYS:
+            raise SpecificationError(
+                f"Unknown pathway {self.pathway!r}; expected one of {sorted(KNOWN_PATHWAYS)}"
+            )
+        if self.prevalence_multiplier <= 0.0:
+            raise SpecificationError(
+                f"prevalence_multiplier must be > 0, got {self.prevalence_multiplier}"
+            )
+        if self.confounding_strength is not None and self.confounding_strength < 0.0:
+            raise SpecificationError(
+                f"confounding_strength must be >= 0, got {self.confounding_strength}"
+            )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to the canonical Rust ``PathwayOverrideSpec`` dictionary."""
+        return {
+            "pathway": self.pathway,
+            "prevalence_multiplier": float(self.prevalence_multiplier),
+            "true_log_hr": None if self.true_log_hr is None else float(self.true_log_hr),
+            "confounding_strength": (
+                None if self.confounding_strength is None else float(self.confounding_strength)
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ClinicalModel:
+    """Unified general-population Layer-1 clinical biology model.
+
+    Generates a single coherent population where all clinical pathways, coupled
+    longitudinal biomarkers, negative controls, and a Zipf background code cloud
+    coexist inside the same patients so arbitrary OHDSI cohorts can query the
+    resulting CDM.
+
+    Attributes:
+        model: Clinical model preset name (default ``"general_population"``).
+        unmeasured_confounding: Global scale of unobserved confounder ``U_unobs``.
+        negative_control_count: Number of exact-null (``HR == 1.0``) outcomes.
+        background_cloud_size: Target size of the Zipf background concept universe.
+        overrides: Optional per-pathway parameter overrides.
+    """
+
+    model: str = "general_population"
+    unmeasured_confounding: float = 0.5
+    negative_control_count: int = 25
+    background_cloud_size: int = 1_500
+    overrides: tuple[PathwayOverride, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.unmeasured_confounding < 0.0:
+            raise SpecificationError(
+                f"unmeasured_confounding must be >= 0, got {self.unmeasured_confounding}"
+            )
+        if self.negative_control_count < 0:
+            raise SpecificationError(
+                f"negative_control_count must be >= 0, got {self.negative_control_count}"
+            )
+        if self.background_cloud_size < 0:
+            raise SpecificationError(
+                f"background_cloud_size must be >= 0, got {self.background_cloud_size}"
+            )
+
+    @classmethod
+    def general_population(
+        cls,
+        *,
+        unmeasured_confounding: float = 0.5,
+        negative_control_count: int = 25,
+        background_cloud_size: int = 1_500,
+    ) -> ClinicalModel:
+        """Return the default unified general-population clinical model."""
+        return cls(
+            model="general_population",
+            unmeasured_confounding=unmeasured_confounding,
+            negative_control_count=negative_control_count,
+            background_cloud_size=background_cloud_size,
+        )
+
+    def with_override(
+        self,
+        pathway: str,
+        *,
+        prevalence_multiplier: float = 1.0,
+        true_log_hr: float | None = None,
+        confounding_strength: float | None = None,
+    ) -> ClinicalModel:
+        """Return a new ``ClinicalModel`` with an updated override for ``pathway``."""
+        override = PathwayOverride(
+            pathway=pathway,
+            prevalence_multiplier=prevalence_multiplier,
+            true_log_hr=true_log_hr,
+            confounding_strength=confounding_strength,
+        )
+        kept = tuple(ov for ov in self.overrides if ov.pathway != pathway)
+        return replace(self, overrides=(*kept, override))
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to the canonical Rust ``ClinicalSpec`` dictionary."""
+        return {
+            "model": self.model,
+            "unmeasured_confounding": float(self.unmeasured_confounding),
+            "negative_control_count": self.negative_control_count,
+            "background_cloud_size": self.background_cloud_size,
+            "overrides": [ov.to_spec_dict() for ov in self.overrides],
+        }

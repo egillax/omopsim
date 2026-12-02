@@ -1,0 +1,30 @@
+omopsim
+Copyright 2026 The omopsim authors
+
+Licensed under the Apache License, Version 2.0.
+
+Third-party terminology and specification notices:
+
+- OMOP Common Data Model v5.4 and OHDSI Structural Vocabularies
+  Observational Health Data Sciences and Informatics (https://www.ohdsi.org/),
+  licensed under the Apache License, Version 2.0.
+
+- LOINC
+  This material contains content from LOINC (http://loinc.org). LOINC is
+  copyright © 1995-2026, Regenstrief Institute, Inc. and the Logical
+  Observation Identifiers Names and Codes (LOINC) Committee and is available
+  at no cost under the license at http://loinc.org/license. LOINC® is a
+  registered United States trademark of Regenstrief Institute, Inc.
+
+- UCUM (Unified Code for Units of Measure)
+  Copyright © 1999-2026, Regenstrief Institute, Inc. All rights reserved.
+  Available at https://ucum.org/ under the UCUM open license.
+
+- NLM RxNorm Current Prescribable Content, ICD-10-CM, ICD-9-CM, and CVX
+  Public domain content sourced from the U.S. National Library of Medicine (NLM),
+  National Center for Health Statistics (NCHS), and Centers for Disease Control
+  and Prevention (CDC).
+
+omopsim does NOT redistribute copyrighted SNOMED CT, WHO ATC, CPT-4, or MedDRA
+source files. Users who require full Athena vocabularies may supply their own
+legitimately licensed Athena download via `omopsim vocab compile`.
