@@ -526,13 +526,13 @@ def _compile_csvs_with_duckdb(
         )
         sex_pregnancy_regex = (
             "'(pregnan|childbirth|obstetric|mother|maternal|puerper|postpartum|antenatal|"
-            "perinatal|neonat|fetal|foetal|fetus|placenta|uterus|uterine|ovary|ovarian|"
-            "cervix|cervicitis|uterine cervix|endocervic|vagina|vaginal|vulva|vulvar|"
-            "endometri|menstrua|menopaus|lactat|galactorrhea|breast|fallopian|hymen|"
-            "salping|oophor|prostat|testis|testic|scrot|penis|penile|epididym|spermat|"
-            "hydrocele|varicocele|balanit|phimosis|erectile|cryptorchid|genital|gyneco|"
-            "female|male|ectopic|miscarriage|abortion|gestational|cesarean|"
-            "congenital|childhood|infant|newborn|(^|[^a-z])labou?r([^a-z]|$)|"
+            "perinatal|neonat|fetal|foetal|fetus|placenta|amniot|umbilic|breech|cephalic|"
+            "malpresentation|uterus|uterine|ovary|ovarian|cervix|cervicitis|uterine cervix|"
+            "endocervic|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|lactat|"
+            "galactorrhea|breast|fallopian|hymen|salping|oophor|prostat|testis|testic|scrot|"
+            "penis|penile|epididym|spermat|hydrocele|varicocele|balanit|phimosis|erectile|"
+            "cryptorchid|genital|gyneco|female|male|ectopic|miscarriage|abortion|gestational|"
+            "cesarean|congenital|childhood|infant|newborn|(^|[^a-z])labou?r([^a-z]|$)|"
             "(^|[^a-z])delivery([^a-z]|$))'"
         )
         leaf_out = dst_dir / LEAF_INDEX_FILENAME

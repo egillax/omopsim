@@ -43,7 +43,7 @@ Reproduced verbatim via `python benchmarks/run_realism_and_speed.py`:
 
 ## 2. OHDSI Ecosystem Compatibility Gate
 
-Executed end-to-end against DuckDB databases built directly with `Simulation(...).generate(...).to_duckdb(...)` using the bundled clean-room `Vocab.core()` (whose induced closure over all 393 shipped non-custom concept IDs matches OHDSI Athena 2026-10b with 0 missing/extra/mismatched `Maps to`, `concept_ancestor`, `drug_strength`, and `relationship` rows).
+Executed end-to-end against DuckDB databases built directly with `Simulation(...).generate(...).to_duckdb(...)` using the bundled clean-room `Vocab.core()` (whose induced closure over all 393 shipped non-custom concept IDs matches OHDSI Athena 2026-10b with 0 missing/extra/mismatched active `Maps to`, `concept_ancestor`, clinical-drug `drug_strength` rows [omitting ingredient self-rows; placeholder validity dates], and `relationship` flags).
 
 ### OHDSI DataQualityDashboard 2.9.1 (CDM v5.4 and CDM v5.5)
 
@@ -83,7 +83,7 @@ Reproduced via `python benchmarks/run_prognos_studies.py --n 20000 --cdm-version
 | AFib → Ischemic Stroke (2y) | 2,955 | 258 | 8.73% |
 | OA / NSAID → GI Hemorrhage (1y) | 5,190 | 54 | 1.04% |
 | Depression / SSRI → Nausea (1y) | 5,201 | 407 | 7.83% |
-| COVID-19 → Pneumonia (30d) | 2,463 | 357 | 14.49% |
+| COVID-19 → Pneumonia (30d) | 2,261 | 290 | 12.83% |
 | Elderly (65+) → Dementia (5y) | 5,349 | 666 | 12.45% |
 
 - Full `prognos.extract` (`Demographics`, `Concepts("condition", ancestors=True)`, `Concepts("drug", ancestors=True)`, `RiskScore("charlson")`, `RiskScore("chads2")`, `RiskScore("cha2ds2_vasc")`, `RiskScore("dcsi")` via exact Athena ICD-9-CM `'250.4'` → `192279` → `443731`, and `MeasurementValues(as_range_groups=True)`): **`18,807` rows, `333` outcomes, `1,085` covariates, `251,493` non-zeros, `0` errors**.
