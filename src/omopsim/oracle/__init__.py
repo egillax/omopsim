@@ -26,6 +26,11 @@ from omopsim.oracle.epi import (
 from omopsim.oracle.epi import (
     NEGATIVE_CONTROL_IDS as _NEGATIVE_CONTROL_IDS,
 )
+from omopsim.oracle.network import (
+    NetworkEffectReport,
+    NetworkOracleHandle,
+    SiteEffectSummary,
+)
 from omopsim.oracle.phenotype import (
     ConfidenceInterval,
     LagSummary,
@@ -42,11 +47,14 @@ __all__ = [
     "CONDITION_ALIASES",
     "ConfidenceInterval",
     "LagSummary",
+    "NetworkEffectReport",
+    "NetworkOracleHandle",
     "OracleHandle",
     "PhenotypeEvaluationReport",
     "PhenotypeMetrics",
     "PhenotypeMode",
     "ResolvedCondition",
+    "SiteEffectSummary",
     "resolve_condition",
 ]
 

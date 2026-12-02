@@ -50,7 +50,18 @@ pub struct PopulationSpec {
     pub deprivation_std: f64,
     pub age_shift_years: f64,
     #[serde(default)]
+    pub latent_shift: [f64; 5],
+    #[serde(default)]
     pub person_id_offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClinicalCalendarShockSpec {
+    pub start_date: String,
+    pub end_date: String,
+    pub pathway: String,
+    #[serde(default = "default_one")]
+    pub hazard_multiplier: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -71,6 +82,8 @@ pub struct ClinicalSpec {
     pub baseline_hazard_multiplier: f64,
     #[serde(default)]
     pub chronic_recognition_lag_days: f64,
+    #[serde(default)]
+    pub calendar_shocks: Vec<ClinicalCalendarShockSpec>,
     pub overrides: Vec<PathwayOverrideSpec>,
 }
 
@@ -107,6 +120,16 @@ impl Default for MisclassificationSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SiteCalendarShockSpec {
+    pub start_date: String,
+    pub end_date: String,
+    #[serde(default = "default_one")]
+    pub visit_rate_multiplier: f64,
+    #[serde(default = "default_one")]
+    pub ascertainment_multiplier: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SiteProfileSpec {
     pub name: String,
     pub cdm_source_name: String,
@@ -119,6 +142,14 @@ pub struct SiteProfileSpec {
     pub ltfu_frailty_slope: f64,
     #[serde(default = "default_one")]
     pub baseline_hazard_multiplier: f64,
+    #[serde(default)]
+    pub staggered_entry_fraction: f64,
+    #[serde(default)]
+    pub icd_transition_date: Option<String>,
+    #[serde(default = "default_one")]
+    pub coding_granularity: f64,
+    #[serde(default)]
+    pub calendar_shocks: Vec<SiteCalendarShockSpec>,
     pub quirks: EtlQuirksSpec,
     #[serde(default)]
     pub misclassification: MisclassificationSpec,
@@ -244,6 +275,13 @@ impl SimulationSpec {
         {
             return Err("population.age_shift_years must be finite and in [-50.0, 50.0]".to_string());
         }
+        for (idx, &v) in self.population.latent_shift.iter().enumerate() {
+            if !v.is_finite() || !(-5.0..=5.0).contains(&v) {
+                return Err(format!(
+                    "population.latent_shift[{idx}] must be finite and in [-5.0, 5.0], got {v}"
+                ));
+            }
+        }
         if self.clinical.model != "general_population" {
             return Err(format!(
                 "unknown clinical.model '{}'; expected 'general_population'",
@@ -278,6 +316,39 @@ impl SimulationSpec {
                 "clinical.chronic_recognition_lag_days must be finite and in [0.0, 730.0]"
                     .to_string(),
             );
+        }
+        for sh in &self.clinical.calendar_shocks {
+            let s = parse_iso_date(&sh.start_date)?;
+            let e = parse_iso_date(&sh.end_date)?;
+            if s > e {
+                return Err(format!(
+                    "clinical.calendar_shocks start_date ({}) must be <= end_date ({})",
+                    sh.start_date, sh.end_date
+                ));
+            }
+            if !matches!(
+                sh.pathway.as_str(),
+                "cardiometabolic_renal"
+                    | "afib_stroke"
+                    | "oa_nsaid_gibleed"
+                    | "depression_mental_health"
+                    | "respiratory_infection"
+                    | "aging_dementia"
+            ) {
+                return Err(format!(
+                    "unknown clinical.calendar_shocks pathway '{}'",
+                    sh.pathway
+                ));
+            }
+            if !sh.hazard_multiplier.is_finite()
+                || sh.hazard_multiplier <= 0.0
+                || sh.hazard_multiplier > 20.0
+            {
+                return Err(format!(
+                    "clinical.calendar_shocks hazard_multiplier must be finite and in (0.0, 20.0], got {}",
+                    sh.hazard_multiplier
+                ));
+            }
         }
         let mut seen_pathways: HashSet<&str> = HashSet::new();
         for ov in &self.clinical.overrides {
@@ -425,12 +496,53 @@ impl SimulationSpec {
         }
         if !mc.ascertainment_scale.is_finite()
             || mc.ascertainment_scale <= 0.0
-            || mc.ascertainment_scale > 1.0
+            || mc.ascertainment_scale > 2.0
         {
             return Err(
-                "site.misclassification.ascertainment_scale must be finite and in (0.0, 1.0]"
+                "site.misclassification.ascertainment_scale must be finite and in (0.0, 2.0]"
                     .to_string(),
             );
+        }
+        if !self.site.staggered_entry_fraction.is_finite()
+            || !(0.0..=0.95).contains(&self.site.staggered_entry_fraction)
+        {
+            return Err(
+                "site.staggered_entry_fraction must be finite and in [0.0, 0.95]".to_string(),
+            );
+        }
+        if let Some(ref icd_dt) = self.site.icd_transition_date {
+            parse_iso_date(icd_dt)?;
+        }
+        if !self.site.coding_granularity.is_finite()
+            || !(0.0..=2.0).contains(&self.site.coding_granularity)
+        {
+            return Err("site.coding_granularity must be finite and in [0.0, 2.0]".to_string());
+        }
+        for sh in &self.site.calendar_shocks {
+            let s = parse_iso_date(&sh.start_date)?;
+            let e = parse_iso_date(&sh.end_date)?;
+            if s > e {
+                return Err(format!(
+                    "site.calendar_shocks start_date ({}) must be <= end_date ({})",
+                    sh.start_date, sh.end_date
+                ));
+            }
+            if !sh.visit_rate_multiplier.is_finite()
+                || !(0.0..=5.0).contains(&sh.visit_rate_multiplier)
+            {
+                return Err(format!(
+                    "site.calendar_shocks visit_rate_multiplier must be finite and in [0.0, 5.0], got {}",
+                    sh.visit_rate_multiplier
+                ));
+            }
+            if !sh.ascertainment_multiplier.is_finite()
+                || !(0.05..=2.0).contains(&sh.ascertainment_multiplier)
+            {
+                return Err(format!(
+                    "site.calendar_shocks ascertainment_multiplier must be finite and in [0.05, 2.0], got {}",
+                    sh.ascertainment_multiplier
+                ));
+            }
         }
         match self.vocab.tier.as_str() {
             "core" => {}
@@ -469,6 +581,7 @@ mod tests {
                 female_fraction: 0.51,
                 deprivation_std: 1.0,
                 age_shift_years: 0.0,
+                latent_shift: [0.0; 5],
                 person_id_offset: 0,
             },
             clinical: ClinicalSpec {
@@ -478,6 +591,7 @@ mod tests {
                 background_cloud_size: 1500,
                 baseline_hazard_multiplier: 1.0,
                 chronic_recognition_lag_days: 0.0,
+                calendar_shocks: vec![],
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -491,6 +605,10 @@ mod tests {
                 discharge_coding_lag_days: 14.0,
                 ltfu_frailty_slope: 0.15,
                 baseline_hazard_multiplier: 1.0,
+                staggered_entry_fraction: 0.0,
+                icd_transition_date: None,
+                coding_granularity: 1.0,
+                calendar_shocks: vec![],
                 quirks: EtlQuirksSpec {
                     drop_unit_concept_id: false,
                     drop_reference_ranges: false,

@@ -17,7 +17,7 @@ use crate::biology::{
     DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_ATORVASTATIN, DRUG_EMPAGLIFLOZIN, DRUG_GLIPIZIDE,
     DRUG_LISINOPRIL, DRUG_METFORMIN, GENDER_FEMALE,
 };
-use crate::calendar::ymd_to_days;
+use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::sigmoid;
 use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
@@ -80,8 +80,8 @@ const LAB_TROPONIN: LabMeta = LabMeta { concept_id: 36306105, unit_id: 8725, uni
 /// Verified real Athena 2026-10b active ICD-10-CM / ICD-9-CM source mappings matching
 /// `src/omopsim/vocab/_core_data.py`. Returns `0` when an anchor has no direct same-level
 /// Athena ICD Maps-to target (so `condition_source_concept_id` never contradicts `Maps to`).
-fn condition_source_mapping(concept_id: i32, day: i32) -> (i32, &'static str) {
-    let use_icd9 = day < ymd_to_days(2015, 10, 1);
+fn condition_source_mapping(concept_id: i32, day: i32, icd_switch_day: i32) -> (i32, &'static str) {
+    let use_icd9 = day < icd_switch_day;
     let (id10, code10, id9, code9) = match concept_id {
         COND_HTN => (35207668, "I10", 44821949, "401.9"),
         COND_T2DM => (35206882, "E11.9", 44836914, "250.00"),
@@ -349,17 +349,35 @@ fn sample_observation_periods(
     cal_end: i32,
     rng: &mut Pcg64,
 ) -> Vec<ObsPeriodRec> {
-    let min_start = cal_start.max(latent.birth_day);
+    let base_min_start = cal_start.max(latent.birth_day);
     let period_type = match spec.site.observation_mode.as_str() {
         "enrollment" => TYPE_CLAIM,
         _ => TYPE_EHR,
     };
-    if cal_end <= min_start {
+    if cal_end <= base_min_start {
         return vec![ObsPeriodRec {
-            start_day: min_start,
-            end_day: min_start,
+            start_day: base_min_start,
+            end_day: base_min_start,
             period_type_concept_id: period_type,
         }];
+    }
+    let death_day = latent.true_death_day;
+    // Optional strictly causal staggered entry: draw entry date unconditionally from
+    // `[base_min_start, cal_end - 180]` WITHOUT reading `death_day`; if the patient died
+    // before their independent entry date, return empty `Vec` (true left truncation, zero leak!).
+    let min_start = if spec.site.staggered_entry_fraction > 0.0 {
+        let stagger_max = (cal_end - 180).max(base_min_start);
+        if stagger_max > base_min_start && rng.next_bernoulli(spec.site.staggered_entry_fraction) {
+            let span = (i64::from(stagger_max) - i64::from(base_min_start)) as f64;
+            base_min_start.saturating_add((rng.next_uniform_open01() * span) as i32)
+        } else {
+            base_min_start
+        }
+    } else {
+        base_min_start
+    };
+    if death_day.is_some_and(|dd| dd < min_start) {
+        return Vec::new();
     }
     // Use strictly calendar span (NEVER `true_death_day`!) to draw start & LTFU durations
     let cal_span_days = (i64::from(cal_end) - i64::from(min_start)).max(1) as f64;
@@ -370,7 +388,6 @@ fn sample_observation_periods(
     let eff_target = (target_days * ltfu_mult).clamp(30.0, 73_050.0);
 
     let mut periods = Vec::with_capacity(2);
-    let death_day = latent.true_death_day;
 
     if spec.site.observation_mode == "enrollment" {
         // Claims-style closed enrollment spells with forward-in-time churn & re-enrollment
@@ -895,6 +912,83 @@ pub fn project_to_omop(
     let is_ehr = spec.site.observation_mode == "open_world_encounter";
     let emit_payer_plan = is_claims || is_linked;
 
+    // Left-truncated before staggered entry: patient died prior to independent site enrollment.
+    // Emit zero CDM records while preserving complete Layer-1 Oracle records (zero leakage!).
+    if obs_periods.is_empty() {
+        let oracle_onsets = latent
+            .conditions
+            .iter()
+            .map(|c| OracleOnsetRec {
+                pathway: c.pathway,
+                concept_id: c.concept_id,
+                true_onset_day: c.onset_day,
+                first_observed_day: None,
+            })
+            .collect();
+        let oracle_treatments = latent
+            .treatments
+            .iter()
+            .map(|t| OracleTreatmentRec {
+                pathway: t.pathway,
+                drug_concept_id: t.drug_concept_id,
+                ingredient_concept_id: t.ingredient_concept_id,
+                index_day: t.start_day,
+                stop_day: t.stop_day,
+                true_propensity: t.true_propensity,
+                true_log_hr: t.true_log_hr,
+            })
+            .collect();
+        return ObservedPerson {
+            latent,
+            obs_periods,
+            emit_payer_plan,
+            observed_death_day: None,
+            visits: Vec::new(),
+            visit_details: Vec::new(),
+            conditions: Vec::new(),
+            condition_eras: Vec::new(),
+            drugs: Vec::new(),
+            drug_eras: Vec::new(),
+            measurements: Vec::new(),
+            observations: Vec::new(),
+            procedures: Vec::new(),
+            oracle_onsets,
+            oracle_treatments,
+        };
+    }
+
+    let icd_switch_day = spec
+        .site
+        .icd_transition_date
+        .as_deref()
+        .and_then(|s| parse_iso_date(s).ok())
+        .unwrap_or_else(|| ymd_to_days(2015, 10, 1));
+    let coding_gran = spec.site.coding_granularity;
+    let site_shocks: Vec<(i32, i32, f64, f64)> = spec
+        .site
+        .calendar_shocks
+        .iter()
+        .filter_map(|sh| {
+            let s = parse_iso_date(&sh.start_date).ok()?;
+            let e = parse_iso_date(&sh.end_date).ok()?;
+            Some((s, e, sh.visit_rate_multiplier, sh.ascertainment_multiplier))
+        })
+        .collect();
+    let shock_at = |day: i32| -> (f64, f64) {
+        if site_shocks.is_empty() {
+            return (1.0, 1.0);
+        }
+        let mut vm = 1.0;
+        let mut am = 1.0;
+        for &(s, e, v, a) in &site_shocks {
+            if day >= s && day <= e {
+                vm *= v;
+                am *= a;
+            }
+        }
+        (vm, am)
+    };
+
     let cond_type = if is_claims { TYPE_CLAIM } else { TYPE_EHR };
     let visit_type = if is_claims { TYPE_CLAIM } else { TYPE_EHR_ENCOUNTER };
     let drug_type = if is_claims { TYPE_PHARMACY_CLAIM } else { TYPE_EHR_RX };
@@ -1041,11 +1135,20 @@ pub fn project_to_omop(
             EventSeverity::ChronicOutpatient => (0.88 + 0.5 * cs_mod).clamp(0.70, 0.97),
             EventSeverity::AcuteOutpatient => (0.80 + cs_mod).clamp(0.55, 0.95),
         };
-        let p_obs = if mc.enabled {
+        let (_, shock_asc_mult) = shock_at(admit_day);
+        let mut p_obs = if mc.enabled {
             (base_p_obs * mc.ascertainment_scale).clamp(0.01, 0.999)
         } else {
             base_p_obs
         };
+        if (shock_asc_mult - 1.0).abs() > 1e-12
+            && matches!(
+                c.severity,
+                EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
+            )
+        {
+            p_obs = (p_obs * shock_asc_mult).clamp(0.01, 0.999);
+        }
         if !crng.next_bernoulli(p_obs) {
             oracle_onsets.push(OracleOnsetRec {
                 pathway: c.pathway,
@@ -1172,7 +1275,7 @@ pub fn project_to_omop(
                 if vocab.is_external() && vocab.background_len() > moff {
                     let slot = vocab.background_len() - 1 - moff;
                     if let Some((bg_cid, bg_src_id, bg_src_code)) =
-                        vocab.resolve_background_at(slot, cond_day, ymd_to_days(2015, 10, 1))
+                        vocab.resolve_background_at(slot, cond_day, icd_switch_day)
                     {
                         (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
                     } else {
@@ -1184,27 +1287,27 @@ pub fn project_to_omop(
             } else if c.concept_id >= BG_COND_BASE_ID {
                 let slot = (c.concept_id - BG_COND_BASE_ID) as usize;
                 if let Some((bg_cid, bg_src_id, bg_src_code)) =
-                    vocab.resolve_background_at(slot, cond_day, ymd_to_days(2015, 10, 1))
+                    vocab.resolve_background_at(slot, cond_day, icd_switch_day)
                 {
                     (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
                 } else {
                     (c.concept_id, 0, Cow::Borrowed("BG_CODE"))
                 }
             } else if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
-                vocab.scatter_anchor(c.concept_id, cond_day, crng)
+                vocab.scatter_anchor(c.concept_id, cond_day, icd_switch_day, coding_gran, crng)
             {
                 if leaf_src_id != 0 {
                     (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
                 } else if vocab.is_external() {
                     (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
                 } else {
-                    let (sid, sval) = condition_source_mapping(c.concept_id, cond_day);
+                    let (sid, sval) = condition_source_mapping(c.concept_id, cond_day, icd_switch_day);
                     (leaf_cid, sid, Cow::Borrowed(sval))
                 }
             } else if vocab.is_external() {
                 (c.concept_id, 0, Cow::Borrowed("UNMAPPED"))
             } else {
-                let (sid, sval) = condition_source_mapping(c.concept_id, cond_day);
+                let (sid, sval) = condition_source_mapping(c.concept_id, cond_day, icd_switch_day);
                 (c.concept_id, sid, Cow::Borrowed(sval))
             };
 
@@ -1460,6 +1563,17 @@ pub fn project_to_omop(
     for p in &obs_periods {
         let mut cur = p.start_day + 15 + (rng.next_u64() % 180) as i32;
         while cur <= p.end_day {
+            let (visit_shock_mult, _) = shock_at(cur);
+            if !site_shocks.is_empty()
+                && visit_shock_mult < 1.0
+                && !rng.next_bernoulli(visit_shock_mult.clamp(0.0, 1.0))
+            {
+                let step = (270.0
+                    + rng.next_exponential() * 220.0 * (-0.20 * latent.care_seeking).exp())
+                    .clamp(90.0, 730.0) as i32;
+                cur = cur.saturating_add(step);
+                continue;
+            }
             let (v_idx, _) = push_visit(
                 &mut visits,
                 VISIT_OP,
@@ -1470,11 +1584,23 @@ pub fn project_to_omop(
                 latent.provider_id,
                 latent.care_site_id,
             );
-            // Re-record active chronic diagnoses across entire follow-up (no 4-year cutoff!)
+            // Re-record active chronic diagnoses across entire follow-up (re-resolving ICD-9 vs
+            // ICD-10 source codes cleanly on every recording date `cur` across `icd_switch_day`!)
             for (first_day, true_onset, anchor_cid, ch_cid, ch_src_id, ch_src_val) in
                 &active_chronic_observed
             {
                 if cur > *first_day && rng.next_bernoulli(0.55) {
+                    let (rep_src_id, rep_src_val): (i32, Cow<'static, str>) = if vocab.is_external()
+                    {
+                        match vocab.resolve_leaf_source(*anchor_cid, *ch_cid, cur, icd_switch_day) {
+                            Some((sid, scode)) if sid != 0 => (sid, Cow::Owned(scode.to_string())),
+                            Some(_) => (0, Cow::Borrowed("UNMAPPED")),
+                            None => (*ch_src_id, ch_src_val.clone()),
+                        }
+                    } else {
+                        let (sid, sval) = condition_source_mapping(*anchor_cid, cur, icd_switch_day);
+                        (sid, Cow::Borrowed(sval))
+                    };
                     conditions.push(ConditionRec {
                         concept_id: *ch_cid,
                         start_day: cur,
@@ -1484,8 +1610,8 @@ pub fn project_to_omop(
                         provider_id: latent.provider_id,
                         visit_local_idx: v_idx,
                         visit_detail_local_idx: None,
-                        source_concept_id: *ch_src_id,
-                        source_value: ch_src_val.clone(),
+                        source_concept_id: rep_src_id,
+                        source_value: rep_src_val,
                         target_anchor_concept_id: *anchor_cid,
                         is_tp: true,
                         matched_onset_day: Some(*true_onset),
@@ -1588,8 +1714,14 @@ pub fn project_to_omop(
                     visit_local_idx: v_idx,
                 });
             }
-            let step = (270.0 + rng.next_exponential() * 220.0 * (-0.20 * latent.care_seeking).exp())
-                .clamp(90.0, 730.0) as i32;
+            let base_step =
+                (270.0 + rng.next_exponential() * 220.0 * (-0.20 * latent.care_seeking).exp())
+                    .clamp(90.0, 730.0);
+            let step = if !site_shocks.is_empty() && visit_shock_mult > 1.0 {
+                (base_step / visit_shock_mult).clamp(30.0, 730.0) as i32
+            } else {
+                base_step as i32
+            };
             cur = cur.saturating_add(step);
         }
     }
@@ -1731,20 +1863,20 @@ pub fn project_to_omop(
             let cand_cid = valid_cands[pick];
             let (fp_cid, fp_src_id, fp_src_val): (i32, i32, Cow<'static, str>) =
                 if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
-                    vocab.scatter_anchor(cand_cid, v_day, &mut site_mc_rng)
+                    vocab.scatter_anchor(cand_cid, v_day, icd_switch_day, coding_gran, &mut site_mc_rng)
                 {
                     if leaf_src_id != 0 {
                         (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
                     } else if vocab.is_external() {
                         (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
                     } else {
-                        let (sid, sval) = condition_source_mapping(cand_cid, v_day);
+                        let (sid, sval) = condition_source_mapping(cand_cid, v_day, icd_switch_day);
                         (leaf_cid, sid, Cow::Borrowed(sval))
                     }
                 } else if vocab.is_external() {
                     (cand_cid, 0, Cow::Borrowed("UNMAPPED"))
                 } else {
-                    let (sid, sval) = condition_source_mapping(cand_cid, v_day);
+                    let (sid, sval) = condition_source_mapping(cand_cid, v_day, icd_switch_day);
                     (cand_cid, sid, Cow::Borrowed(sval))
                 };
             conditions.push(ConditionRec {

@@ -12,12 +12,13 @@ use crate::biology::{DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS};
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
-    cad_annual_rate, chf_annual_rate, ckd_annual_rate, copd_annual_rate, death_linear_predictor,
-    dementia_annual_rate, exact_all_cause_death_piecewise, exact_competing_risk_piecewise,
-    gi_bleed_annual_rate, gi_bleed_celecoxib_log_hr, htn_annual_rate, lipid_annual_rate,
-    malignancy_annual_rate, negative_control_annual_rate, nsaid_stop_annual_rate, oa_annual_rate,
-    p_afib_doac_fn, p_afib_treat_fn, p_celecoxib_fn, p_ppi_fn, pathway_override,
-    pneumonia_alpha_daily, pneumonia_base_daily_rate, sample_hawkes_events_piecewise,
+    cad_annual_rate, chf_annual_rate, ckd_annual_rate, clinical_shock_multiplier,
+    copd_annual_rate, death_linear_predictor, dementia_annual_rate,
+    exact_all_cause_death_piecewise, exact_competing_risk_piecewise, gi_bleed_annual_rate,
+    gi_bleed_celecoxib_log_hr, htn_annual_rate, lipid_annual_rate, malignancy_annual_rate,
+    negative_control_annual_rate, nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn,
+    p_afib_treat_fn, p_celecoxib_fn, p_ppi_fn, pathway_override, pneumonia_alpha_daily,
+    pneumonia_base_daily_rate, push_clinical_shock_cuts, sample_hawkes_events_piecewise,
     sample_piecewise_exp, sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid,
     stroke_annual_rate, stroke_anticoag_log_hr, t2dm_annual_rate, ulcer_annual_rate, year_bin_age,
     AnticoagArm, CompetingRiskSummary, CompetingSegment, DeathModifier, HazardInterval, NsaidArm,
@@ -451,6 +452,24 @@ fn integrate_trajectory(
         }
         OracleOutcome::NegativeControl(_) | OracleOutcome::Death => {}
     }
+    if !spec.clinical.calendar_shocks.is_empty() {
+        let mut shock_cuts = Vec::new();
+        match outcome {
+            OracleOutcome::GiBleed => {
+                push_clinical_shock_cuts(spec, "oa_nsaid_gibleed", &mut shock_cuts);
+            }
+            OracleOutcome::Stroke => {
+                push_clinical_shock_cuts(spec, "afib_stroke", &mut shock_cuts);
+            }
+            OracleOutcome::Ami => {
+                push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut shock_cuts);
+            }
+            OracleOutcome::NegativeControl(_) | OracleOutcome::Death => {}
+        }
+        for d in shock_cuts {
+            push_cut(d);
+        }
+    }
 
     cuts.sort_by(|a, b| a.total_cmp(b));
     cuts.dedup();
@@ -505,7 +524,7 @@ fn integrate_trajectory(
                             ppi_now,
                             ns_now,
                             spec,
-                        )
+                        ) * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s_i)
                     }
                 }
                 OracleOutcome::Stroke => {
@@ -524,7 +543,7 @@ fn integrate_trajectory(
                             state.htn_day.is_some_and(|d| s_i >= d),
                             ac_now,
                             spec,
-                        )
+                        ) * clinical_shock_multiplier(spec, "afib_stroke", s_i)
                     }
                 }
                 OracleOutcome::Ami => {
@@ -538,7 +557,7 @@ fn integrate_trajectory(
                             state.htn_day.is_some_and(|d| s_i >= d),
                             state.t2dm_day.is_some_and(|d| s_i >= d),
                             spec,
-                        )
+                        ) * clinical_shock_multiplier(spec, "cardiometabolic_renal", s_i)
                     }
                 }
                 OracleOutcome::NegativeControl(nc_idx) => {
@@ -1810,6 +1829,7 @@ mod tests {
                 female_fraction: 0.51,
                 deprivation_std: 1.0,
                 age_shift_years: 0.0,
+                latent_shift: [0.0; 5],
                 person_id_offset: 0,
             },
             clinical: ClinicalSpec {
@@ -1819,6 +1839,7 @@ mod tests {
                 background_cloud_size: 1200,
                 baseline_hazard_multiplier: 1.0,
                 chronic_recognition_lag_days: 0.0,
+                calendar_shocks: vec![],
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -1832,6 +1853,10 @@ mod tests {
                 discharge_coding_lag_days: 14.0,
                 ltfu_frailty_slope: 0.10,
                 baseline_hazard_multiplier: 1.0,
+                staggered_entry_fraction: 0.0,
+                icd_transition_date: None,
+                coding_granularity: 1.0,
+                calendar_shocks: vec![],
                 quirks: EtlQuirksSpec {
                     drop_unit_concept_id: false,
                     drop_reference_ranges: false,

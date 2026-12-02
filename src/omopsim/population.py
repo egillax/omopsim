@@ -43,6 +43,8 @@ class Population:
         female_fraction: Marginal female proportion (OMOP ``8532`` vs ``8507``).
         deprivation_std: Standard deviation of latent socioeconomic deprivation ``S_i``.
         age_shift_years: Optional site-level mean age shift in years (for case-mix shift).
+        latent_shift: Optional 5-element shift added to the Layer-1 5-factor Gaussian copula
+            means (cardiometabolic, renal-vascular, neuro-psych, respiratory, gi-onco-frailty).
         person_id_offset: Optional non-negative writer-only additive offset on emitted
             ``person_id`` values (RNG stays keyed on local ``1..=n`` for prefix stability).
     """
@@ -53,6 +55,7 @@ class Population:
     female_fraction: float = 0.51
     deprivation_std: float = 1.0
     age_shift_years: float = 0.0
+    latent_shift: tuple[float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.0)
     person_id_offset: int = 0
 
     def __post_init__(self) -> None:
@@ -92,6 +95,15 @@ class Population:
                 f"Population.age_shift_years must be finite and in [-50, 50], "
                 f"got {self.age_shift_years}"
             )
+        if len(self.latent_shift) != 5:
+            raise SpecificationError(
+                f"Population.latent_shift must have length 5, got {len(self.latent_shift)}"
+            )
+        for idx, val in enumerate(self.latent_shift):
+            if not math.isfinite(val) or not -5.0 <= val <= 5.0:
+                raise SpecificationError(
+                    f"Population.latent_shift[{idx}] must be finite and in [-5, 5], got {val}"
+                )
         if (
             isinstance(self.person_id_offset, bool)
             or not isinstance(self.person_id_offset, int)
@@ -115,6 +127,16 @@ class Population:
                 str(data.get("calendar_start", "2016-01-01")),
                 str(data.get("calendar_end", "2024-12-31")),
             )
+        raw_ls = data.get("latent_shift", (0.0, 0.0, 0.0, 0.0, 0.0))
+        if not isinstance(raw_ls, (list, tuple)) or len(raw_ls) != 5:
+            raise SpecificationError("population.latent_shift must be a 5-element sequence")
+        latent_shift = (
+            float(raw_ls[0]),
+            float(raw_ls[1]),
+            float(raw_ls[2]),
+            float(raw_ls[3]),
+            float(raw_ls[4]),
+        )
         return cls(
             n=data.get("n", 10_000),
             calendar=cal,
@@ -122,6 +144,7 @@ class Population:
             female_fraction=float(data.get("female_fraction", 0.51)),
             deprivation_std=float(data.get("deprivation_std", 1.0)),
             age_shift_years=float(data.get("age_shift_years", 0.0)),
+            latent_shift=latent_shift,
             person_id_offset=data.get("person_id_offset", 0),
         )
 
@@ -135,5 +158,6 @@ class Population:
             "female_fraction": float(self.female_fraction),
             "deprivation_std": float(self.deprivation_std),
             "age_shift_years": float(self.age_shift_years),
+            "latent_shift": [float(v) for v in self.latent_shift],
             "person_id_offset": self.person_id_offset,
         }

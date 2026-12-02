@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from omopsim import _native, cohorts
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
-from omopsim.clinical import KNOWN_PATHWAYS, ClinicalModel, PathwayOverride
+from omopsim.clinical import KNOWN_PATHWAYS, ClinicalCalendarShock, ClinicalModel, PathwayOverride
 from omopsim.cohorts import (
     CohortDefinitionMeta,
     cohort_manifest,
@@ -17,27 +20,71 @@ from omopsim.io import load_parquet_into_duckdb, load_parquet_into_sqlite
 from omopsim.oracle import OracleHandle
 from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
-from omopsim.site import EtlQuirks, MisclassificationProfile, SiteProfile
+from omopsim.site import EtlQuirks, MisclassificationProfile, SiteCalendarShock, SiteProfile
 from omopsim.validate import ValidationCheck, ValidationReport, validate_duckdb, validate_parquet
 from omopsim.vocab import CompiledAthenaSummary, Vocab, compile_athena
 
+if TYPE_CHECKING:
+    from omopsim.network import (
+        SITE_ARCHETYPES,
+        NetworkRun,
+        NetworkSimulation,
+        NetworkSite,
+        ShapleyDecomposition,
+        TransportabilityReport,
+    )
+
 __version__: str = _native.native_version()
+
+_NETWORK_EXPORTS: frozenset[str] = frozenset(
+    {
+        "SITE_ARCHETYPES",
+        "NetworkRun",
+        "NetworkSimulation",
+        "NetworkSite",
+        "ShapleyDecomposition",
+        "TransportabilityReport",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    """Lazily resolve Layer-2 ``omopsim.network`` re-exports (PEP 562)."""
+    if name in _NETWORK_EXPORTS:
+        mod = importlib.import_module("omopsim.network")
+        value = getattr(mod, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "KNOWN_PATHWAYS",
+    "SITE_ARCHETYPES",
+    "ClinicalCalendarShock",
     "ClinicalModel",
     "CohortDefinitionMeta",
     "CompiledAthenaSummary",
     "EtlQuirks",
     "MisclassificationProfile",
+    "NetworkRun",
+    "NetworkSimulation",
+    "NetworkSite",
     "OmopsimError",
     "OracleHandle",
     "PathwayOverride",
     "Population",
+    "ShapleyDecomposition",
     "Simulation",
     "SimulationRun",
+    "SiteCalendarShock",
     "SiteProfile",
     "SpecificationError",
+    "TransportabilityReport",
     "ValidationCheck",
     "ValidationError",
     "ValidationReport",

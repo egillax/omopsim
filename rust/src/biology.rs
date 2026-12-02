@@ -8,11 +8,12 @@
 use crate::calendar::ymd_to_days;
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
-    cad_annual_rate, chf_annual_rate, ckd_annual_rate, copd_annual_rate, death_linear_predictor,
-    dementia_annual_rate, gi_bleed_annual_rate, gi_bleed_celecoxib_log_hr, htn_annual_rate,
-    lipid_annual_rate, malignancy_annual_rate, negative_control_annual_rate,
-    nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn, p_afib_treat_fn, p_celecoxib_fn,
-    p_ppi_fn, pathway_override, pneumonia_alpha_daily, pneumonia_base_daily_rate, pvd_annual_rate,
+    cad_annual_rate, chf_annual_rate, ckd_annual_rate, clinical_shock_multiplier,
+    copd_annual_rate, death_linear_predictor, dementia_annual_rate, gi_bleed_annual_rate,
+    gi_bleed_celecoxib_log_hr, htn_annual_rate, lipid_annual_rate, malignancy_annual_rate,
+    negative_control_annual_rate, nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn,
+    p_afib_treat_fn, p_celecoxib_fn, p_ppi_fn, pathway_override, pneumonia_alpha_daily,
+    pneumonia_base_daily_rate, push_clinical_shock_cuts, pvd_annual_rate,
     sample_hawkes_events_piecewise, sample_piecewise_exp, sample_piecewise_gompertz,
     sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid, stroke_annual_rate,
     stroke_anticoag_log_hr, t2dm_annual_rate, ulcer_annual_rate, year_bin_age, AnticoagArm,
@@ -367,12 +368,13 @@ pub fn simulate_latent_person(
         rng.next_standard_normal(),
         rng.next_standard_normal(),
     ];
+    let ls = spec.population.latent_shift;
     let mu = [
-        0.55 * age_std_start + 0.18 * deprivation - 0.12 * female_f,
-        0.60 * age_std_start + 0.12 * deprivation,
-        -0.08 * age_std_start + 0.25 * female_f + 0.22 * deprivation,
-        0.22 * age_std_start + 0.20 * deprivation,
-        0.65 * age_std_start + 0.15 * deprivation,
+        0.55 * age_std_start + 0.18 * deprivation - 0.12 * female_f + ls[0],
+        0.60 * age_std_start + 0.12 * deprivation + ls[1],
+        -0.08 * age_std_start + 0.25 * female_f + 0.22 * deprivation + ls[2],
+        0.22 * age_std_start + 0.20 * deprivation + ls[3],
+        0.65 * age_std_start + 0.15 * deprivation + ls[4],
     ];
     let mut u = [0.0; 5];
     for i in 0..5 {
@@ -1023,6 +1025,7 @@ pub fn simulate_latent_person(
     if let Some(d) = t2dm_day {
         ami_cuts.push(d);
     }
+    push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut ami_cuts);
     let ami_day = sample_pw(
         rng,
         age25_start,
@@ -1039,7 +1042,7 @@ pub fn simulate_latent_person(
                 htn_day.is_some_and(|d| s >= d),
                 t2dm_day.is_some_and(|d| s >= d),
                 spec,
-            )
+            ) * clinical_shock_multiplier(spec, "cardiometabolic_renal", s)
         },
     );
     if let Some(d) = ami_day {
@@ -1113,6 +1116,7 @@ pub fn simulate_latent_person(
         stroke_cuts.push(s);
         stroke_cuts.push(e);
     }
+    push_clinical_shock_cuts(spec, "afib_stroke", &mut stroke_cuts);
     let stroke_day = sample_pw(
         rng,
         age25_start,
@@ -1134,7 +1138,7 @@ pub fn simulate_latent_person(
                 htn_day.is_some_and(|d| s >= d),
                 ac_now,
                 spec,
-            )
+            ) * clinical_shock_multiplier(spec, "afib_stroke", s)
         },
     );
     if let Some(d) = stroke_day {
@@ -1158,6 +1162,7 @@ pub fn simulate_latent_person(
         gi_cuts.push(s);
         gi_cuts.push(e);
     }
+    push_clinical_shock_cuts(spec, "oa_nsaid_gibleed", &mut gi_cuts);
     let gi_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &gi_cuts);
     let mut gi_intervals = Vec::with_capacity(gi_pts.len());
     for win in gi_pts.windows(2) {
@@ -1182,7 +1187,7 @@ pub fn simulate_latent_person(
                 on_ppi_now,
                 nsaid_now,
                 spec,
-            ),
+            ) * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s),
         });
     }
     let gi_bleed_days =
@@ -1218,7 +1223,8 @@ pub fn simulate_latent_person(
         }
     }
     acute_inf_days.sort_unstable();
-    let pneum_cuts: Vec<i32> = copd_day.into_iter().collect();
+    let mut pneum_cuts: Vec<i32> = copd_day.into_iter().collect();
+    push_clinical_shock_cuts(spec, "respiratory_infection", &mut pneum_cuts);
     let pneum_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &pneum_cuts);
     let mut pneum_base_intervals = Vec::with_capacity(pneum_pts.len());
     for win in pneum_pts.windows(2) {
@@ -1233,7 +1239,7 @@ pub fn simulate_latent_person(
                 age,
                 copd_day.is_some_and(|cd| s >= cd),
                 spec,
-            ),
+            ) * clinical_shock_multiplier(spec, "respiratory_infection", s),
         });
     }
     let pneum_days = sample_hawkes_events_piecewise(

@@ -1611,36 +1611,43 @@ fn flush_chunk(
     for obs in persons {
         let lp = &obs.latent;
         let pid = lp.person_id + pid_offset;
-        let (yob, mob, dob) = days_to_ymd(lp.birth_day);
 
-        p_id.append_value(pid);
-        p_gen.append_value(lp.gender_concept_id);
-        p_yob.append_value(yob);
-        p_mob.append_value(mob as i32);
-        p_dob.append_value(dob as i32);
-        p_bdt.append_value(days_to_timestamp_us(lp.birth_day, 0));
-        p_race.append_value(lp.race_concept_id);
-        p_eth.append_value(lp.ethnicity_concept_id);
-        p_loc.append_value(lp.location_id);
-        p_prov.append_value(lp.provider_id);
-        p_cs.append_value(lp.care_site_id);
-        fmt_buf.clear();
-        let _ = write!(&mut fmt_buf, "P{pid:09}");
-        p_src.append_value(&fmt_buf);
-        p_gsrc.append_value(if lp.gender_concept_id == 8532 { "F" } else { "M" });
-        p_gsrc_id.append_null();
-        p_rsrc.append_value(match lp.race_concept_id {
-            8527 => "R8527",
-            8516 => "R8516",
-            8515 => "R8515",
-            8557 => "R8557",
-            8657 => "R8657",
-            _ => "R0",
-        });
-        p_rsrc_id.append_null();
-        p_esrc.append_value(if lp.ethnicity_concept_id == 38003563 { "Hispanic" } else { "Not Hispanic" });
-        p_esrc_id.append_null();
-        stats.persons += 1;
+        if !obs.obs_periods.is_empty() {
+            let (yob, mob, dob) = days_to_ymd(lp.birth_day);
+
+            p_id.append_value(pid);
+            p_gen.append_value(lp.gender_concept_id);
+            p_yob.append_value(yob);
+            p_mob.append_value(mob as i32);
+            p_dob.append_value(dob as i32);
+            p_bdt.append_value(days_to_timestamp_us(lp.birth_day, 0));
+            p_race.append_value(lp.race_concept_id);
+            p_eth.append_value(lp.ethnicity_concept_id);
+            p_loc.append_value(lp.location_id);
+            p_prov.append_value(lp.provider_id);
+            p_cs.append_value(lp.care_site_id);
+            fmt_buf.clear();
+            let _ = write!(&mut fmt_buf, "P{pid:09}");
+            p_src.append_value(&fmt_buf);
+            p_gsrc.append_value(if lp.gender_concept_id == 8532 { "F" } else { "M" });
+            p_gsrc_id.append_null();
+            p_rsrc.append_value(match lp.race_concept_id {
+                8527 => "R8527",
+                8516 => "R8516",
+                8515 => "R8515",
+                8557 => "R8557",
+                8657 => "R8657",
+                _ => "R0",
+            });
+            p_rsrc_id.append_null();
+            p_esrc.append_value(if lp.ethnicity_concept_id == 38003563 {
+                "Hispanic"
+            } else {
+                "Not Hispanic"
+            });
+            p_esrc_id.append_null();
+            stats.persons += 1;
+        }
 
         for p in &obs.obs_periods {
             seq.obs_period += 1;
