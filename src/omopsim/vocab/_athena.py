@@ -564,6 +564,12 @@ def _compile_csvs_with_duckdb(
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD10CM'
                       AND src.invalid_reason IS NULL
+                      AND NOT (
+                          src.concept_code LIKE 'O%'
+                          OR src.concept_code LIKE 'P%'
+                          OR src.concept_code LIKE 'Q%'
+                      )
+                      AND NOT regexp_matches(lower(src.concept_name), {sex_pregnancy_regex})
                 ),
                 src_icd10 AS (
                     SELECT
@@ -593,6 +599,10 @@ def _compile_csvs_with_duckdb(
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD9CM'
                       AND src.invalid_reason IS NULL
+                      AND NOT regexp_matches(
+                          src.concept_code, '^(6[3-7][0-9]|7[4-7][0-9]|V2[2-478])'
+                      )
+                      AND NOT regexp_matches(lower(src.concept_name), {sex_pregnancy_regex})
                 ),
                 src_icd9 AS (
                     SELECT
@@ -705,6 +715,12 @@ def _compile_csvs_with_duckdb(
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD10CM'
                       AND src.invalid_reason IS NULL
+                      AND NOT (
+                          src.concept_code LIKE 'O%'
+                          OR src.concept_code LIKE 'P%'
+                          OR src.concept_code LIKE 'Q%'
+                      )
+                      AND NOT regexp_matches(lower(src.concept_name), {sex_pregnancy_regex})
                 ),
                 src_icd10 AS (
                     SELECT
