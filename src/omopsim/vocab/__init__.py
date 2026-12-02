@@ -8,9 +8,30 @@ from typing import Any, Literal
 
 from omopsim import _rust
 from omopsim._errors import SpecificationError, VocabularyError
-from omopsim.vocab._athena import CompiledAthenaSummary, compile_athena
+from omopsim.vocab._athena import (
+    BACKGROUND_CLOUD_FILENAME,
+    DRUG_LEAF_INDEX_FILENAME,
+    LEAF_INDEX_FILENAME,
+    PATHWAY_ANCHOR_CONDITIONS,
+    PATHWAY_DRUG_INGREDIENTS,
+    CompiledAthenaSummary,
+    compile_athena,
+    export_athena_compile_sql,
+)
 
-__all__ = ["CompiledAthenaSummary", "Vocab", "VocabTier", "compile_athena", "core_vocab_dir"]
+__all__ = [
+    "BACKGROUND_CLOUD_FILENAME",
+    "DRUG_LEAF_INDEX_FILENAME",
+    "LEAF_INDEX_FILENAME",
+    "PATHWAY_ANCHOR_CONDITIONS",
+    "PATHWAY_DRUG_INGREDIENTS",
+    "CompiledAthenaSummary",
+    "Vocab",
+    "VocabTier",
+    "compile_athena",
+    "core_vocab_dir",
+    "export_athena_compile_sql",
+]
 
 VocabTier = Literal["core", "athena"]
 

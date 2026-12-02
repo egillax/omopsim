@@ -102,13 +102,14 @@ pub fn write_embedded_core_vocab(cdm_dir: &Path, is_v55: bool) -> Result<(), Str
 /// Hashes the Rust scattering indices plus vocabulary metadata so moving the cache directory
 /// preserves the digest while modifying index contents changes it.
 pub fn athena_dir_content_sha256(vocab_dir: &Path) -> Result<String, String> {
-    let files = [
+    let required_files = [
         "_omopsim_background_cloud.parquet",
         "_omopsim_leaf_index.parquet",
         "vocabulary.parquet",
     ];
+    let optional_files = ["_omopsim_drug_leaf_index.parquet"];
     let mut h = Sha256::new();
-    for name in files {
+    for name in required_files {
         let path = vocab_dir.join(name);
         let bytes = fs::read(&path)
             .map_err(|e| format!("failed to read Athena vocab file {}: {e}", path.display()))?;
@@ -116,6 +117,17 @@ pub fn athena_dir_content_sha256(vocab_dir: &Path) -> Result<String, String> {
         h.update(&[0u8]);
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(&bytes);
+    }
+    for name in optional_files {
+        let path = vocab_dir.join(name);
+        if path.is_file() {
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("failed to read Athena vocab file {}: {e}", path.display()))?;
+            h.update(name.as_bytes());
+            h.update(&[0u8]);
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
     }
     Ok(h.finalize_hex())
 }

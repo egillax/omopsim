@@ -69,6 +69,8 @@ pub struct ClinicalSpec {
     pub background_cloud_size: usize,
     #[serde(default = "default_one")]
     pub baseline_hazard_multiplier: f64,
+    #[serde(default)]
+    pub chronic_recognition_lag_days: f64,
     pub overrides: Vec<PathwayOverrideSpec>,
 }
 
@@ -79,6 +81,29 @@ pub struct EtlQuirksSpec {
     pub drop_death_table: bool,
     pub truncate_lookback_days: Option<u32>,
     pub day0_outcome_leakage_prob: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MisclassificationSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub rule_out_fp_per_visit_prob: f64,
+    #[serde(default)]
+    pub reverse_miscode_prob: f64,
+    #[serde(default = "default_one")]
+    pub ascertainment_scale: f64,
+}
+
+impl Default for MisclassificationSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rule_out_fp_per_visit_prob: 0.0,
+            reverse_miscode_prob: 0.0,
+            ascertainment_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -95,6 +120,8 @@ pub struct SiteProfileSpec {
     #[serde(default = "default_one")]
     pub baseline_hazard_multiplier: f64,
     pub quirks: EtlQuirksSpec,
+    #[serde(default)]
+    pub misclassification: MisclassificationSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -244,6 +271,14 @@ impl SimulationSpec {
                 "clinical.baseline_hazard_multiplier must be finite and in (0.0, 100.0]".to_string(),
             );
         }
+        if !self.clinical.chronic_recognition_lag_days.is_finite()
+            || !(0.0..=730.0).contains(&self.clinical.chronic_recognition_lag_days)
+        {
+            return Err(
+                "clinical.chronic_recognition_lag_days must be finite and in [0.0, 730.0]"
+                    .to_string(),
+            );
+        }
         let mut seen_pathways: HashSet<&str> = HashSet::new();
         for ov in &self.clinical.overrides {
             if !matches!(
@@ -373,6 +408,30 @@ impl SimulationSpec {
                 "site.quirks.day0_outcome_leakage_prob must be finite and in [0.0, 1.0]".to_string(),
             );
         }
+        let mc = &self.site.misclassification;
+        if !mc.rule_out_fp_per_visit_prob.is_finite()
+            || !(0.0..=0.5).contains(&mc.rule_out_fp_per_visit_prob)
+        {
+            return Err(
+                "site.misclassification.rule_out_fp_per_visit_prob must be finite and in [0.0, 0.5]"
+                    .to_string(),
+            );
+        }
+        if !mc.reverse_miscode_prob.is_finite() || !(0.0..=0.5).contains(&mc.reverse_miscode_prob) {
+            return Err(
+                "site.misclassification.reverse_miscode_prob must be finite and in [0.0, 0.5]"
+                    .to_string(),
+            );
+        }
+        if !mc.ascertainment_scale.is_finite()
+            || mc.ascertainment_scale <= 0.0
+            || mc.ascertainment_scale > 1.0
+        {
+            return Err(
+                "site.misclassification.ascertainment_scale must be finite and in (0.0, 1.0]"
+                    .to_string(),
+            );
+        }
         match self.vocab.tier.as_str() {
             "core" => {}
             "athena" => {
@@ -418,6 +477,7 @@ mod tests {
                 negative_control_count: 25,
                 background_cloud_size: 1500,
                 baseline_hazard_multiplier: 1.0,
+                chronic_recognition_lag_days: 0.0,
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -438,6 +498,7 @@ mod tests {
                     truncate_lookback_days: None,
                     day0_outcome_leakage_prob: 0.0,
                 },
+                misclassification: MisclassificationSpec::default(),
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

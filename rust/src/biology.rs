@@ -140,6 +140,9 @@ pub struct LatentCondition {
     pub pathway: &'static str,
     pub concept_id: i32,
     pub onset_day: i32,
+    /// Clinical recognition day (`>= onset_day`); equals `onset_day` unless
+    /// `clinical.chronic_recognition_lag_days > 0` for chronic diseases.
+    pub recognition_day: i32,
     pub is_chronic: bool,
     pub severity: EventSeverity,
     pub is_negative_control: bool,
@@ -409,23 +412,30 @@ pub fn simulate_latent_person(
     let mut conditions = Vec::with_capacity(20);
     let mut treatments = Vec::with_capacity(10);
 
-    let mut push_cond = |pathway: &'static str,
-                         concept_id: i32,
-                         onset_day: i32,
-                         is_chronic: bool,
-                         severity: EventSeverity,
-                         is_negative_control: bool| {
+    #[allow(clippy::too_many_arguments)]
+    fn add_cond(
+        conditions: &mut Vec<LatentCondition>,
+        cal_end: i32,
+        birth_day: i32,
+        pathway: &'static str,
+        concept_id: i32,
+        onset_day: i32,
+        is_chronic: bool,
+        severity: EventSeverity,
+        is_negative_control: bool,
+    ) {
         if onset_day <= cal_end && onset_day >= birth_day {
             conditions.push(LatentCondition {
                 pathway,
                 concept_id,
                 onset_day,
+                recognition_day: onset_day,
                 is_chronic,
                 severity,
                 is_negative_control,
             });
         }
-    };
+    }
 
     // -----------------------------------------------------------------------
     // Stage 2: Upstream Chronic Diseases (strictly forward-in-time piecewise hazards)
@@ -435,36 +445,36 @@ pub fn simulate_latent_person(
         htn_annual_rate(u, age, spec)
     });
     if let Some(d) = htn_day {
-        push_cond("cardiometabolic_renal", COND_HTN, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_HTN, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     let lipid_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         lipid_annual_rate(u, age, spec)
     });
     if let Some(d) = lipid_day {
-        push_cond("cardiometabolic_renal", COND_HYPERLIPID, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_HYPERLIPID, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     let t2dm_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         t2dm_annual_rate(u, age, spec)
     });
     if let Some(d) = t2dm_day {
-        push_cond("cardiometabolic_renal", COND_T2DM, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_T2DM, d, true, EventSeverity::ChronicOutpatient, false);
         // Microvascular diabetic complications strictly after T2DM onset
         if let Some(dn) = sample_pw(rng, d + 90, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
             0.032 * (0.65 * u[1]).exp()
         }) {
-            push_cond("cardiometabolic_renal", COND_DIAB_NEPHRO, dn, true, EventSeverity::ChronicOutpatient, false);
+            add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_DIAB_NEPHRO, dn, true, EventSeverity::ChronicOutpatient, false);
         }
         if let Some(dr) = sample_pw(rng, d + 90, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
             0.025 * (0.50 * u[0]).exp()
         }) {
-            push_cond("cardiometabolic_renal", COND_DIAB_RETINO, dr, true, EventSeverity::ChronicOutpatient, false);
+            add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_DIAB_RETINO, dr, true, EventSeverity::ChronicOutpatient, false);
         }
         if let Some(dneu) = sample_pw(rng, d + 60, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
             0.035 * (0.45 * u[0]).exp()
         }) {
-            push_cond("cardiometabolic_renal", COND_DIAB_NEURO, dneu, true, EventSeverity::ChronicOutpatient, false);
+            add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_DIAB_NEURO, dneu, true, EventSeverity::ChronicOutpatient, false);
         }
     }
 
@@ -481,7 +491,7 @@ pub fn simulate_latent_person(
         |s, age| ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec),
     );
     if let Some(d) = ckd_day {
-        push_cond("cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // CAD elevated strictly after HTN, T2DM, and Hyperlipidemia onsets
@@ -516,7 +526,7 @@ pub fn simulate_latent_person(
         },
     );
     if let Some(d) = cad_day {
-        push_cond("cardiometabolic_renal", COND_CAD, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CAD, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // PVD elevated strictly after T2DM and HTN onsets
@@ -545,7 +555,7 @@ pub fn simulate_latent_person(
             )
         },
     ) {
-        push_cond("cardiometabolic_renal", COND_PVD, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_PVD, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // AFib, Peptic Ulcer, Osteoarthritis
@@ -553,21 +563,21 @@ pub fn simulate_latent_person(
         afib_annual_rate(u, age, spec)
     });
     if let Some(d) = afib_day {
-        push_cond("afib_stroke", COND_AFIB, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "afib_stroke", COND_AFIB, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     let ulcer_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         ulcer_annual_rate(u, age, spec)
     });
     if let Some(d) = ulcer_day {
-        push_cond("oa_nsaid_gibleed", COND_PEPTIC_ULCER, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "oa_nsaid_gibleed", COND_PEPTIC_ULCER, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     let oa_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         oa_annual_rate(u, age, spec)
     });
     if let Some(d) = oa_day {
-        push_cond("oa_nsaid_gibleed", COND_OA, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "oa_nsaid_gibleed", COND_OA, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // Mental health chronic conditions
@@ -576,18 +586,18 @@ pub fn simulate_latent_person(
         0.032 * dep_mult * (0.80 * u[2] + 0.25 * female_f).exp()
     });
     if let Some(d) = dep_day {
-        push_cond("depression_mental_health", COND_DEPRESSION, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_DEPRESSION, d, true, EventSeverity::ChronicOutpatient, false);
     }
     if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
         0.028 * dep_mult * (0.75 * u[2]).exp()
     }) {
-        push_cond("depression_mental_health", COND_ANXIETY, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_ANXIETY, d, true, EventSeverity::ChronicOutpatient, false);
     }
     if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         let a = (age - 50.0) / 18.0;
         0.025 * dep_mult * (0.60 * u[2] + 0.20 * a).exp()
     }) {
-        push_cond("depression_mental_health", COND_INSOMNIA, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_INSOMNIA, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // Respiratory chronic conditions
@@ -596,13 +606,13 @@ pub fn simulate_latent_person(
         copd_annual_rate(u, age, spec)
     });
     if let Some(d) = copd_day {
-        push_cond("respiratory_infection", COND_COPD, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_COPD, d, true, EventSeverity::ChronicOutpatient, false);
     }
     if let Some(d) = sample_pw(rng, lookback_start, cal_end_excl, cal_start, birth_day, 1.0, &[], |_, age| {
         let a = (age - 50.0) / 18.0;
         0.016 * resp_mult * (0.75 * u[3] - 0.25 * a).exp()
     }) {
-        push_cond("respiratory_infection", COND_ASTHMA, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_ASTHMA, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // Aging / Charlson chronic conditions (Dementia gated by time-varying age >= 55!)
@@ -610,30 +620,61 @@ pub fn simulate_latent_person(
         dementia_annual_rate(u, age, spec)
     });
     if let Some(d) = dem_day {
-        push_cond("aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
     }
     let malig_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
         malignancy_annual_rate(u, age, spec)
     });
     if let Some(d) = malig_day {
-        push_cond("aging_dementia", COND_MALIGNANCY, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_MALIGNANCY, d, true, EventSeverity::ChronicOutpatient, false);
     }
     if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
         0.006 * (0.55 * u[4] + 0.35 * u[2]).exp()
     }) {
-        push_cond("aging_dementia", COND_LIVER, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_LIVER, d, true, EventSeverity::ChronicOutpatient, false);
     }
     if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
         0.005 * (0.50 * u[3] + 0.35 * female_f).exp()
     }) {
-        push_cond("aging_dementia", COND_RA, d, true, EventSeverity::ChronicOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_RA, d, true, EventSeverity::ChronicOutpatient, false);
     }
 
     // -----------------------------------------------------------------------
-    // Stage 3: Treatments (strictly after onset, exact P(A = a_i | X_i) propensities)
+    // Stage 2b: Optional Layer-1 Chronic Disease Recognition Lag
+    //
+    // Uses dedicated `FeatureTag::BioRecognition` RNG so enabling or changing
+    // `chronic_recognition_lag_days` never perturbs chronic onset or acute RNG draws,
+    // and consumes zero draws when `chronic_recognition_lag_days == 0.0`.
+    // -----------------------------------------------------------------------
+    let mean_rec_lag = spec.clinical.chronic_recognition_lag_days;
+    let mut rec_rng = Pcg64::for_person_feature(
+        spec.seed,
+        person_id as u64,
+        StreamDomain::Biology,
+        FeatureTag::BioRecognition,
+    );
+    if mean_rec_lag > 0.0 {
+        for c in &mut conditions {
+            if c.is_chronic {
+                let lag = (rec_rng.next_exponential() * mean_rec_lag)
+                    .round()
+                    .min(1_095.0) as i32;
+                c.recognition_day = c.onset_day.saturating_add(lag);
+            }
+        }
+    }
+    fn find_rec_day(conditions: &[LatentCondition], cid: i32) -> Option<i32> {
+        conditions
+            .iter()
+            .find(|c| c.concept_id == cid)
+            .map(|c| c.recognition_day)
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 3: Treatments (strictly after recognition, exact P(A = a_i | X_i) propensities)
     // -----------------------------------------------------------------------
     rebind_bio(rng, FeatureTag::BioTreatments);
-    if let Some(d) = htn_day {
+    if let Some(d) = find_rec_day(&conditions, COND_HTN) {
         let tx_start = d + 7;
         if tx_start <= cal_end {
             let is_acei = rng.next_bernoulli(0.62);
@@ -651,7 +692,7 @@ pub fn simulate_latent_person(
         }
     }
 
-    if let Some(d) = lipid_day {
+    if let Some(d) = find_rec_day(&conditions, COND_HYPERLIPID) {
         let tx_start = d + 14;
         if tx_start <= cal_end && rng.next_bernoulli(0.70) {
             treatments.push(LatentTreatment {
@@ -667,7 +708,7 @@ pub fn simulate_latent_person(
         }
     }
 
-    if let Some(d) = t2dm_day {
+    if let Some(d) = find_rec_day(&conditions, COND_T2DM) {
         let met_start = d + 7;
         if met_start <= cal_end {
             treatments.push(LatentTreatment {
@@ -718,7 +759,7 @@ pub fn simulate_latent_person(
         }
     }
 
-    if let Some(d) = cad_day {
+    if let Some(d) = find_rec_day(&conditions, COND_CAD) {
         let asp_start = d + 3;
         if asp_start <= cal_end {
             treatments.push(LatentTreatment {
@@ -737,7 +778,7 @@ pub fn simulate_latent_person(
     // AFib -> Anticoagulation (immediate decision at afib_day, adherence-driven memoryless stop)
     let mut anticoag_arm = AnticoagArm::None;
     let mut anticoag_window: Option<(i32, i32)> = None;
-    if let Some(d) = afib_day {
+    if let Some(d) = find_rec_day(&conditions, COND_AFIB).filter(|&rd| rd <= cal_end) {
         let init_day = d;
         let age_init = ((i64::from(init_day) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(18.0);
         let p_treat = p_afib_treat_fn(
@@ -800,7 +841,7 @@ pub fn simulate_latent_person(
     let mut nsaid_arm = NsaidArm::None;
     let mut nsaid_window: Option<(i32, i32)> = None;
     let mut ppi_window: Option<(i32, i32)> = None;
-    if let Some(d) = oa_day {
+    if let Some(d) = find_rec_day(&conditions, COND_OA).filter(|&rd| rd <= cal_end) {
         if let Some(init_day) = sample_piecewise_exp(
             rng,
             &[HazardInterval {
@@ -888,7 +929,7 @@ pub fn simulate_latent_person(
     }
 
     // Depression -> SSRI/SNRI + active-exposure Nausea (strictly within [ad_start + 1, ad_stop])
-    if let Some(d) = dep_day {
+    if let Some(d) = find_rec_day(&conditions, COND_DEPRESSION) {
         let ad_start = d + 3;
         if ad_start <= cal_end {
             let ad = match rng.next_u64() % 4 {
@@ -926,12 +967,12 @@ pub fn simulate_latent_person(
                     annual_rate: nausea_rate,
                 }],
             ) {
-                push_cond("depression_mental_health", COND_NAUSEA, nd, false, EventSeverity::AcuteOutpatient, false);
+                add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_NAUSEA, nd, false, EventSeverity::AcuteOutpatient, false);
             }
         }
     }
 
-    if let Some(d) = copd_day {
+    if let Some(d) = find_rec_day(&conditions, COND_COPD) {
         let inh_start = d + 5;
         if inh_start <= cal_end {
             let is_alb = rng.next_bernoulli(0.55);
@@ -949,7 +990,7 @@ pub fn simulate_latent_person(
         }
     }
 
-    if let Some(d) = dem_day {
+    if let Some(d) = find_rec_day(&conditions, COND_DEMENTIA) {
         let dem_start = d + 14;
         if dem_start <= cal_end {
             let is_don = rng.next_bernoulli(0.65);
@@ -1002,7 +1043,7 @@ pub fn simulate_latent_person(
         },
     );
     if let Some(d) = ami_day {
-        push_cond("cardiometabolic_renal", COND_AMI, d, false, EventSeverity::Inpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_AMI, d, false, EventSeverity::Inpatient, false);
         let bb_start = d + 2;
         if bb_start <= cal_end {
             treatments.push(LatentTreatment {
@@ -1031,8 +1072,21 @@ pub fn simulate_latent_person(
         |s, age| chf_annual_rate(u, age, ami_day.is_some_and(|ad| s >= ad), spec),
     );
     if let Some(d) = chf_day {
-        push_cond("cardiometabolic_renal", COND_CHF, d, true, EventSeverity::ChronicOutpatient, false);
-        let fur_start = d + 5;
+        let chf_rec = if mean_rec_lag > 0.0 {
+            let lag = (rec_rng.next_exponential() * mean_rec_lag)
+                .round()
+                .min(1_095.0) as i32;
+            d.saturating_add(lag)
+        } else {
+            d
+        };
+        add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CHF, d, true, EventSeverity::ChronicOutpatient, false);
+        if let Some(last) = conditions.last_mut() {
+            if last.concept_id == COND_CHF && last.onset_day == d {
+                last.recognition_day = chf_rec;
+            }
+        }
+        let fur_start = chf_rec + 5;
         if fur_start <= cal_end {
             treatments.push(LatentTreatment {
                 pathway: "cardiometabolic_renal",
@@ -1084,7 +1138,7 @@ pub fn simulate_latent_person(
         },
     );
     if let Some(d) = stroke_day {
-        push_cond("afib_stroke", COND_STROKE, d, false, EventSeverity::Inpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "afib_stroke", COND_STROKE, d, false, EventSeverity::Inpatient, false);
     }
 
     // 4d. Gastrointestinal Hemorrhage (recurrent 45d gap, strictly active NSAID/PPI/Anticoag/Ulcer!)
@@ -1134,7 +1188,7 @@ pub fn simulate_latent_person(
     let gi_bleed_days =
         sample_piecewise_recurrent(rng, &gi_intervals, GI_BLEED_REFRACTORY_DAYS, 3);
     for &bleed_day in &gi_bleed_days {
-        push_cond("oa_nsaid_gibleed", COND_GIBLEED, bleed_day, false, EventSeverity::Inpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "oa_nsaid_gibleed", COND_GIBLEED, bleed_day, false, EventSeverity::Inpatient, false);
     }
 
     // 4e. Seasonal Influenza, COVID-19 waves -> Hawkes Pneumonia -> Sepsis
@@ -1142,7 +1196,7 @@ pub fn simulate_latent_person(
     let mut acute_inf_days =
         sample_seasonal_recurrent(rng, cal_start, cal_end_excl, flu_rate, 0.65, 15.0, 120, 3);
     for &d in &acute_inf_days {
-        push_cond("respiratory_infection", COND_INFLUENZA, d, false, EventSeverity::AcuteOutpatient, false);
+        add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_INFLUENZA, d, false, EventSeverity::AcuteOutpatient, false);
     }
     let covid_start = ymd_to_days(2020, 3, 1).max(cal_start);
     let mut covid_days = Vec::new();
@@ -1159,7 +1213,7 @@ pub fn simulate_latent_person(
             2,
         );
         for &d in &covid_days {
-            push_cond("respiratory_infection", COND_COVID19, d, false, EventSeverity::AcuteOutpatient, false);
+            add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_COVID19, d, false, EventSeverity::AcuteOutpatient, false);
             acute_inf_days.push(d);
         }
     }
@@ -1205,7 +1259,7 @@ pub fn simulate_latent_person(
         } else {
             EventSeverity::Emergency
         };
-        push_cond("respiratory_infection", COND_PNEUMONIA, p_day, false, sev, false);
+        add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_PNEUMONIA, p_day, false, sev, false);
         let is_amox = rng.next_bernoulli(0.55);
         let abx = if is_amox { DRUG_AMOXICILLIN } else { DRUG_AZITHROMYCIN };
         treatments.push(LatentTreatment {
@@ -1223,7 +1277,7 @@ pub fn simulate_latent_person(
         {
             let s_day = p_day + 1 + (rng.next_uniform_open01() * 4.0) as i32;
             if s_day <= cal_end {
-                push_cond("respiratory_infection", COND_SEPSIS, s_day, false, EventSeverity::CriticalIcu, false);
+                add_cond(&mut conditions, cal_end, birth_day, "respiratory_infection", COND_SEPSIS, s_day, false, EventSeverity::CriticalIcu, false);
                 sepsis_days.push(s_day);
             }
         }
@@ -1256,7 +1310,7 @@ pub fn simulate_latent_person(
             });
         }
         if let Some(d) = sample_piecewise_exp(rng, &nc_intervals) {
-            push_cond("negative_control", nc_concept, d, false, EventSeverity::AcuteOutpatient, true);
+            add_cond(&mut conditions, cal_end, birth_day, "negative_control", nc_concept, d, false, EventSeverity::AcuteOutpatient, true);
         }
     }
 
@@ -1276,7 +1330,7 @@ pub fn simulate_latent_person(
         }
         for ev_day in sample_piecewise_recurrent(rng, &bg_intervals, 14, 10) {
             let idx = sample_zipf_index(rng, bg_cloud_size);
-            push_cond(
+            add_cond(&mut conditions, cal_end, birth_day, 
                 "background_cloud",
                 BG_COND_BASE_ID + idx as i32,
                 ev_day,

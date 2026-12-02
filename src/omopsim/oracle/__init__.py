@@ -26,13 +26,26 @@ from omopsim.oracle.epi import (
 from omopsim.oracle.epi import (
     NEGATIVE_CONTROL_IDS as _NEGATIVE_CONTROL_IDS,
 )
+from omopsim.oracle.phenotype import (
+    ConfidenceInterval,
+    LagSummary,
+    PhenotypeEvaluationReport,
+    PhenotypeMetrics,
+    PhenotypeMode,
+    evaluate_phenotype,
+)
 
 _EPOCH = date(1970, 1, 1)
 _NO_DAY = -(2**31)
 
 __all__ = [
     "CONDITION_ALIASES",
+    "ConfidenceInterval",
+    "LagSummary",
     "OracleHandle",
+    "PhenotypeEvaluationReport",
+    "PhenotypeMetrics",
+    "PhenotypeMode",
     "ResolvedCondition",
     "resolve_condition",
 ]
@@ -204,6 +217,13 @@ class OracleHandle:
     def treatment_table(self) -> pa.Table:
         """Read ``oracle_treatment.parquet`` as a PyArrow table."""
         return pq.read_table(self.path / "oracle_treatment.parquet")
+
+    def coded_event_table(self) -> pa.Table | None:
+        """Read ``oracle_coded_event.parquet`` if present in ``oracle/``, else ``None``."""
+        coded_path = self.path / "oracle_coded_event.parquet"
+        if not coded_path.is_file():
+            return None
+        return pq.read_table(coded_path)
 
     def _prepare_cohort_features(
         self,
@@ -727,4 +747,71 @@ class OracleHandle:
             stratify_by=stratify_by,
             min_age=min_age,
             max_age=max_age,
+        )
+
+    def evaluate_phenotype(
+        self,
+        cohort: pa.Table | dict[str, Any],
+        true_condition: int | str,
+        *,
+        mode: Literal["person_prevalent", "person_incident", "episode"] = "person_prevalent",
+        population: pa.Table | Sequence[int] | None = None,
+        calendar: tuple[str, str] | None = None,
+        index_window_days: tuple[int, int] = (-30, 90),
+        stratify_by: Sequence[Literal["sex", "age_group"]] = (),
+        bootstrap_samples: int = 200,
+        seed: int = 42,
+    ) -> PhenotypeEvaluationReport:
+        """Evaluate a phenotype cohort against Layer-1 biological oracle truth.
+
+        Supports three complementary evaluation modes:
+
+        - ``"person_prevalent"``: Person-level classification across ``population``
+          (or all simulated persons) with exact Wilson 95% CIs for sensitivity,
+          specificity, PPV, and NPV and bootstrap 95% CI for F1.
+        - ``"person_incident"``: Person-level incident classification among persons
+          alive and disease-free at ``calendar`` start with ``index_window_days``
+          matching (out-of-window entries count as both FP and FN).
+        - ``"episode"``: Deterministic greedy 1-to-1 per-person episode matching with
+          person-clustered bootstrap 95% CIs for sensitivity, PPV, and F1.
+
+        Args:
+            cohort: Table or dict with ``(person_id | subject_id,
+                cohort_start_date | index_date)``.
+            true_condition: Standard OMOP integer ``condition_concept_id`` or
+                canonical string alias (e.g., ``"ami"``, ``"stroke"``, ``"gi_bleed"``,
+                ``"t2dm"``, ``"afib"``, ``"pneumonia"``, ``"death"``, or
+                ``"negative_control:<0..24>"``).
+            mode: Evaluation mode (``"person_prevalent"``, ``"person_incident"``, or
+                ``"episode"``).
+            population: Optional evaluation denominator as a PyArrow table
+                (``person_id`` or ``subject_id`` column) or sequence of integer
+                ``person_id``s. Defaults to all persons in ``oracle_person.parquet``.
+            calendar: Optional inclusive ``(start_date, end_date)`` ISO-8601 window.
+                Defaults to the simulation's ``(calendar_start, calendar_end)``.
+            index_window_days: Inclusive ``(lo, hi)`` signed day tolerance
+                ``lo <= (cohort_start_date - true_onset_date).days <= hi`` for
+                ``"person_incident"`` and ``"episode"`` modes.
+            stratify_by: Optional sequence of stratification dimensions from
+                ``{"sex", "age_group"}`` evaluated at ``calendar`` start date.
+            bootstrap_samples: Number of bootstrap resamples for F1 CI (person modes)
+                and person-clustered sensitivity/PPV/F1 CIs (episode mode).
+            seed: Non-negative integer seed for ``numpy.random.default_rng``.
+
+        Returns:
+            A :class:`PhenotypeEvaluationReport` containing overall and per-stratum
+            metrics, lag distributions, and unobserved true case counts.
+        """
+        return evaluate_phenotype(
+            self.path,
+            self.spec_json(),
+            cohort,
+            true_condition,
+            mode=mode,
+            population=population,
+            calendar=calendar,
+            index_window_days=index_window_days,
+            stratify_by=stratify_by,
+            bootstrap_samples=bootstrap_samples,
+            seed=seed,
         )

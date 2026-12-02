@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    Date32Builder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
+    BooleanBuilder, Date32Builder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
     TimestampMicrosecondBuilder, UInt32Builder, UInt64Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
@@ -413,6 +413,19 @@ fn schema_oracle_treatment() -> SchemaRef {
         f("stop_date", DataType::Date32, false),
         f("true_propensity", DataType::Float64, true),
         f("true_log_hr", DataType::Float64, false),
+    ]))
+}
+
+fn schema_oracle_coded_event() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        f("condition_occurrence_id", DataType::Int64, false),
+        f("person_id", DataType::Int64, false),
+        f("condition_concept_id", DataType::Int32, false),
+        f("target_anchor_concept_id", DataType::Int32, false),
+        f("condition_start_date", DataType::Date32, false),
+        f("is_tp", DataType::Boolean, false),
+        f("matched_onset_date", DataType::Date32, true),
+        f("source_kind", DataType::Utf8, false),
     ]))
 }
 
@@ -1116,6 +1129,7 @@ pub fn generate_to_parquet(
     let s_operson = schema_oracle_person();
     let s_oonset = schema_oracle_disease_onset();
     let s_otreat = schema_oracle_treatment();
+    let s_ocoded = schema_oracle_coded_event();
     let mut w_operson = if write_oracle {
         Some(open_writer(&oracle_dir.join("oracle_person.parquet"), s_operson.clone())?)
     } else {
@@ -1128,6 +1142,11 @@ pub fn generate_to_parquet(
     };
     let mut w_otreat = if write_oracle {
         Some(open_writer(&oracle_dir.join("oracle_treatment.parquet"), s_otreat.clone())?)
+    } else {
+        None
+    };
+    let mut w_ocoded = if write_oracle {
+        Some(open_writer(&oracle_dir.join("oracle_coded_event.parquet"), s_ocoded.clone())?)
     } else {
         None
     };
@@ -1216,6 +1235,7 @@ pub fn generate_to_parquet(
                 (&s_operson, w_operson.as_mut()),
                 (&s_oonset, w_oonset.as_mut()),
                 (&s_otreat, w_otreat.as_mut()),
+                (&s_ocoded, w_ocoded.as_mut()),
             )
         };
         match &custom_pool {
@@ -1253,6 +1273,9 @@ pub fn generate_to_parquet(
     if let Some(w) = w_otreat {
         w.close().map_err(|e| format!("failed closing oracle_treatment.parquet: {e}"))?;
     }
+    if let Some(w) = w_ocoded {
+        w.close().map_err(|e| format!("failed closing oracle_coded_event.parquet: {e}"))?;
+    }
 
     Ok(stats)
 }
@@ -1281,6 +1304,7 @@ fn flush_chunk(
     operson_out: (&SchemaRef, Option<&mut ArrowWriter<File>>),
     oonset_out: (&SchemaRef, Option<&mut ArrowWriter<File>>),
     otreat_out: (&SchemaRef, Option<&mut ArrowWriter<File>>),
+    ocoded_out: (&SchemaRef, Option<&mut ArrowWriter<File>>),
 ) -> Result<(), String> {
     let n = persons.len();
     let n_op: usize = persons.iter().map(|p| p.obs_periods.len()).sum();
@@ -1571,6 +1595,16 @@ fn flush_chunk(
     let mut ort_prop = Float64Builder::new();
     let mut ort_hr = Float64Builder::new();
 
+    let emit_ocoded = ocoded_out.1.is_some();
+    let mut orc_cid_pk = Int64Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_pid = Int64Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_cid = Int32Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_anc = Int32Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_sd = Date32Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_tp = BooleanBuilder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_mod = Date32Builder::with_capacity(if emit_ocoded { n_c } else { 0 });
+    let mut orc_sk = StringBuilder::with_capacity(if emit_ocoded { n_c } else { 0 }, 0);
+
     let mut visit_global_ids: Vec<i64> = Vec::new();
     let mut vdet_global_ids: Vec<i64> = Vec::new();
 
@@ -1740,6 +1774,16 @@ fn flush_chunk(
                 c_src_id.append_null();
             }
             c_stsrc.append_value(if c.status_concept_id == 32902 { "PRIMARY" } else { "SECONDARY" });
+            if emit_ocoded {
+                orc_cid_pk.append_value(seq.condition);
+                orc_pid.append_value(pid);
+                orc_cid.append_value(c.concept_id);
+                orc_anc.append_value(c.target_anchor_concept_id);
+                orc_sd.append_value(c.start_day);
+                orc_tp.append_value(c.is_tp);
+                orc_mod.append_option(c.matched_onset_day);
+                orc_sk.append_value(c.source_kind);
+            }
             stats.conditions += 1;
         }
 
@@ -2320,6 +2364,23 @@ fn flush_chunk(
                 Arc::new(ort_stop.finish()),
                 Arc::new(ort_prop.finish()),
                 Arc::new(ort_hr.finish()),
+            ],
+        )?;
+    }
+    if let Some(w) = ocoded_out.1 {
+        push_job(
+            &mut jobs,
+            ocoded_out.0,
+            w,
+            vec![
+                Arc::new(orc_cid_pk.finish()),
+                Arc::new(orc_pid.finish()),
+                Arc::new(orc_cid.finish()),
+                Arc::new(orc_anc.finish()),
+                Arc::new(orc_sd.finish()),
+                Arc::new(orc_tp.finish()),
+                Arc::new(orc_mod.finish()),
+                Arc::new(orc_sk.finish()),
             ],
         )?;
     }
