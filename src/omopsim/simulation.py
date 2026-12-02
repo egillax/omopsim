@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -24,9 +25,11 @@ from omopsim._spec import (
 from omopsim.clinical import ClinicalModel
 from omopsim.io import (
     CdmVersion,
+    SqliteDateFormat,
     copy_vocab_to_cdm,
     load_parquet_into_duckdb,
     load_parquet_into_postgresql,
+    load_parquet_into_sqlite,
 )
 from omopsim.oracle import OracleHandle
 from omopsim.population import Population
@@ -157,6 +160,7 @@ class SimulationRun:
         cdm_schema: str = "main",
         oracle_schema: str = "oracle",
         cohort_schema: str | None = "results",
+        init_achilles_tables: bool = False,
         materialize: bool = True,
         overwrite: bool = True,
     ) -> duckdb.DuckDBPyConnection:
@@ -167,8 +171,34 @@ class SimulationRun:
             cdm_schema=cdm_schema,
             oracle_schema=oracle_schema,
             cohort_schema=cohort_schema,
+            init_achilles_tables=init_achilles_tables,
             materialize=materialize,
             overwrite=overwrite,
+        )
+
+    def to_sqlite(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        oracle_path: str | Path | None = None,
+        include_vocab: bool = True,
+        init_achilles_tables: bool = False,
+        create_indexes: bool = True,
+        date_format: SqliteDateFormat = "unix_epoch",
+        overwrite: bool = True,
+        batch_size: int = 65_536,
+    ) -> sqlite3.Connection:
+        """Materialize the generated pure-OMOP CDM into an Eunomia-compatible SQLite database."""
+        return load_parquet_into_sqlite(
+            self.parquet_dir,
+            path,
+            oracle_path=oracle_path,
+            include_vocab=include_vocab,
+            init_achilles_tables=init_achilles_tables,
+            create_indexes=create_indexes,
+            date_format=date_format,
+            overwrite=overwrite,
+            batch_size=batch_size,
         )
 
     def to_postgresql(
