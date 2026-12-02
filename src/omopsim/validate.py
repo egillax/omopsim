@@ -1,0 +1,344 @@
+"""Structural, referential, temporal, and OHDSI SQL contract validation for OMOP CDM v5.4."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import duckdb
+
+from omopsim.io import OMOP_CDM_VERSION, OMOP_CDM_VERSION_CONCEPT_ID, load_parquet_into_duckdb
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationCheck:
+    """Outcome of a single OMOP CDM v5.4 contract invariant check."""
+
+    name: str
+    passed: bool
+    violations: int = 0
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationReport:
+    """Aggregate result of running ``omopsim`` structural and temporal validators."""
+
+    checks: tuple[ValidationCheck, ...]
+
+    @property
+    def passed(self) -> bool:
+        """Return ``True`` if every check in this report passed."""
+        return all(check.passed for check in self.checks)
+
+    def failed_checks(self) -> tuple[ValidationCheck, ...]:
+        """Return all checks that failed."""
+        return tuple(c for c in self.checks if not c.passed)
+
+
+def _scalar_int(con: duckdb.DuckDBPyConnection, sql: str) -> int:
+    row = con.execute(sql).fetchone()
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
+def validate_duckdb(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    cdm_schema: str = "main",
+    expect_numeric_measurements: bool = True,
+) -> ValidationReport:
+    """Run the full OMOP CDM v5.4 structural, FK, temporal, and OHDSI contract suite."""
+    s = cdm_schema
+    checks: list[ValidationCheck] = []
+
+    # 1. cdm_source & vocabulary('None') provenance
+    cdm_src_ok = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.cdm_source
+        WHERE cdm_version = '{OMOP_CDM_VERSION}'
+          AND cdm_version_concept_id = {OMOP_CDM_VERSION_CONCEPT_ID}
+          AND LENGTH(TRIM(cdm_source_name)) > 0
+        """,
+    )
+    vocab_none_ok = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.vocabulary
+        WHERE vocabulary_id = 'None' AND vocabulary_version IS NOT NULL
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="cdm_source_v54_provenance",
+            passed=(cdm_src_ok == 1 and vocab_none_ok == 1),
+            violations=int(cdm_src_ok != 1) + int(vocab_none_ok != 1),
+            detail=f"cdm_source_ok={cdm_src_ok}, vocabulary_none_ok={vocab_none_ok}",
+        )
+    )
+
+    # 2. Valid gender_concept_id
+    bad_gender = _scalar_int(
+        con,
+        f"SELECT COUNT(*) FROM {s}.person WHERE gender_concept_id NOT IN (8507, 8532)",
+    )
+    checks.append(
+        ValidationCheck(
+            name="valid_gender_concepts",
+            passed=(bad_gender == 0),
+            violations=bad_gender,
+        )
+    )
+
+    # 3. Observation periods: no orphans, every person covered, non-overlapping
+    orphan_op = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.observation_period op
+        LEFT JOIN {s}.person p ON p.person_id = op.person_id
+        WHERE p.person_id IS NULL
+        """,
+    )
+    uncovered_persons = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.person p
+        LEFT JOIN (SELECT DISTINCT person_id FROM {s}.observation_period) op
+          ON op.person_id = p.person_id
+        WHERE op.person_id IS NULL
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="observation_period_coverage",
+            passed=(orphan_op == 0 and uncovered_persons == 0),
+            violations=orphan_op + uncovered_persons,
+            detail=f"orphan_op={orphan_op}, uncovered_persons={uncovered_persons}",
+        )
+    )
+
+    overlap_op = _scalar_int(
+        con,
+        f"""
+        WITH ordered AS (
+            SELECT person_id,
+                   observation_period_start_date AS s_date,
+                   LAG(observation_period_end_date) OVER (
+                       PARTITION BY person_id ORDER BY observation_period_start_date
+                   ) AS prev_end
+            FROM {s}.observation_period
+        )
+        SELECT COUNT(*) FROM ordered WHERE prev_end IS NOT NULL AND s_date <= prev_end
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="non_overlapping_observation_periods",
+            passed=(overlap_op == 0),
+            violations=overlap_op,
+        )
+    )
+
+    # 4. Birth <= obs_start <= obs_end
+    bad_birth_obs = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.observation_period op
+        JOIN {s}.person p ON p.person_id = op.person_id
+        WHERE CAST(p.birth_datetime AS DATE) > op.observation_period_start_date
+           OR op.observation_period_start_date > op.observation_period_end_date
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="temporal_birth_obs_order",
+            passed=(bad_birth_obs == 0),
+            violations=bad_birth_obs,
+        )
+    )
+
+    # 5. Zero dangling visit_occurrence_id FKs (and person_id consistency)
+    dangling_visits = 0
+    for tbl in (
+        "visit_detail",
+        "condition_occurrence",
+        "drug_exposure",
+        "measurement",
+        "observation",
+        "procedure_occurrence",
+    ):
+        dangling_visits += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            LEFT JOIN {s}.visit_occurrence v
+              ON v.visit_occurrence_id = t.visit_occurrence_id
+             AND v.person_id = t.person_id
+            WHERE t.visit_occurrence_id IS NOT NULL AND v.visit_occurrence_id IS NULL
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="no_dangling_visit_fks",
+            passed=(dangling_visits == 0),
+            violations=dangling_visits,
+        )
+    )
+
+    # 6. Zero dangling concept FKs across clinical tables and vocab graphs
+    dangling_concepts = 0
+    for tbl, col in (
+        ("condition_occurrence", "condition_concept_id"),
+        ("condition_occurrence", "condition_source_concept_id"),
+        ("condition_era", "condition_concept_id"),
+        ("drug_exposure", "drug_concept_id"),
+        ("drug_era", "drug_concept_id"),
+        ("measurement", "measurement_concept_id"),
+        ("measurement", "unit_concept_id"),
+        ("observation", "observation_concept_id"),
+        ("procedure_occurrence", "procedure_concept_id"),
+        ("visit_occurrence", "visit_concept_id"),
+        ("concept_ancestor", "ancestor_concept_id"),
+        ("concept_ancestor", "descendant_concept_id"),
+        ("concept_relationship", "concept_id_1"),
+        ("concept_relationship", "concept_id_2"),
+    ):
+        dangling_concepts += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            LEFT JOIN {s}.concept c ON c.concept_id = t.{col}
+            WHERE t.{col} IS NOT NULL AND t.{col} <> 0 AND c.concept_id IS NULL
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="no_dangling_concept_fks",
+            passed=(dangling_concepts == 0),
+            violations=dangling_concepts,
+        )
+    )
+
+    # 7. Event temporal ordering & post-death check
+    bad_event_dates = 0
+    for tbl, scol, ecol in (
+        ("visit_occurrence", "visit_start_date", "visit_end_date"),
+        ("condition_occurrence", "condition_start_date", "condition_end_date"),
+        ("condition_era", "condition_era_start_date", "condition_era_end_date"),
+        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_end_date"),
+        ("drug_era", "drug_era_start_date", "drug_era_end_date"),
+        ("procedure_occurrence", "procedure_date", "procedure_end_date"),
+    ):
+        bad_event_dates += _scalar_int(
+            con,
+            f"SELECT COUNT(*) FROM {s}.{tbl} WHERE {ecol} IS NOT NULL AND {scol} > {ecol}",
+        )
+    post_death = 0
+    for tbl, dcol in (
+        ("visit_occurrence", "visit_start_date"),
+        ("condition_occurrence", "condition_start_date"),
+        ("drug_exposure", "drug_exposure_start_date"),
+        ("measurement", "measurement_date"),
+    ):
+        post_death += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            JOIN {s}.death d ON d.person_id = t.person_id
+            WHERE t.{dcol} > d.death_date
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="temporal_event_and_death_order",
+            passed=(bad_event_dates == 0 and post_death == 0),
+            violations=bad_event_dates + post_death,
+            detail=f"bad_event_dates={bad_event_dates}, post_death={post_death}",
+        )
+    )
+
+    # 8. Numeric measurements with units and reference ranges
+    if expect_numeric_measurements:
+        good_meas = _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.measurement
+            WHERE value_as_number IS NOT NULL
+              AND unit_concept_id IS NOT NULL AND unit_concept_id <> 0
+              AND range_low IS NOT NULL AND range_high IS NOT NULL
+              AND range_low < range_high
+            """,
+        )
+        checks.append(
+            ValidationCheck(
+                name="numeric_measurements_with_ranges",
+                passed=(good_meas > 0),
+                violations=0 if good_meas > 0 else 1,
+                detail=f"valid_numeric_measurements={good_meas}",
+            )
+        )
+
+    # 9. OHDSI / prognos vocabulary contracts (condition groups, drug groups, DCSI ICD9CM->SNOMED)
+    cond_groups = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.concept_ancestor ca
+        JOIN {s}.concept g ON g.concept_id = ca.descendant_concept_id
+        WHERE ca.ancestor_concept_id = 441840
+          AND ca.min_levels_of_separation > 2
+          AND g.domain_id = 'Condition'
+        """,
+    )
+    drug_groups = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.concept_ancestor ca
+        JOIN {s}.concept g ON g.concept_id = ca.ancestor_concept_id
+        WHERE (g.vocabulary_id = 'ATC' AND LENGTH(g.concept_code) IN (1, 3, 4, 5))
+           OR (
+               g.standard_concept = 'S'
+               AND g.domain_id = 'Drug'
+               AND g.concept_class_id = 'Ingredient'
+           )
+        """,
+    )
+    dcsi_maps = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.concept_relationship cr
+        JOIN {s}.concept src ON src.concept_id = cr.concept_id_1
+        JOIN {s}.concept tgt ON tgt.concept_id = cr.concept_id_2
+        WHERE cr.relationship_id = 'Maps to'
+          AND src.vocabulary_id = 'ICD9CM'
+          AND tgt.vocabulary_id = 'SNOMED'
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="ohdsi_vocab_contracts",
+            passed=(cond_groups > 0 and drug_groups > 0 and dcsi_maps > 0),
+            violations=int(cond_groups == 0) + int(drug_groups == 0) + int(dcsi_maps == 0),
+            detail=f"cond_groups={cond_groups}, drug_groups={drug_groups}, dcsi_maps={dcsi_maps}",
+        )
+    )
+
+    return ValidationReport(checks=tuple(checks))
+
+
+def validate_parquet(
+    parquet_root: str | Path,
+    *,
+    expect_numeric_measurements: bool = True,
+) -> ValidationReport:
+    """Validate an ``omopsim`` Parquet output directory via zero-copy DuckDB views."""
+    con = load_parquet_into_duckdb(Path(parquet_root), ":memory:", materialize=False)
+    try:
+        return validate_duckdb(
+            con,
+            cdm_schema="main",
+            expect_numeric_measurements=expect_numeric_measurements,
+        )
+    finally:
+        con.close()

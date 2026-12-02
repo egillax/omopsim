@@ -1,0 +1,189 @@
+"""Declarative Layer-2 healthcare-system observation lens (``SiteProfile``)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Literal
+
+from omopsim._errors import SpecificationError
+
+SitePresetName = Literal["gp", "claims", "ehr", "linked"]
+ObservationMode = Literal["registration", "enrollment", "open_world_encounter", "linked_registry"]
+
+_VALID_OBS_MODES: frozenset[str] = frozenset(
+    {"registration", "enrollment", "open_world_encounter", "linked_registry"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class EtlQuirks:
+    """Deliberate ETL defect toggles for downstream pipeline robustness testing."""
+
+    drop_unit_concept_id: bool = False
+    drop_reference_ranges: bool = False
+    drop_death_table: bool = False
+    truncate_lookback_days: int | None = None
+    day0_outcome_leakage_prob: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.truncate_lookback_days is not None and self.truncate_lookback_days < 0:
+            raise SpecificationError(
+                f"truncate_lookback_days must be >= 0, got {self.truncate_lookback_days}"
+            )
+        if not 0.0 <= self.day0_outcome_leakage_prob <= 1.0:
+            raise SpecificationError(
+                f"day0_outcome_leakage_prob must be in [0, 1], got {self.day0_outcome_leakage_prob}"
+            )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to the canonical Rust ``EtlQuirksSpec`` dictionary."""
+        return {
+            "drop_unit_concept_id": self.drop_unit_concept_id,
+            "drop_reference_ranges": self.drop_reference_ranges,
+            "drop_death_table": self.drop_death_table,
+            "truncate_lookback_days": self.truncate_lookback_days,
+            "day0_outcome_leakage_prob": float(self.day0_outcome_leakage_prob),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SiteProfile:
+    """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4.
+
+    Attributes:
+        name: Profile identifier (e.g. ``"gp"``, ``"claims"``, ``"ehr"``, ``"linked"``).
+        cdm_source_name: Distinct ``cdm_source.cdm_source_name`` value for provenance.
+        observation_mode: How ``observation_period`` spells are generated.
+        median_obs_years: Target median observation duration per patient in years.
+        lab_value_completeness: Probability a lab order carries a non-null numeric value.
+        inpatient_death_capture: Probability an in-hospital death appears in ``death``.
+        outpatient_death_capture: Probability an out-of-hospital death appears in ``death``.
+        discharge_coding_lag_days: Mean hospital-to-primary-care diagnosis lag in days.
+        ltfu_frailty_slope: MNAR loss-to-follow-up log-hazard slope on frailty.
+        baseline_hazard_multiplier: Site-level baseline risk shift multiplier.
+        quirks: Optional deliberate ETL defects.
+    """
+
+    name: str
+    cdm_source_name: str
+    observation_mode: ObservationMode
+    median_obs_years: float
+    lab_value_completeness: float
+    inpatient_death_capture: float
+    outpatient_death_capture: float
+    discharge_coding_lag_days: float = 0.0
+    ltfu_frailty_slope: float = 0.15
+    baseline_hazard_multiplier: float = 1.0
+    quirks: EtlQuirks = EtlQuirks()
+
+    def __post_init__(self) -> None:
+        if not self.cdm_source_name.strip():
+            raise SpecificationError("SiteProfile.cdm_source_name must be non-empty")
+        if self.observation_mode not in _VALID_OBS_MODES:
+            raise SpecificationError(
+                f"Unknown observation_mode {self.observation_mode!r}; "
+                f"expected one of {sorted(_VALID_OBS_MODES)}"
+            )
+        if self.median_obs_years <= 0.0:
+            raise SpecificationError(
+                f"SiteProfile.median_obs_years must be > 0, got {self.median_obs_years}"
+            )
+        for field_name, val in (
+            ("lab_value_completeness", self.lab_value_completeness),
+            ("inpatient_death_capture", self.inpatient_death_capture),
+            ("outpatient_death_capture", self.outpatient_death_capture),
+        ):
+            if not 0.0 <= val <= 1.0:
+                raise SpecificationError(f"SiteProfile.{field_name} must be in [0, 1], got {val}")
+        if self.discharge_coding_lag_days < 0.0:
+            raise SpecificationError(
+                f"discharge_coding_lag_days must be >= 0, got {self.discharge_coding_lag_days}"
+            )
+        if self.baseline_hazard_multiplier <= 0.0:
+            raise SpecificationError(
+                f"baseline_hazard_multiplier must be > 0, got {self.baseline_hazard_multiplier}"
+            )
+
+    @classmethod
+    def preset(
+        cls,
+        name: SitePresetName,
+        *,
+        cdm_source_name: str | None = None,
+    ) -> SiteProfile:
+        """Instantiate one of the built-in healthcare-system observation profiles."""
+        if name == "gp":
+            profile = cls(
+                name="gp",
+                cdm_source_name="omopsim_gp",
+                observation_mode="registration",
+                median_obs_years=9.0,
+                lab_value_completeness=0.88,
+                inpatient_death_capture=0.90,
+                outpatient_death_capture=0.82,
+                discharge_coding_lag_days=14.0,
+                ltfu_frailty_slope=0.10,
+            )
+        elif name == "claims":
+            profile = cls(
+                name="claims",
+                cdm_source_name="omopsim_claims",
+                observation_mode="enrollment",
+                median_obs_years=3.0,
+                lab_value_completeness=0.18,
+                inpatient_death_capture=0.55,
+                outpatient_death_capture=0.30,
+                discharge_coding_lag_days=2.0,
+                ltfu_frailty_slope=0.25,
+            )
+        elif name == "ehr":
+            profile = cls(
+                name="ehr",
+                cdm_source_name="omopsim_ehr",
+                observation_mode="open_world_encounter",
+                median_obs_years=4.5,
+                lab_value_completeness=0.94,
+                inpatient_death_capture=0.98,
+                outpatient_death_capture=0.25,
+                discharge_coding_lag_days=0.0,
+                ltfu_frailty_slope=0.35,
+            )
+        elif name == "linked":
+            profile = cls(
+                name="linked",
+                cdm_source_name="omopsim_linked",
+                observation_mode="linked_registry",
+                median_obs_years=10.0,
+                lab_value_completeness=0.95,
+                inpatient_death_capture=0.99,
+                outpatient_death_capture=0.98,
+                discharge_coding_lag_days=3.0,
+                ltfu_frailty_slope=0.05,
+            )
+        else:
+            raise SpecificationError(
+                f"Unknown SiteProfile preset {name!r}; expected 'gp', 'claims', 'ehr', or 'linked'"
+            )
+        if cdm_source_name is not None:
+            return replace(profile, cdm_source_name=cdm_source_name)
+        return profile
+
+    def with_quirks(self, quirks: EtlQuirks) -> SiteProfile:
+        """Return a copy of this site profile with updated ETL quirk toggles."""
+        return replace(self, quirks=quirks)
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to the canonical Rust ``SiteProfileSpec`` dictionary."""
+        return {
+            "name": self.name,
+            "cdm_source_name": self.cdm_source_name,
+            "observation_mode": self.observation_mode,
+            "median_obs_years": float(self.median_obs_years),
+            "lab_value_completeness": float(self.lab_value_completeness),
+            "inpatient_death_capture": float(self.inpatient_death_capture),
+            "outpatient_death_capture": float(self.outpatient_death_capture),
+            "discharge_coding_lag_days": float(self.discharge_coding_lag_days),
+            "ltfu_frailty_slope": float(self.ltfu_frailty_slope),
+            "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
+            "quirks": self.quirks.to_spec_dict(),
+        }

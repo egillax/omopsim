@@ -1,0 +1,108 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "omopsim"
+version = "0.1.0"
+description = "Fast, deterministic multi-modality synthetic OMOP CDM v5.4 generator with analytical oracle"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "The omopsim authors" }]
+keywords = ["OHDSI", "OMOP", "synthetic-data", "simulation", "observational-health-data"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pyarrow>=15",
+    "duckdb>=1.1",
+]
+
+[project.optional-dependencies]
+cohorts = ["ohdsi-circepy>=0.3.0"]
+postgresql = ["adbc-driver-postgresql>=1.0", "adbc-driver-manager>=1.0"]
+
+[project.scripts]
+omopsim = "omopsim._cli:main"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.9.4,<2.0",
+    "ty>=0.0.107",
+    "ruff>=0.6",
+    "pytest>=8",
+    "pytest-xdist>=3.8",
+    "hypothesis>=6.100",
+    "scipy-stubs>=1.14",
+    "pyarrow-stubs>=15",
+    "import-linter>=2.1",
+    "pre-commit>=3.7",
+]
+
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+python-source = "src"
+module-name = "omopsim._native"
+features = ["extension-module"]
+exclude = ["src/omopsim/_native*.so", "src/omopsim/_native*.pyd"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["src/omopsim"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+extend-exclude = ["rust"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "D", "ANN", "RUF"]
+ignore = ["D105", "D107", "RUF009"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+
+[tool.pytest.ini_options]
+addopts = "--doctest-modules --strict-markers -n auto --maxprocesses=12 --dist worksteal"
+testpaths = ["tests", "src"]
+markers = [
+    "athena: requires a local Athena vocabulary bundle",
+    "cohorts: requires optional ohdsi-circepy",
+    "postgresql: requires a PostgreSQL server",
+    "slow: large-scale benchmarks and full integration tests",
+]
+
+[tool.importlinter]
+root_package = "omopsim"
+exclude_type_checking_imports = true
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: CLI, orchestration, subsystems, specs, core"
+type = "layers"
+layers = [
+    "omopsim._cli",
+    "omopsim.simulation : omopsim.validate",
+    "omopsim.oracle : omopsim.io : omopsim.vocab",
+    "omopsim.population : omopsim.clinical : omopsim.site",
+    "omopsim._spec : omopsim._errors",
+]

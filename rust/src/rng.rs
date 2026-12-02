@@ -1,0 +1,237 @@
+//! Deterministic per-person random number generation (`SplitMix64 -> PCG64`).
+//!
+//! Each `person_id` derives independent `PCG64` streams keyed by `(seed, person_id, domain)`
+//! so that:
+//! - outputs are bit-for-bit identical regardless of Rayon thread count,
+//! - generating `N1 < N2` persons produces an exact prefix of `N2`, and
+//! - Layer 1 (`Biology`) and Layer 2 (`SiteObservation`) are strictly decoupled, allowing the
+//!   same latent population to be projected through multiple healthcare-system `SiteProfile`s.
+
+const PCG_DEFAULT_MULTIPLIER_128: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+
+/// Independent RNG domains per person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum StreamDomain {
+    /// Layer 1 latent demographics, copula, disease onset, labs, treatment, mortality.
+    Biology = 0x4249_4F4C_4F47_5931,
+    /// Layer 2 healthcare-system observation lens (`claims` / `gp` / `ehr` / `linked`).
+    SiteObservation = 0x5349_5445_4C45_4E53,
+    /// Auxiliary oracle sampling if ever needed.
+    Oracle = 0x4F52_4143_4C45_3031,
+}
+
+impl StreamDomain {
+    /// Parse a domain tag from its canonical string name.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "bio" | "biology" => Ok(Self::Biology),
+            "site" | "site_observation" => Ok(Self::SiteObservation),
+            "oracle" => Ok(Self::Oracle),
+            other => Err(format!(
+                "unknown RNG stream domain '{other}'; expected 'bio', 'site', or 'oracle'"
+            )),
+        }
+    }
+}
+
+/// SplitMix64 mixing generator used solely for deterministic key expansion.
+#[derive(Clone, Copy, Debug)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// 128-bit state, 64-bit output PCG-XSL-RR generator with buffered normal state.
+#[derive(Clone, Copy, Debug)]
+pub struct Pcg64 {
+    state: u128,
+    inc: u128,
+    has_spare_normal: bool,
+    spare_normal: f64,
+}
+
+impl Pcg64 {
+    /// Derive a deterministic per-person, per-domain stream from `(seed, person_id, domain)`.
+    #[inline]
+    pub fn for_person(seed: u64, person_id: u64, domain: StreamDomain) -> Self {
+        // Mix all three inputs nonlinearly through SplitMix64 so adjacent person IDs
+        // and adjacent seeds land in completely uncorrelated 128-bit state/increment spaces.
+        let mut sm = SplitMix64::new(
+            seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
+                ^ person_id.wrapping_mul(0x94D0_49BB_1331_11EB)
+                ^ (domain as u64),
+        );
+        let init_state = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+        let init_seq = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+        Self::from_seed_and_seq(init_state, init_seq)
+    }
+
+    /// Standard PCG64 seeding protocol ensuring an odd increment and warm state transition.
+    #[inline]
+    pub fn from_seed_and_seq(init_state: u128, init_seq: u128) -> Self {
+        let mut rng = Self {
+            state: 0,
+            inc: (init_seq << 1) | 1,
+            has_spare_normal: false,
+            spare_normal: 0.0,
+        };
+        let _ = rng.next_u64();
+        rng.state = rng.state.wrapping_add(init_state);
+        let _ = rng.next_u64();
+        rng
+    }
+
+    #[inline(always)]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self
+            .state
+            .wrapping_mul(PCG_DEFAULT_MULTIPLIER_128)
+            .wrapping_add(self.inc);
+        let xorshifted = ((self.state >> 64) as u64) ^ (self.state as u64);
+        let rot = (self.state >> 122) as u32;
+        xorshifted.rotate_right(rot)
+    }
+
+    /// Uniform double strictly in `(0.0, 1.0)` (safe for `ln()`).
+    #[inline(always)]
+    pub fn next_uniform_open01(&mut self) -> f64 {
+        // Use 53 high bits with half-ULP offset -> ((u >> 11) + 0.5) * 2^-53 in (0, 1).
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    /// Standard Normal `N(0, 1)` via Marsaglia polar method (exact, branch-light, cached pair).
+    #[inline]
+    pub fn next_standard_normal(&mut self) -> f64 {
+        if self.has_spare_normal {
+            self.has_spare_normal = false;
+            return self.spare_normal;
+        }
+        loop {
+            let u = 2.0 * self.next_uniform_open01() - 1.0;
+            let v = 2.0 * self.next_uniform_open01() - 1.0;
+            let s = u * u + v * v;
+            if s > 0.0 && s < 1.0 {
+                let scale = (-2.0 * s.ln() / s).sqrt();
+                self.spare_normal = v * scale;
+                self.has_spare_normal = true;
+                return u * scale;
+            }
+        }
+    }
+
+    /// Standard Exponential `Exp(1)` via exact inverse CDF.
+    #[inline(always)]
+    pub fn next_exponential(&mut self) -> f64 {
+        -self.next_uniform_open01().ln()
+    }
+
+    /// Bernoulli trial with probability `p`.
+    #[inline(always)]
+    pub fn next_bernoulli(&mut self, p: f64) -> bool {
+        if p <= 0.0 {
+            return false;
+        }
+        if p >= 1.0 {
+            return true;
+        }
+        self.next_uniform_open01() < p
+    }
+}
+
+/// Draw one standard normal per person `1..=n_persons` in deterministic Rayon chunks.
+///
+/// Serves as the M0 verification harness for thread invariance and prefix stability.
+pub fn sample_normals_parallel(
+    seed: u64,
+    n_persons: usize,
+    domain: StreamDomain,
+    num_threads: Option<usize>,
+) -> Result<Vec<f64>, String> {
+    use rayon::prelude::*;
+
+    let compute = || {
+        (1..=n_persons as u64)
+            .into_par_iter()
+            .map(|person_id| {
+                let mut rng = Pcg64::for_person(seed, person_id, domain);
+                rng.next_standard_normal()
+            })
+            .collect::<Vec<f64>>()
+    };
+
+    if let Some(threads) = num_threads {
+        if threads == 0 {
+            return Err("num_threads must be >= 1".to_string());
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| format!("failed to build Rayon thread pool: {e}"))?;
+        Ok(pool.install(compute))
+    } else {
+        Ok(compute())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_invariant_and_prefix_stable() {
+        let one = sample_normals_parallel(42, 500, StreamDomain::Biology, Some(1)).unwrap();
+        let four = sample_normals_parallel(42, 500, StreamDomain::Biology, Some(4)).unwrap();
+        assert_eq!(one, four, "output must be bit-for-bit identical across thread counts");
+
+        let small = sample_normals_parallel(42, 100, StreamDomain::Biology, Some(2)).unwrap();
+        assert_eq!(&one[..100], &small[..], "N=100 must be an exact prefix of N=500");
+    }
+
+    #[test]
+    fn biology_and_site_streams_are_independent() {
+        let bio = sample_normals_parallel(42, 200, StreamDomain::Biology, Some(1)).unwrap();
+        let site =
+            sample_normals_parallel(42, 200, StreamDomain::SiteObservation, Some(1)).unwrap();
+        assert_ne!(bio, site);
+        let identical = bio.iter().zip(site.iter()).filter(|(a, b)| a == b).count();
+        assert_eq!(identical, 0);
+    }
+
+    #[test]
+    fn standard_normal_and_exponential_moments_match() {
+        let mut rng = Pcg64::for_person(12345, 1, StreamDomain::Biology);
+        let n = 50_000;
+        let mut sum_z = 0.0;
+        let mut sum_z2 = 0.0;
+        let mut sum_e = 0.0;
+        for _ in 0..n {
+            let z = rng.next_standard_normal();
+            sum_z += z;
+            sum_z2 += z * z;
+            sum_e += rng.next_exponential();
+        }
+        let mean_z = sum_z / n as f64;
+        let var_z = sum_z2 / n as f64 - mean_z * mean_z;
+        let mean_e = sum_e / n as f64;
+        assert!(mean_z.abs() < 0.02, "normal mean out of bounds: {mean_z}");
+        assert!((var_z - 1.0).abs() < 0.03, "normal var out of bounds: {var_z}");
+        assert!((mean_e - 1.0).abs() < 0.03, "exp mean out of bounds: {mean_e}");
+    }
+}

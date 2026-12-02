@@ -1,0 +1,227 @@
+//! Canonical `SimulationSpec` schema shared between Python and Rust.
+
+use serde::{Deserialize, Serialize};
+
+pub const SPEC_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimulationSpec {
+    pub schema_version: u32,
+    pub seed: u64,
+    pub chunk_size: usize,
+    pub population: PopulationSpec,
+    pub clinical: ClinicalSpec,
+    pub site: SiteProfileSpec,
+    pub vocab: VocabSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PopulationSpec {
+    pub n: usize,
+    pub calendar_start: String,
+    pub calendar_end: String,
+    pub age_dist: String,
+    pub female_fraction: f64,
+    pub deprivation_std: f64,
+    pub age_shift_years: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PathwayOverrideSpec {
+    pub pathway: String,
+    pub prevalence_multiplier: f64,
+    pub true_log_hr: Option<f64>,
+    pub confounding_strength: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClinicalSpec {
+    pub model: String,
+    pub unmeasured_confounding: f64,
+    pub negative_control_count: usize,
+    pub background_cloud_size: usize,
+    pub overrides: Vec<PathwayOverrideSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EtlQuirksSpec {
+    pub drop_unit_concept_id: bool,
+    pub drop_reference_ranges: bool,
+    pub drop_death_table: bool,
+    pub truncate_lookback_days: Option<u32>,
+    pub day0_outcome_leakage_prob: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SiteProfileSpec {
+    pub name: String,
+    pub cdm_source_name: String,
+    pub observation_mode: String,
+    pub median_obs_years: f64,
+    pub lab_value_completeness: f64,
+    pub inpatient_death_capture: f64,
+    pub outpatient_death_capture: f64,
+    pub discharge_coding_lag_days: f64,
+    pub ltfu_frailty_slope: f64,
+    pub baseline_hazard_multiplier: f64,
+    pub quirks: EtlQuirksSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VocabSpec {
+    pub tier: String,
+    pub path: Option<String>,
+}
+
+impl SimulationSpec {
+    /// Parse and validate a JSON `SimulationSpec`, returning canonical serialized JSON.
+    pub fn parse_and_validate(raw_json: &str) -> Result<Self, String> {
+        let spec: Self = serde_json::from_str(raw_json)
+            .map_err(|e| format!("invalid SimulationSpec JSON: {e}"))?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Enforce structural invariants before simulation begins.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SPEC_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema_version {} (expected {})",
+                self.schema_version, SPEC_SCHEMA_VERSION
+            ));
+        }
+        if self.chunk_size == 0 {
+            return Err("chunk_size must be >= 1".to_string());
+        }
+        if self.population.n == 0 {
+            return Err("population.n must be >= 1".to_string());
+        }
+        if self.population.calendar_start >= self.population.calendar_end {
+            return Err(format!(
+                "population.calendar_start ({}) must precede calendar_end ({})",
+                self.population.calendar_start, self.population.calendar_end
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.population.female_fraction) {
+            return Err("population.female_fraction must be in [0.0, 1.0]".to_string());
+        }
+        if self.population.deprivation_std < 0.0 {
+            return Err("population.deprivation_std must be >= 0.0".to_string());
+        }
+        if self.clinical.unmeasured_confounding < 0.0 {
+            return Err("clinical.unmeasured_confounding must be >= 0.0".to_string());
+        }
+        for ov in &self.clinical.overrides {
+            if ov.prevalence_multiplier <= 0.0 {
+                return Err(format!(
+                    "override '{}': prevalence_multiplier must be > 0.0",
+                    ov.pathway
+                ));
+            }
+        }
+        if self.site.cdm_source_name.trim().is_empty() {
+            return Err("site.cdm_source_name must be non-empty".to_string());
+        }
+        if self.site.median_obs_years <= 0.0 {
+            return Err("site.median_obs_years must be > 0.0".to_string());
+        }
+        if !(0.0..=1.0).contains(&self.site.lab_value_completeness) {
+            return Err("site.lab_value_completeness must be in [0.0, 1.0]".to_string());
+        }
+        if !(0.0..=1.0).contains(&self.site.inpatient_death_capture)
+            || !(0.0..=1.0).contains(&self.site.outpatient_death_capture)
+        {
+            return Err("site death capture probabilities must be in [0.0, 1.0]".to_string());
+        }
+        if self.site.baseline_hazard_multiplier <= 0.0 {
+            return Err("site.baseline_hazard_multiplier must be > 0.0".to_string());
+        }
+        if !(0.0..=1.0).contains(&self.site.quirks.day0_outcome_leakage_prob) {
+            return Err("site.quirks.day0_outcome_leakage_prob must be in [0.0, 1.0]".to_string());
+        }
+        match self.vocab.tier.as_str() {
+            "core" => {}
+            "athena" | "eunomia" => {
+                if self.vocab.path.as_deref().unwrap_or("").trim().is_empty() {
+                    return Err(format!(
+                        "vocab.tier '{}' requires a non-empty vocab.path",
+                        self.vocab.tier
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown vocab.tier '{other}'; expected 'core', 'athena', or 'eunomia'"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> SimulationSpec {
+        SimulationSpec {
+            schema_version: SPEC_SCHEMA_VERSION,
+            seed: 42,
+            chunk_size: 8192,
+            population: PopulationSpec {
+                n: 1000,
+                calendar_start: "2016-01-01".to_string(),
+                calendar_end: "2024-12-31".to_string(),
+                age_dist: "general_adult".to_string(),
+                female_fraction: 0.51,
+                deprivation_std: 1.0,
+                age_shift_years: 0.0,
+            },
+            clinical: ClinicalSpec {
+                model: "general_population".to_string(),
+                unmeasured_confounding: 0.5,
+                negative_control_count: 25,
+                background_cloud_size: 1500,
+                overrides: vec![],
+            },
+            site: SiteProfileSpec {
+                name: "gp".to_string(),
+                cdm_source_name: "omopsim_gp".to_string(),
+                observation_mode: "registration".to_string(),
+                median_obs_years: 9.0,
+                lab_value_completeness: 0.85,
+                inpatient_death_capture: 0.90,
+                outpatient_death_capture: 0.80,
+                discharge_coding_lag_days: 14.0,
+                ltfu_frailty_slope: 0.15,
+                baseline_hazard_multiplier: 1.0,
+                quirks: EtlQuirksSpec {
+                    drop_unit_concept_id: false,
+                    drop_reference_ranges: false,
+                    drop_death_table: false,
+                    truncate_lookback_days: None,
+                    day0_outcome_leakage_prob: 0.0,
+                },
+            },
+            vocab: VocabSpec {
+                tier: "core".to_string(),
+                path: None,
+            },
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_validate_ok() {
+        let spec = sample_spec();
+        let json = serde_json::to_string(&spec).unwrap();
+        let parsed = SimulationSpec::parse_and_validate(&json).unwrap();
+        assert_eq!(parsed, spec);
+    }
+
+    #[test]
+    fn rejects_zero_population() {
+        let mut spec = sample_spec();
+        spec.population.n = 0;
+        assert!(spec.validate().is_err());
+    }
+}
