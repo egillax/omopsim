@@ -53,7 +53,12 @@ class Population:
     age_shift_years: float = 0.0
 
     def __post_init__(self) -> None:
-        if isinstance(self.n, bool) or self.n < 1 or self.n > _MAX_POPULATION_N:
+        if (
+            isinstance(self.n, bool)
+            or not isinstance(self.n, int)
+            or self.n < 1
+            or self.n > _MAX_POPULATION_N
+        ):
             raise SpecificationError(
                 f"Population.n must be an integer in 1..={_MAX_POPULATION_N}, got {self.n!r}"
             )
@@ -74,13 +79,15 @@ class Population:
                 f"Population.female_fraction must be finite and in [0, 1], "
                 f"got {self.female_fraction}"
             )
-        if not math.isfinite(self.deprivation_std) or self.deprivation_std < 0.0:
+        if not math.isfinite(self.deprivation_std) or not 0.0 <= self.deprivation_std <= 10.0:
             raise SpecificationError(
-                f"Population.deprivation_std must be finite and >= 0, got {self.deprivation_std}"
+                f"Population.deprivation_std must be finite and in [0, 10], "
+                f"got {self.deprivation_std}"
             )
-        if not math.isfinite(self.age_shift_years):
+        if not math.isfinite(self.age_shift_years) or not -50.0 <= self.age_shift_years <= 50.0:
             raise SpecificationError(
-                f"Population.age_shift_years must be finite, got {self.age_shift_years}"
+                f"Population.age_shift_years must be finite and in [-50, 50], "
+                f"got {self.age_shift_years}"
             )
 
     def to_spec_dict(self) -> dict[str, Any]:

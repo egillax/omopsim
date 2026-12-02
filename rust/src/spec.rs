@@ -148,11 +148,15 @@ impl SimulationSpec {
         {
             return Err("population.female_fraction must be finite and in [0.0, 1.0]".to_string());
         }
-        if !self.population.deprivation_std.is_finite() || self.population.deprivation_std < 0.0 {
-            return Err("population.deprivation_std must be finite and >= 0.0".to_string());
+        if !self.population.deprivation_std.is_finite()
+            || !(0.0..=10.0).contains(&self.population.deprivation_std)
+        {
+            return Err("population.deprivation_std must be finite and in [0.0, 10.0]".to_string());
         }
-        if !self.population.age_shift_years.is_finite() {
-            return Err("population.age_shift_years must be finite".to_string());
+        if !self.population.age_shift_years.is_finite()
+            || !(-50.0..=50.0).contains(&self.population.age_shift_years)
+        {
+            return Err("population.age_shift_years must be finite and in [-50.0, 50.0]".to_string());
         }
         if self.clinical.model != "general_population" {
             return Err(format!(
@@ -161,9 +165,11 @@ impl SimulationSpec {
             ));
         }
         if !self.clinical.unmeasured_confounding.is_finite()
-            || self.clinical.unmeasured_confounding < 0.0
+            || !(0.0..=15.0).contains(&self.clinical.unmeasured_confounding)
         {
-            return Err("clinical.unmeasured_confounding must be finite and >= 0.0".to_string());
+            return Err(
+                "clinical.unmeasured_confounding must be finite and in [0.0, 15.0]".to_string(),
+            );
         }
         let mut seen_pathways: HashSet<&str> = HashSet::new();
         for ov in &self.clinical.overrides {
@@ -184,24 +190,43 @@ impl SimulationSpec {
                     ov.pathway
                 ));
             }
-            if !ov.prevalence_multiplier.is_finite() || ov.prevalence_multiplier <= 0.0 {
+            if !ov.prevalence_multiplier.is_finite()
+                || ov.prevalence_multiplier <= 0.0
+                || ov.prevalence_multiplier > 100.0
+            {
                 return Err(format!(
-                    "override '{}': prevalence_multiplier must be finite and > 0.0",
+                    "override '{}': prevalence_multiplier must be finite and in (0.0, 100.0]",
                     ov.pathway
                 ));
             }
+            let supports_causal_override =
+                matches!(ov.pathway.as_str(), "oa_nsaid_gibleed" | "afib_stroke");
             if let Some(hr) = ov.true_log_hr {
-                if !hr.is_finite() {
+                if !supports_causal_override {
                     return Err(format!(
-                        "override '{}': true_log_hr must be finite",
+                        "override '{}': true_log_hr is only supported for causal pathways \
+                         'oa_nsaid_gibleed' and 'afib_stroke'",
+                        ov.pathway
+                    ));
+                }
+                if !hr.is_finite() || !(-15.0..=15.0).contains(&hr) {
+                    return Err(format!(
+                        "override '{}': true_log_hr must be finite and in [-15.0, 15.0]",
                         ov.pathway
                     ));
                 }
             }
             if let Some(cs) = ov.confounding_strength {
-                if !cs.is_finite() || cs < 0.0 {
+                if !supports_causal_override {
                     return Err(format!(
-                        "override '{}': confounding_strength must be finite and >= 0.0",
+                        "override '{}': confounding_strength is only supported for causal pathways \
+                         'oa_nsaid_gibleed' and 'afib_stroke'",
+                        ov.pathway
+                    ));
+                }
+                if !cs.is_finite() || !(0.0..=15.0).contains(&cs) {
+                    return Err(format!(
+                        "override '{}': confounding_strength must be finite and in [0.0, 15.0]",
                         ov.pathway
                     ));
                 }
@@ -222,8 +247,10 @@ impl SimulationSpec {
                 self.site.observation_mode
             ));
         }
-        if !self.site.median_obs_years.is_finite() || self.site.median_obs_years <= 0.0 {
-            return Err("site.median_obs_years must be finite and > 0.0".to_string());
+        if !self.site.median_obs_years.is_finite()
+            || !(0.05..=200.0).contains(&self.site.median_obs_years)
+        {
+            return Err("site.median_obs_years must be finite and in [0.05, 200.0]".to_string());
         }
         if !self.site.lab_value_completeness.is_finite()
             || !(0.0..=1.0).contains(&self.site.lab_value_completeness)
@@ -242,13 +269,18 @@ impl SimulationSpec {
         {
             return Err("site.discharge_coding_lag_days must be finite and >= 0.0".to_string());
         }
-        if !self.site.ltfu_frailty_slope.is_finite() {
-            return Err("site.ltfu_frailty_slope must be finite".to_string());
+        if !self.site.ltfu_frailty_slope.is_finite()
+            || !(-15.0..=15.0).contains(&self.site.ltfu_frailty_slope)
+        {
+            return Err("site.ltfu_frailty_slope must be finite and in [-15.0, 15.0]".to_string());
         }
         if !self.site.baseline_hazard_multiplier.is_finite()
             || self.site.baseline_hazard_multiplier <= 0.0
+            || self.site.baseline_hazard_multiplier > 100.0
         {
-            return Err("site.baseline_hazard_multiplier must be finite and > 0.0".to_string());
+            return Err(
+                "site.baseline_hazard_multiplier must be finite and in (0.0, 100.0]".to_string(),
+            );
         }
         if !self.site.quirks.day0_outcome_leakage_prob.is_finite()
             || !(0.0..=1.0).contains(&self.site.quirks.day0_outcome_leakage_prob)

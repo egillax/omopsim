@@ -72,7 +72,7 @@ def validate_duckdb(
     """Run the full OMOP CDM v5.4/v5.5 structural, FK, temporal, and OHDSI contract suite."""
     if not _IDENT_RE.match(cdm_schema):
         raise SpecificationError(f"Invalid SQL identifier for cdm_schema: {cdm_schema!r}")
-    s = cdm_schema
+    s = f'"{cdm_schema}"'
     checks: list[ValidationCheck] = []
 
     if cdm_version is None:
@@ -125,7 +125,7 @@ def validate_duckdb(
             for r in con.execute(
                 "SELECT table_name FROM information_schema.tables "
                 "WHERE LOWER(table_schema) = LOWER(?)",
-                [s],
+                [cdm_schema],
             ).fetchall()
         }
         missing_tables = [t for t in V55_EXTRA_VOCABULARY_TABLES if t not in present_tables]
@@ -134,7 +134,7 @@ def validate_duckdb(
             for r in con.execute(
                 "SELECT table_name, column_name FROM information_schema.columns "
                 "WHERE LOWER(table_schema) = LOWER(?)",
-                [s],
+                [cdm_schema],
             ).fetchall()
         }
         missing_cols = [
@@ -234,7 +234,9 @@ def validate_duckdb(
     for tbl, scol, ecol in (
         ("visit_occurrence", "visit_start_date", "visit_end_date"),
         ("condition_occurrence", "condition_start_date", "condition_end_date"),
-        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_end_date"),
+        # Nominal 30/90-day Rx dispenses legitimately extend past observation_period_end_date;
+        # the fill/prescription start date must strictly occur during observation.
+        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_start_date"),
         ("measurement", "measurement_date", "measurement_date"),
         ("observation", "observation_date", "observation_date"),
         ("procedure_occurrence", "procedure_date", "procedure_end_date"),
@@ -289,6 +291,16 @@ def validate_duckdb(
            OR vd.visit_detail_end_date > v.visit_end_date
         """,
     )
+    dangling_cond_vdet = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.condition_occurrence c
+        LEFT JOIN {s}.visit_detail vd
+          ON vd.visit_detail_id = c.visit_detail_id
+         AND vd.person_id = c.person_id
+        WHERE c.visit_detail_id IS NOT NULL AND vd.visit_detail_id IS NULL
+        """,
+    )
     dangling_prov_cs = 0
     for tbl in (
         "person",
@@ -316,30 +328,48 @@ def validate_duckdb(
     checks.append(
         ValidationCheck(
             name="no_dangling_visit_fks",
-            passed=(dangling_visits == 0 and dangling_vdet == 0 and dangling_prov_cs == 0),
-            violations=dangling_visits + dangling_vdet + dangling_prov_cs,
+            passed=(
+                dangling_visits == 0
+                and dangling_vdet == 0
+                and dangling_cond_vdet == 0
+                and dangling_prov_cs == 0
+            ),
+            violations=dangling_visits + dangling_vdet + dangling_cond_vdet + dangling_prov_cs,
             detail=(
                 f"dangling_visits={dangling_visits}, bad_vdet_dates={dangling_vdet}, "
-                f"dangling_prov_cs={dangling_prov_cs}"
+                f"dangling_cond_vdet={dangling_cond_vdet}, dangling_prov_cs={dangling_prov_cs}"
             ),
         )
     )
 
-    # 5b. Chronological preceding_visit_occurrence_id & preceding_visit_detail_id (0 backward links)
+    # 5b. Chronological preceding_visit_occurrence_id & preceding_visit_detail_id
+    #     (LEFT JOIN catches both dangling predecessor IDs and backward/cross-person links)
     backward_vo = _scalar_int(
         con,
         f"""
         SELECT COUNT(*) FROM {s}.visit_occurrence v
-        JOIN {s}.visit_occurrence p ON p.visit_occurrence_id = v.preceding_visit_occurrence_id
-        WHERE p.person_id <> v.person_id OR p.visit_start_date > v.visit_start_date
+        LEFT JOIN {s}.visit_occurrence p
+          ON p.visit_occurrence_id = v.preceding_visit_occurrence_id
+        WHERE v.preceding_visit_occurrence_id IS NOT NULL
+          AND (
+              p.visit_occurrence_id IS NULL
+              OR p.person_id <> v.person_id
+              OR p.visit_start_date > v.visit_start_date
+          )
         """,
     )
     backward_vd = _scalar_int(
         con,
         f"""
         SELECT COUNT(*) FROM {s}.visit_detail vd
-        JOIN {s}.visit_detail p ON p.visit_detail_id = vd.preceding_visit_detail_id
-        WHERE p.person_id <> vd.person_id OR p.visit_detail_start_date > vd.visit_detail_start_date
+        LEFT JOIN {s}.visit_detail p
+          ON p.visit_detail_id = vd.preceding_visit_detail_id
+        WHERE vd.preceding_visit_detail_id IS NOT NULL
+          AND (
+              p.visit_detail_id IS NULL
+              OR p.person_id <> vd.person_id
+              OR p.visit_detail_start_date > vd.visit_detail_start_date
+          )
         """,
     )
     checks.append(
@@ -348,6 +378,84 @@ def validate_duckdb(
             passed=(backward_vo == 0 and backward_vd == 0),
             violations=backward_vo + backward_vd,
             detail=f"backward_vo={backward_vo}, backward_vd={backward_vd}",
+        )
+    )
+
+    # 5c. Encounter-level timestamp & date containment for visit-linked clinical events
+    out_of_visit_meas = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.measurement m
+        JOIN {s}.visit_occurrence v ON v.visit_occurrence_id = m.visit_occurrence_id
+        WHERE m.measurement_date < v.visit_start_date
+           OR m.measurement_date > v.visit_end_date
+           OR (
+               m.measurement_datetime IS NOT NULL
+               AND v.visit_start_datetime IS NOT NULL
+               AND v.visit_end_datetime IS NOT NULL
+               AND (
+                   m.measurement_datetime < v.visit_start_datetime
+                   OR m.measurement_datetime > v.visit_end_datetime
+               )
+           )
+        """,
+    )
+    out_of_visit_events = 0
+    for tbl, scol, ecol in (
+        ("condition_occurrence", "condition_start_date", "condition_end_date"),
+        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_start_date"),
+        ("observation", "observation_date", "observation_date"),
+        ("procedure_occurrence", "procedure_date", "procedure_end_date"),
+    ):
+        out_of_visit_events += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            JOIN {s}.visit_occurrence v ON v.visit_occurrence_id = t.visit_occurrence_id
+            WHERE t.{scol} < v.visit_start_date
+               OR COALESCE(t.{ecol}, t.{scol}) > v.visit_end_date
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="events_within_linked_visit",
+            passed=(out_of_visit_meas == 0 and out_of_visit_events == 0),
+            violations=out_of_visit_meas + out_of_visit_events,
+            detail=(
+                f"out_of_visit_meas={out_of_visit_meas}, out_of_visit_events={out_of_visit_events}"
+            ),
+        )
+    )
+
+    # 5d. Primary key uniqueness across core clinical and vocabulary tables
+    dup_pks = 0
+    for tbl, pk in (
+        ("person", "person_id"),
+        ("observation_period", "observation_period_id"),
+        ("visit_occurrence", "visit_occurrence_id"),
+        ("visit_detail", "visit_detail_id"),
+        ("condition_occurrence", "condition_occurrence_id"),
+        ("drug_exposure", "drug_exposure_id"),
+        ("measurement", "measurement_id"),
+        ("observation", "observation_id"),
+        ("procedure_occurrence", "procedure_occurrence_id"),
+        ("condition_era", "condition_era_id"),
+        ("drug_era", "drug_era_id"),
+        ("death", "person_id"),
+        ("provider", "provider_id"),
+        ("care_site", "care_site_id"),
+        ("location", "location_id"),
+        ("concept", "concept_id"),
+    ):
+        dup_pks += _scalar_int(
+            con,
+            f"SELECT COUNT(*) - COUNT(DISTINCT {pk}) FROM {s}.{tbl}",
+        )
+    checks.append(
+        ValidationCheck(
+            name="primary_key_uniqueness",
+            passed=(dup_pks == 0),
+            violations=dup_pks,
         )
     )
 
@@ -403,23 +511,24 @@ def validate_duckdb(
             f"SELECT COUNT(*) FROM {s}.{tbl} WHERE {ecol} IS NOT NULL AND {scol} > {ecol}",
         )
     post_death = 0
-    for tbl, dcol in (
-        ("visit_occurrence", "visit_start_date"),
-        ("visit_detail", "visit_detail_start_date"),
-        ("condition_occurrence", "condition_start_date"),
-        ("condition_era", "condition_era_start_date"),
-        ("drug_exposure", "drug_exposure_start_date"),
-        ("drug_era", "drug_era_start_date"),
-        ("measurement", "measurement_date"),
-        ("observation", "observation_date"),
-        ("procedure_occurrence", "procedure_date"),
+    for tbl, scol, ecol in (
+        ("visit_occurrence", "visit_start_date", "visit_end_date"),
+        ("visit_detail", "visit_detail_start_date", "visit_detail_end_date"),
+        ("condition_occurrence", "condition_start_date", "condition_end_date"),
+        ("condition_era", "condition_era_start_date", "condition_era_end_date"),
+        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_start_date"),
+        ("drug_era", "drug_era_start_date", "drug_era_start_date"),
+        ("measurement", "measurement_date", "measurement_date"),
+        ("observation", "observation_date", "observation_date"),
+        ("procedure_occurrence", "procedure_date", "procedure_end_date"),
     ):
         post_death += _scalar_int(
             con,
             f"""
             SELECT COUNT(*) FROM {s}.{tbl} t
             JOIN {s}.death d ON d.person_id = t.person_id
-            WHERE t.{dcol} > d.death_date
+            WHERE t.{scol} > d.death_date
+               OR COALESCE(t.{ecol}, t.{scol}) > d.death_date
             """,
         )
     checks.append(
@@ -431,13 +540,27 @@ def validate_duckdb(
         )
     )
 
-    # 8. Numeric measurements carry units/ranges; NULL values carry NULL ranges (FeatureExtraction)
+    # 8. Numeric measurements carry valid units/ranges; NULL values carry NULL ranges
     null_meas_with_ranges = _scalar_int(
         con,
         f"""
         SELECT COUNT(*) FROM {s}.measurement
         WHERE value_as_number IS NULL
           AND (range_low IS NOT NULL OR range_high IS NOT NULL)
+        """,
+    )
+    bad_numeric_meas = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.measurement
+        WHERE value_as_number IS NOT NULL
+          AND (
+              unit_concept_id IS NULL
+              OR unit_concept_id = 0
+              OR range_low IS NULL
+              OR range_high IS NULL
+              OR range_low >= range_high
+          )
         """,
     )
     if expect_numeric_measurements:
@@ -454,10 +577,11 @@ def validate_duckdb(
         checks.append(
             ValidationCheck(
                 name="numeric_measurements_with_ranges",
-                passed=(good_meas > 0 and null_meas_with_ranges == 0),
-                violations=int(good_meas == 0) + null_meas_with_ranges,
+                passed=(good_meas > 0 and bad_numeric_meas == 0 and null_meas_with_ranges == 0),
+                violations=int(good_meas == 0) + bad_numeric_meas + null_meas_with_ranges,
                 detail=(
                     f"valid_numeric_measurements={good_meas}, "
+                    f"bad_numeric_meas={bad_numeric_meas}, "
                     f"null_meas_with_ranges={null_meas_with_ranges}"
                 ),
             )
@@ -466,8 +590,12 @@ def validate_duckdb(
         checks.append(
             ValidationCheck(
                 name="null_measurements_no_ranges",
-                passed=(null_meas_with_ranges == 0),
-                violations=null_meas_with_ranges,
+                passed=(null_meas_with_ranges == 0 and bad_numeric_meas == 0),
+                violations=null_meas_with_ranges + bad_numeric_meas,
+                detail=(
+                    f"null_meas_with_ranges={null_meas_with_ranges}, "
+                    f"bad_numeric_meas={bad_numeric_meas}"
+                ),
             )
         )
 

@@ -6,7 +6,7 @@ Fast, deterministic, zero-PHI synthetic observational health data generator nati
 
 - **Unified General-Population CDM:** Generate a single coherent 10k–10M patient population and query it directly with standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `prognos`, HADES).
 - **Strictly Forward-in-Time Two-Layer Causal DGP:** Separates latent clinical biology (5-factor Gaussian copula multimorbidity, piecewise-constant competing risks + Hawkes respiratory cascades, adherence-driven treatment episodes, independent per-pathway provider IVs, chronological Ornstein-Uhlenbeck longitudinal labs with real drug effects, 25 disjoint exact-null negative controls) from healthcare-system observation profiles (`gp`, `claims`, `ehr`, `linked`).
-- **Exact Analytical Ground-Truth Oracle:** Persists compact latent state in an isolated `oracle.*` schema and evaluates exact competing-risk cumulative incidence, counterfactuals, and true hazard ratios strictly from `<= cohort_start_date` history using the same single-source-of-truth Rust hazard kernels.
+- **Rao-Blackwellized Forward-Conditioned Ground-Truth Oracle:** Persists compact latent state in an isolated `oracle.*` schema and evaluates exact structural hazard ratios (`true_hr`), counterfactuals (`counterfactuals`), and Rao-Blackwellized competing-risk cumulative incidence (`predict_risk` with Monte Carlo standard error `true_risk_se`) strictly from `<= cohort_start_date` history using the same single-source-of-truth Rust hazard kernels.
 - **Clean-Room Standard Vocabulary (`Vocab.core()`):** Ships verified real Athena standard OMOP `concept_id`s (Apache-2.0 / US Public Domain RxNorm, ICD-10-CM, ICD-9-CM, Regenstrief LOINC & UCUM; zero WHO ATC, SNOMED CT, CPT-4, or MedDRA bulk redistribution), plus an optional Athena Parquet compiler (`omopsim vocab compile athena.zip`) for full-Athena leaf scattering.
 - **High-Scale Rust Engine:** Deterministic, thread-invariant, prefix-stable `SplitMix64 -> PCG64` generation with inline era materialization and streaming Parquet, DuckDB, and ADBC PostgreSQL sinks.
 
@@ -31,7 +31,7 @@ with sim.generate("./out_gp", oracle=True) as run:
     con = run.to_duckdb("./out_gp.duckdb")
     con.close()
 
-    # Query exact analytical ground truth from the same Rust hazard kernels
+    # Query forward-conditioned ground truth from the same Rust hazard kernels
     assert run.oracle is not None
     cohort = {
         "person_id": [1, 2, 3],
@@ -70,7 +70,7 @@ uv run ruff check
 uv run ruff format --check
 uv run ty check --error-on-warning
 uv run lint-imports
-cargo clippy --manifest-path rust/Cargo.toml --lib -- -D warnings
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --lib
 uv run pytest
 ```

@@ -57,7 +57,7 @@ manifest-path = "rust/Cargo.toml"
 python-source = "src"
 module-name = "omopsim._native"
 features = ["extension-module"]
-include = [{ path = "src/omopsim/vocab/_core/*.parquet", format = ["sdist", "wheel"] }]
+include = [{ path = "src/omopsim/vocab/_core/*.parquet", format = "sdist" }]
 exclude = ["src/omopsim/_native*.so", "src/omopsim/_native*.pyd"]
 
 [tool.ty.environment]

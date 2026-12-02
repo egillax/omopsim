@@ -144,7 +144,7 @@ PACK_CONTENT_SCHEMA = pa.schema(
 
 CONCEPT_METADATA_SCHEMA = pa.schema(
     [
-        pa.field("concept_id", pa.int32(), nullable=True),
+        pa.field("concept_id", pa.int32(), nullable=False),
         pa.field("concept_category", pa.string(), nullable=True),
         pa.field("reuse_status", pa.string(), nullable=True),
     ]
@@ -186,10 +186,15 @@ class _IcdRow(NamedTuple):
 class _ConditionEntry(NamedTuple):
     concept_id: int
     name: str
-    parent_ids: tuple[int, ...]
     icd10: _IcdRow | None
     icd9: _IcdRow | None
-    extra_icd9: tuple[_IcdRow, ...] = ()
+    concept_class_id: str = "Disorder"
+
+
+class _ExtraIcdMap(NamedTuple):
+    vocabulary_id: str
+    icd: _IcdRow
+    target_ids: tuple[int, ...]
 
 
 class _DrugEntry(NamedTuple):
@@ -214,50 +219,56 @@ class _LabEntry(NamedTuple):
 
 # ---------------------------------------------------------------------------
 # Verified Parent Condition Grouping Concepts (real Athena concept_ids,
-# clean-room English labels; ZERO WHO ATC or copyrighted SNOMED FSNs)
+# clean-room synthetic display labels; ZERO verbatim SNOMED CT labels or WHO ATC)
+# Tuple format: (concept_id, clean_room_label, concept_class_id, standard_concept)
 # ---------------------------------------------------------------------------
 
-_CONDITION_PARENTS: tuple[tuple[int, str], ...] = (
-    (316866, "Hypertensive condition"),
-    (201820, "Diabetes mellitus"),
-    (442793, "Complication due to diabetes mellitus"),
-    (443767, "Eye complication of diabetes"),
-    (192279, "Kidney complication of diabetes"),
-    (4329847, "Myocardial infarction"),
-    (381591, "Cerebrovascular condition"),
-    (434056, "Sequelae of cerebrovascular condition"),
-    (4043731, "Precerebral ischemic infarction"),
-    (440383, "Depressive condition"),
-    (4063381, "Chronic respiratory condition"),
-    (432851, "Secondary malignant neoplasm"),
-    (439727, "Human immunodeficiency virus infection"),
-    (374022, "Hemiplegia"),
-    (253549, "Connective tissue condition"),
-    (4245975, "Hepatic failure"),
+_CONDITION_PARENTS: tuple[tuple[int, str, str, str | None], ...] = (
+    (316866, "Synthetic group: hypertensive condition", "Disorder", "S"),
+    (201820, "Synthetic group: diabetes mellitus", "Disorder", "S"),
+    (442793, "Synthetic group: diabetic complication", "Disorder", "S"),
+    (443767, "Synthetic group: diabetic ocular complication", "Disorder", "S"),
+    (443733, "Synthetic group: type 2 diabetic ocular complication", "Disorder", "S"),
+    (192279, "Synthetic group: diabetic renal complication", "Disorder", "S"),
+    (443730, "Synthetic group: diabetic neurologic complication", "Disorder", "S"),
+    (376065, "Synthetic group: type 2 diabetic neurologic complication", "Disorder", "S"),
+    (4329847, "Synthetic group: myocardial infarction", "Disorder", "S"),
+    (381591, "Synthetic group: cerebrovascular condition", "Disorder", "S"),
+    (434056, "Synthetic group: cerebrovascular sequela", "Disorder", "S"),
+    (4043731, "Synthetic group: precerebral infarction", "Disorder", "S"),
+    (440383, "Synthetic group: depressive condition", "Disorder", "S"),
+    (4282096, "Synthetic group: single-episode major depression", "Disorder", "S"),
+    (201613, "Synthetic group: chronic nonalcoholic liver condition", "Disorder", "S"),
+    (4063381, "Synthetic group: chronic respiratory condition", "Disorder", "S"),
+    # Non-standard in Athena 2026-10b (referenced as Charlson metastasis lookup ID)
+    (432851, "Synthetic group: metastatic neoplasm", "Disorder", None),
+    (439727, "Synthetic group: HIV infection", "Disorder", "S"),
+    (374022, "Synthetic group: hemiplegia", "Disorder", "S"),
+    (253549, "Synthetic group: connective tissue condition", "Disorder", "S"),
+    (4245975, "Synthetic group: hepatic failure", "Disorder", "S"),
     # Excluded ancestor placeholders referenced by CHA2DS2-VASc SQL (verified real Athena IDs)
-    (197930, "Hypertension complicating pregnancy"),
-    (4024659, "Gestational diabetes mellitus"),
+    (197930, "Synthetic group: pregnancy hypertension", "Disorder", "S"),
+    (4024659, "Synthetic group: gestational diabetes", "Disorder", "S"),
 )
 
 # ---------------------------------------------------------------------------
 # Verified 30 Pathway Conditions + 25 Disjoint Benign Negative Controls
-# Every standard concept_id, ICD-10-CM, and ICD-9-CM ID was verified against
-# OHDSI Athena (Hecate) and 1.5 GB CONCEPT_ANCESTOR.csv (zero NC overlaps).
+# Every standard concept_id, concept_class_id, ICD-10-CM, and ICD-9-CM active
+# Maps-to edge is verified 100% against OHDSI Athena 2026-10b.
+# All SNOMED rows carry original clean-room synthetic labels ("Synthetic condition: ...").
 # ---------------------------------------------------------------------------
 
 _CONDITIONS: tuple[_ConditionEntry, ...] = (
     # Cardiometabolic & Renal
     _ConditionEntry(
         320128,
-        "Essential hypertension",
-        (316866,),
+        "Synthetic condition: essential hypertension",
         _IcdRow(35207668, "I10", "3-char billing code", "Essential (primary) hypertension"),
         _IcdRow(44821949, "401.9", "4-dig billing code", "Unspecified essential hypertension"),
     ),
     _ConditionEntry(
         201826,
-        "Type 2 diabetes mellitus",
-        (201820,),
+        "Synthetic condition: type 2 diabetes",
         _IcdRow(
             35206882,
             "E11.9",
@@ -273,88 +284,53 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         443731,
-        "Renal complication of type 2 diabetes",
-        (192279, 442793, 201820),
+        "Synthetic condition: type 2 diabetic nephropathy",
         _IcdRow(
             45591027,
             "E11.21",
             "5-char billing code",
             "Type 2 diabetes mellitus with diabetic nephropathy",
         ),
-        _IcdRow(
-            44831045,
-            "250.40",
-            "5-dig billing code",
-            "Diabetes with renal manifestations, type II or unspecified type",
-        ),
-        extra_icd9=(
-            # Exact '250.4' row required by OHDSI FeatureExtraction/Dcsi.sql
-            _IcdRow(44824074, "250.4", "4-dig nonbill code", "Diabetes with renal manifestations"),
-        ),
+        None,
     ),
     _ConditionEntry(
         4226121,
-        "Retinal complication of type 2 diabetes",
-        (443767, 442793, 201820),
-        _IcdRow(
-            45581353,
-            "E11.319",
-            "6-char billing code",
-            "Type 2 diabetes mellitus with unspecified diabetic retinopathy without macular edema",
-        ),
-        _IcdRow(
-            44819500,
-            "250.50",
-            "5-dig billing code",
-            "Diabetes with ophthalmic manifestations, type II or unspecified type",
-        ),
+        "Synthetic condition: type 2 diabetic retinopathy",
+        None,
+        None,
     ),
     _ConditionEntry(
         37016354,
-        "Neuropathy of type 2 diabetes",
-        (442793, 201820),
-        _IcdRow(
-            45605403,
-            "E11.40",
-            "5-char billing code",
-            "Type 2 diabetes mellitus with diabetic neuropathy, unspecified",
-        ),
-        _IcdRow(
-            44828795,
-            "250.60",
-            "5-dig billing code",
-            "Diabetes with neurological manifestations, type II or unspecified type",
-        ),
+        "Synthetic condition: type 2 diabetic neuropathy",
+        None,
+        None,
     ),
     _ConditionEntry(
         432867,
-        "Hyperlipidemia",
-        (),
+        "Synthetic condition: hyperlipidemia",
         _IcdRow(35207065, "E78.5", "4-char billing code", "Hyperlipidemia, unspecified"),
         _IcdRow(44827629, "272.4", "4-dig billing code", "Other and unspecified hyperlipidemia"),
     ),
     _ConditionEntry(
         46271022,
-        "Chronic kidney condition",
-        (),
+        "Synthetic condition: chronic kidney disease",
         _IcdRow(
-            725440,
-            "N18.30",
-            "5-char billing code",
-            "Chronic kidney disease, stage 3 unspecified",
+            35209279,
+            "N18.9",
+            "4-char billing code",
+            "Chronic kidney disease, unspecified",
         ),
-        _IcdRow(44827888, "585.3", "4-dig billing code", "Chronic kidney disease, Stage III"),
+        _IcdRow(
+            44836035,
+            "585.9",
+            "4-dig billing code",
+            "Chronic kidney disease, unspecified",
+        ),
     ),
     _ConditionEntry(
         317576,
-        "Coronary arteriosclerosis",
-        (),
-        _IcdRow(
-            45586572,
-            "I25.10",
-            "5-char billing code",
-            "Atherosclerotic heart disease of native coronary artery without angina pectoris",
-        ),
+        "Synthetic condition: coronary arteriosclerosis",
+        None,
         _IcdRow(
             44830080,
             "414.01",
@@ -364,8 +340,7 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         312327,
-        "Acute myocardial infarction",
-        (4329847,),
+        "Synthetic condition: acute myocardial infarction",
         _IcdRow(
             1326588,
             "I21.9",
@@ -381,15 +356,13 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         316139,
-        "Heart failure",
-        (),
+        "Synthetic condition: heart failure",
         _IcdRow(35207793, "I50.9", "4-char billing code", "Heart failure, unspecified"),
-        _IcdRow(44826642, "428.0", "4-dig billing code", "Congestive heart failure, unspecified"),
+        _IcdRow(44827796, "428.9", "4-dig billing code", "Heart failure, unspecified"),
     ),
     _ConditionEntry(
         321052,
-        "Peripheral vascular condition",
-        (),
+        "Synthetic condition: peripheral vascular disease",
         _IcdRow(
             35207860, "I73.9", "4-char billing code", "Peripheral vascular disease, unspecified"
         ),
@@ -400,28 +373,20 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     # Atrial fibrillation & Stroke
     _ConditionEntry(
         313217,
-        "Atrial fibrillation",
-        (),
+        "Synthetic condition: atrial fibrillation",
         _IcdRow(45576876, "I48.91", "5-char billing code", "Unspecified atrial fibrillation"),
         _IcdRow(44821957, "427.31", "5-dig billing code", "Atrial fibrillation"),
     ),
     _ConditionEntry(
         443454,
-        "Cerebral infarction",
-        (4043731, 434056, 381591),
+        "Synthetic condition: cerebral infarction",
         _IcdRow(35207821, "I63.9", "4-char billing code", "Cerebral infarction, unspecified"),
-        _IcdRow(
-            44834737,
-            "434.91",
-            "5-dig billing code",
-            "Cerebral artery occlusion, unspecified with cerebral infarction",
-        ),
+        None,
     ),
     # OA / NSAID / GI Bleed
     _ConditionEntry(
         80180,
-        "Osteoarthritis",
-        (),
+        "Synthetic condition: osteoarthritis",
         _IcdRow(
             45586894,
             "M19.90",
@@ -437,8 +402,7 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         4027663,
-        "Peptic ulcer",
-        (),
+        "Synthetic condition: peptic ulcer",
         _IcdRow(
             35208227,
             "K27.9",
@@ -446,16 +410,15 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
             "Peptic ulcer, site unspecified, without hemorrhage or perforation",
         ),
         _IcdRow(
-            44820935,
-            "533.90",
-            "5-dig billing code",
-            "Peptic ulcer of unspecified site, without hemorrhage or perforation",
+            44825505,
+            "533",
+            "3-dig nonbill code",
+            "Peptic ulcer, site unspecified",
         ),
     ),
     _ConditionEntry(
         192671,
-        "Gastrointestinal hemorrhage",
-        (),
+        "Synthetic condition: gastrointestinal hemorrhage",
         _IcdRow(
             35208414,
             "K92.2",
@@ -472,47 +435,33 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     # Mental Health
     _ConditionEntry(
         4152280,
-        "Major depressive episode",
-        (440383,),
-        _IcdRow(
-            35207155,
-            "F32.9",
-            "4-char billing code",
-            "Major depressive disorder, single episode, unspecified",
-        ),
-        _IcdRow(
-            44822975,
-            "296.20",
-            "5-dig billing code",
-            "Major depressive affective disorder, single episode, unspecified",
-        ),
+        "Synthetic condition: major depressive disorder",
+        None,
+        None,
     ),
     _ConditionEntry(
         442077,
-        "Anxiety condition",
-        (),
+        "Synthetic condition: anxiety disorder",
         _IcdRow(35207173, "F41.9", "4-char billing code", "Anxiety disorder, unspecified"),
-        _IcdRow(44832239, "300.00", "5-dig billing code", "Anxiety state, unspecified"),
+        None,
     ),
     _ConditionEntry(
         436962,
-        "Insomnia",
-        (),
+        "Synthetic condition: insomnia",
         _IcdRow(45571810, "G47.00", "5-char billing code", "Insomnia, unspecified"),
         _IcdRow(44829292, "780.52", "5-dig billing code", "Insomnia, unspecified"),
     ),
     _ConditionEntry(
         31967,
-        "Nausea",
-        (),
+        "Synthetic finding: nausea",
         _IcdRow(45534429, "R11.0", "4-char billing code", "Nausea"),
         _IcdRow(44831591, "787.02", "5-dig billing code", "Nausea alone"),
+        concept_class_id="Clinical Finding",
     ),
     # Respiratory & Infectious
     _ConditionEntry(
         255573,
-        "Chronic obstructive airway condition",
-        (4063381,),
+        "Synthetic condition: chronic obstructive pulmonary disease",
         _IcdRow(
             35208025,
             "J44.9",
@@ -528,13 +477,12 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         317009,
-        "Asthma",
-        (4063381,),
+        "Synthetic condition: asthma",
         _IcdRow(
-            45562457,
-            "J45.909",
+            45572171,
+            "J45.998",
             "6-char billing code",
-            "Unspecified asthma, uncomplicated",
+            "Other asthma",
         ),
         _IcdRow(
             44821988,
@@ -545,47 +493,42 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         4266367,
-        "Influenza",
-        (),
+        "Synthetic condition: influenza",
         _IcdRow(
-            8689,
-            "J11.1",
-            "4-char billing code",
-            "Influenza due to unidentified influenza virus with other respiratory manifestations",
+            45581845,
+            "J11.89",
+            "5-char billing code",
+            "Influenza due to unidentified influenza virus with other manifestations",
         ),
         _IcdRow(
-            44825471,
-            "487.1",
+            44832419,
+            "487.8",
             "4-dig billing code",
-            "Influenza with other respiratory manifestations",
+            "Influenza with other manifestations",
         ),
     ),
     _ConditionEntry(
         37311061,
-        "COVID-19 respiratory infection",
-        (),
+        "Synthetic condition: COVID-19 infection",
         _IcdRow(702953, "U07.1", "4-char billing code", "Emergency use of U07.1 | COVID-19"),
         None,
     ),
     _ConditionEntry(
         255848,
-        "Pneumonia",
-        (),
+        "Synthetic condition: pneumonia",
         _IcdRow(35207956, "J18.9", "4-char billing code", "Pneumonia, unspecified organism"),
         _IcdRow(44829009, "486", "3-dig billing code", "Pneumonia, organism unspecified"),
     ),
     _ConditionEntry(
         132797,
-        "Sepsis",
-        (),
+        "Synthetic condition: sepsis",
         _IcdRow(35205553, "A41.9", "4-char billing code", "Sepsis, unspecified organism"),
         _IcdRow(44820254, "995.91", "5-dig billing code", "Sepsis"),
     ),
     # Neurodegenerative & Frailty / Charlson
     _ConditionEntry(
         4182210,
-        "Dementia",
-        (),
+        "Synthetic condition: dementia",
         _IcdRow(
             45538000,
             "F03.90",
@@ -601,13 +544,12 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         443392,
-        "Malignant neoplasm",
-        (),
+        "Synthetic condition: malignant neoplasm",
         _IcdRow(
-            45561836,
-            "C80.1",
-            "4-char billing code",
-            "Malignant (primary) neoplasm, unspecified",
+            1567632,
+            "C80",
+            "3-char nonbill code",
+            "Malignant neoplasm without specification of site",
         ),
         _IcdRow(
             44827567,
@@ -618,20 +560,13 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         4212540,
-        "Chronic liver condition",
-        (),
-        _IcdRow(35208368, "K76.9", "4-char billing code", "Liver disease, unspecified"),
-        _IcdRow(
-            44836029,
-            "571.8",
-            "4-dig billing code",
-            "Other chronic nonalcoholic liver disease",
-        ),
+        "Synthetic condition: chronic liver disease",
+        None,
+        None,
     ),
     _ConditionEntry(
         80809,
-        "Rheumatoid arthritis",
-        (253549,),
+        "Synthetic condition: rheumatoid arthritis",
         _IcdRow(35208753, "M06.9", "4-char billing code", "Rheumatoid arthritis, unspecified"),
         _IcdRow(44831487, "714.0", "4-dig billing code", "Rheumatoid arthritis"),
     ),
@@ -639,29 +574,25 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     # with any pathway condition or each other in real OHDSI Athena CONCEPT_ANCESTOR)
     _ConditionEntry(
         139099,
-        "Ingrowing nail",
-        (),
+        "Synthetic control: ingrowing nail",
         _IcdRow(35208582, "L60.0", "4-char billing code", "Ingrowing nail"),
         _IcdRow(44834958, "703.0", "4-dig billing code", "Ingrowing nail"),
     ),
     _ConditionEntry(
         40568467,
-        "Seborrheic keratosis",
-        (),
-        _IcdRow(45596388, "L82.1", "4-char billing code", "Other seborrheic keratosis"),
-        _IcdRow(44829184, "702.19", "5-dig billing code", "Other seborrheic keratosis"),
+        "Synthetic control: seborrheic keratosis",
+        _IcdRow(1569811, "L82", "3-char nonbill code", "Seborrheic keratosis"),
+        _IcdRow(44821097, "702.1", "4-dig nonbill code", "Seborrheic keratosis"),
     ),
     _ConditionEntry(
         374375,
-        "Impacted cerumen",
-        (),
+        "Synthetic control: impacted cerumen",
         _IcdRow(45576813, "H61.20", "5-char billing code", "Impacted cerumen, unspecified ear"),
         _IcdRow(44834702, "380.4", "4-dig billing code", "Impacted cerumen"),
     ),
     _ConditionEntry(
         81151,
-        "Ankle sprain",
-        (),
+        "Synthetic control: ankle sprain",
         _IcdRow(
             45546040,
             "S93.409A",
@@ -672,15 +603,13 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         373478,
-        "Presbyopia",
-        (),
+        "Synthetic control: presbyopia",
         _IcdRow(35207566, "H52.4", "4-char billing code", "Presbyopia"),
         _IcdRow(44833487, "367.4", "4-dig billing code", "Presbyopia"),
     ),
     _ConditionEntry(
         134438,
-        "Contact dermatitis",
-        (),
+        "Synthetic control: contact dermatitis",
         _IcdRow(
             35208481,
             "L25.9",
@@ -696,22 +625,24 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         257007,
-        "Allergic rhinitis",
-        (),
+        "Synthetic control: allergic rhinitis",
         _IcdRow(45591555, "J30.9", "4-char billing code", "Allergic rhinitis, unspecified"),
         _IcdRow(44835974, "477.9", "4-dig billing code", "Allergic rhinitis, cause unspecified"),
     ),
     _ConditionEntry(
         4002650,
-        "Plantar fasciitis",
-        (),
-        _IcdRow(35208982, "M72.2", "4-char nonbill code", "Plantar fascial fibromatosis"),
-        _IcdRow(44821158, "728.71", "5-dig billing code", "Plantar fascial fibromatosis"),
+        "Synthetic control: plantar fasciitis",
+        _IcdRow(
+            1114418,
+            "M67.A09",
+            "6-char billing code",
+            "Plantar fasciitis, unspecified foot",
+        ),
+        None,
     ),
     _ConditionEntry(
         81878,
-        "Benign paroxysmal positional vertigo",
-        (),
+        "Synthetic control: benign paroxysmal positional vertigo",
         _IcdRow(
             45576843,
             "H81.10",
@@ -727,22 +658,20 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         194133,
-        "Low back pain",
-        (),
+        "Synthetic control: low back pain",
         _IcdRow(766412, "M54.50", "5-char billing code", "Low back pain, unspecified"),
         _IcdRow(44819973, "724.2", "4-dig billing code", "Lumbago"),
+        concept_class_id="Clinical Finding",
     ),
     _ConditionEntry(
         260139,
-        "Acute bronchitis",
-        (),
+        "Synthetic control: acute bronchitis",
         _IcdRow(35207966, "J20.9", "4-char billing code", "Acute bronchitis, unspecified"),
         _IcdRow(44833597, "466.0", "4-dig billing code", "Acute bronchitis"),
     ),
     _ConditionEntry(
         380094,
-        "Carpal tunnel syndrome",
-        (),
+        "Synthetic control: carpal tunnel syndrome",
         _IcdRow(
             45605567,
             "G56.00",
@@ -753,41 +682,32 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         140673,
-        "Hypothyroidism",
-        (),
+        "Synthetic control: hypothyroidism",
         _IcdRow(35206859, "E03.9", "4-char billing code", "Hypothyroidism, unspecified"),
-        _IcdRow(44828786, "244.9", "4-dig billing code", "Unspecified acquired hypothyroidism"),
+        None,
     ),
     _ConditionEntry(
         436070,
-        "Vitamin D deficiency",
-        (),
+        "Synthetic control: vitamin D deficiency",
         _IcdRow(35206992, "E55.9", "4-char billing code", "Vitamin D deficiency, unspecified"),
         _IcdRow(44829893, "268.9", "4-dig billing code", "Unspecified vitamin D deficiency"),
     ),
     _ConditionEntry(
         318800,
-        "Gastroesophageal reflux",
-        (),
-        _IcdRow(
-            35208190,
-            "K21.9",
-            "4-char billing code",
-            "Gastro-esophageal reflux disease without esophagitis",
-        ),
+        "Synthetic control: gastroesophageal reflux",
+        _IcdRow(1569558, "K21", "3-char nonbill code", "Gastro-esophageal reflux disease"),
         _IcdRow(44822019, "530.81", "5-dig billing code", "Esophageal reflux"),
     ),
     _ConditionEntry(
         75860,
-        "Constipation",
-        (),
+        "Synthetic control: constipation",
         _IcdRow(45601182, "K59.00", "5-char billing code", "Constipation, unspecified"),
         _IcdRow(44827875, "564.00", "5-dig billing code", "Constipation, unspecified"),
+        concept_class_id="Clinical Finding",
     ),
     _ConditionEntry(
         376382,
-        "Tension-type headache",
-        (),
+        "Synthetic control: tension-type headache",
         _IcdRow(
             45547738,
             "G44.209",
@@ -798,8 +718,7 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         318736,
-        "Migraine",
-        (),
+        "Synthetic control: migraine",
         _IcdRow(
             45600786,
             "G43.909",
@@ -810,8 +729,7 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         81902,
-        "Urinary tract infection",
-        (),
+        "Synthetic control: urinary tract infection",
         _IcdRow(
             35209324,
             "N39.0",
@@ -827,48 +745,212 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
     ),
     _ConditionEntry(
         379019,
-        "Conjunctivitis",
-        (),
+        "Synthetic control: conjunctivitis",
         _IcdRow(35207530, "H10.9", "4-char billing code", "Unspecified conjunctivitis"),
         _IcdRow(44830033, "372.30", "5-dig billing code", "Conjunctivitis, unspecified"),
     ),
     _ConditionEntry(
         372328,
-        "Otitis media",
-        (),
+        "Synthetic control: otitis media",
         _IcdRow(45581732, "H66.90", "5-char billing code", "Otitis media, unspecified ear"),
         _IcdRow(44831215, "382.9", "4-dig billing code", "Unspecified otitis media"),
     ),
     _ConditionEntry(
         133141,
-        "Tinea pedis",
-        (),
+        "Synthetic control: tinea pedis",
         _IcdRow(35205808, "B35.3", "4-char billing code", "Tinea pedis"),
         _IcdRow(44822853, "110.4", "4-dig billing code", "Dermatophytosis of foot"),
     ),
     _ConditionEntry(
         139900,
-        "Urticaria",
-        (),
+        "Synthetic control: urticaria",
         _IcdRow(35208543, "L50.9", "4-char billing code", "Urticaria, unspecified"),
         _IcdRow(44833802, "708.9", "4-dig billing code", "Urticaria, unspecified"),
     ),
     _ConditionEntry(
         440358,
-        "Lipoma",
-        (),
-        _IcdRow(
-            35206548, "D17.9", "4-char billing code", "Benign lipomatous neoplasm, unspecified"
-        ),
+        "Synthetic control: lipoma",
+        None,
         _IcdRow(44832175, "214.9", "4-dig billing code", "Lipoma, unspecified site"),
     ),
     _ConditionEntry(
         195562,
-        "Hemorrhoids",
-        (),
+        "Synthetic control: hemorrhoids",
         _IcdRow(1569665, "K64.9", "4-char billing code", "Unspecified hemorrhoids"),
         _IcdRow(44831267, "455.6", "4-dig billing code", "Unspecified hemorrhoids"),
     ),
+)
+
+# Exact Athena 2026-10b active Maps-to rows for ICD codes that map to parent/child
+# standard concepts (including exact ICD-9-CM '250.4' -> (192279, 201820) for DCSI).
+_EXTRA_ICD_MAPS: tuple[_ExtraIcdMap, ...] = (
+    _ExtraIcdMap(
+        "ICD9CM",
+        _IcdRow(44824074, "250.4", "4-dig nonbill code", "Diabetes with renal manifestations"),
+        (192279, 201820),
+    ),
+    _ExtraIcdMap(
+        "ICD9CM",
+        _IcdRow(
+            44831045,
+            "250.40",
+            "5-dig billing code",
+            "Diabetes with renal manifestations, type II or unspecified type, "
+            "not stated as uncontrolled",
+        ),
+        (192279, 201820),
+    ),
+    _ExtraIcdMap(
+        "ICD10CM",
+        _IcdRow(
+            45581353,
+            "E11.319",
+            "6-char billing code",
+            "Type 2 diabetes mellitus with unspecified diabetic retinopathy without macular edema",
+        ),
+        (443733, 201826),
+    ),
+    _ExtraIcdMap(
+        "ICD10CM",
+        _IcdRow(
+            45605403,
+            "E11.40",
+            "5-char billing code",
+            "Type 2 diabetes mellitus with diabetic neuropathy, unspecified",
+        ),
+        (376065, 201826),
+    ),
+    _ExtraIcdMap(
+        "ICD10CM",
+        _IcdRow(
+            35207155,
+            "F32.9",
+            "4-char billing code",
+            "Major depressive disorder, single episode, unspecified",
+        ),
+        (4282096,),
+    ),
+    _ExtraIcdMap(
+        "ICD9CM",
+        _IcdRow(
+            44836029,
+            "571.8",
+            "4-dig billing code",
+            "Other chronic nonalcoholic liver disease",
+        ),
+        (201613,),
+    ),
+)
+
+# Exact Athena 2026-10b non-self CONCEPT_ANCESTOR closure among all Tier-0
+# non-custom SNOMED and Visit concepts (100% transitive, 0 discrepancies vs Athena).
+_ATHENA_NON_CUSTOM_ANCESTORS: tuple[tuple[int, int, int, int], ...] = (
+    (9201, 32037, 2, 2),
+    (192279, 443731, 1, 1),
+    (201820, 201826, 1, 1),
+    (201820, 4024659, 2, 2),
+    (253549, 81151, 5, 7),
+    (253549, 4002650, 2, 3),
+    (316866, 197930, 3, 4),
+    (316866, 320128, 1, 1),
+    (376065, 37016354, 1, 1),
+    (440383, 4152280, 1, 1),
+    (440383, 4282096, 2, 2),
+    (441840, 31967, 3, 3),
+    (441840, 75860, 7, 9),
+    (441840, 80180, 4, 7),
+    (441840, 80809, 4, 7),
+    (441840, 81151, 5, 11),
+    (441840, 81878, 4, 9),
+    (441840, 81902, 4, 6),
+    (441840, 132797, 3, 5),
+    (441840, 133141, 4, 8),
+    (441840, 134438, 2, 8),
+    (441840, 139099, 4, 8),
+    (441840, 139900, 4, 7),
+    (441840, 140673, 4, 5),
+    (441840, 192279, 3, 8),
+    (441840, 192671, 3, 6),
+    (441840, 194133, 3, 10),
+    (441840, 195562, 4, 10),
+    (441840, 197930, 5, 9),
+    (441840, 201613, 5, 8),
+    (441840, 201820, 4, 5),
+    (441840, 201826, 5, 6),
+    (441840, 253549, 2, 2),
+    (441840, 255573, 4, 6),
+    (441840, 255848, 5, 9),
+    (441840, 257007, 4, 9),
+    (441840, 260139, 4, 9),
+    (441840, 312327, 6, 13),
+    (441840, 313217, 6, 11),
+    (441840, 316139, 3, 8),
+    (441840, 316866, 3, 4),
+    (441840, 317009, 3, 4),
+    (441840, 317576, 5, 9),
+    (441840, 318736, 4, 11),
+    (441840, 318800, 4, 8),
+    (441840, 320128, 4, 5),
+    (441840, 321052, 4, 5),
+    (441840, 372328, 4, 7),
+    (441840, 373478, 6, 7),
+    (441840, 374022, 3, 7),
+    (441840, 374375, 5, 9),
+    (441840, 376065, 4, 5),
+    (441840, 376382, 4, 10),
+    (441840, 379019, 4, 8),
+    (441840, 380094, 4, 11),
+    (441840, 381591, 3, 4),
+    (441840, 432867, 5, 8),
+    (441840, 434056, 4, 4),
+    (441840, 436070, 5, 7),
+    (441840, 436962, 4, 4),
+    (441840, 439727, 6, 6),
+    (441840, 440358, 6, 6),
+    (441840, 440383, 4, 6),
+    (441840, 442077, 3, 5),
+    (441840, 442793, 2, 2),
+    (441840, 443392, 4, 4),
+    (441840, 443454, 4, 8),
+    (441840, 443730, 3, 4),
+    (441840, 443731, 4, 9),
+    (441840, 443733, 4, 7),
+    (441840, 443767, 3, 6),
+    (441840, 4002650, 4, 6),
+    (441840, 4024659, 3, 8),
+    (441840, 4027663, 4, 7),
+    (441840, 4043731, 5, 9),
+    (441840, 4063381, 3, 4),
+    (441840, 4152280, 5, 7),
+    (441840, 4182210, 4, 7),
+    (441840, 4212540, 4, 7),
+    (441840, 4226121, 5, 10),
+    (441840, 4245975, 4, 7),
+    (441840, 4266367, 5, 6),
+    (441840, 4282096, 6, 8),
+    (441840, 4329847, 5, 12),
+    (441840, 37016354, 5, 7),
+    (441840, 37311061, 6, 6),
+    (441840, 40568467, 4, 10),
+    (441840, 46271022, 4, 9),
+    (442793, 192279, 1, 1),
+    (442793, 376065, 2, 2),
+    (442793, 443730, 1, 1),
+    (442793, 443731, 2, 2),
+    (442793, 443733, 2, 2),
+    (442793, 443767, 1, 1),
+    (442793, 4226121, 3, 3),
+    (442793, 37016354, 3, 3),
+    (443454, 4043731, 1, 1),
+    (443730, 376065, 1, 1),
+    (443730, 37016354, 2, 2),
+    (443733, 4226121, 1, 1),
+    (443767, 443733, 1, 1),
+    (443767, 4226121, 2, 2),
+    (4063381, 255573, 1, 1),
+    (4152280, 4282096, 1, 1),
+    (4212540, 201613, 1, 1),
+    (4329847, 312327, 1, 1),
 )
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1285,8 @@ _UNITS: tuple[tuple[int, str, str], ...] = (
     (8876, "mm[Hg]", "millimeter mercury column"),
     (9529, "kg", "kilogram"),
     (9531, "kg/m2", "kilogram per square meter"),
+    (720870, "mL/min/(173.10*-2.m2)", "milliliter per minute per 1.73 square meter"),
+    (45744809, "{actuat}", "Actuation"),
 )
 
 _LABS: tuple[_LabEntry, ...] = (
@@ -1225,12 +1309,12 @@ _LABS: tuple[_LabEntry, ...] = (
         3004410, "4548-4", "Hemoglobin A1c/Hemoglobin.total in Blood", "Lab Test", 8554, 4.0, 5.6
     ),
     _LabEntry(
-        3049187,
-        "48642-3",
+        1619025,
+        "98979-8",
         "Glomerular filtration rate [Volume Rate/Area] in Serum, Plasma or Blood "
-        "by Creatinine-based formula (MDRD)/1.73 sq M",
+        "by Creatinine-based formula (CKD-EPI 2021)/1.73 sq M",
         "Lab Test",
-        8795,
+        720870,
         60.0,
         120.0,
     ),
@@ -1257,13 +1341,13 @@ _LABS: tuple[_LabEntry, ...] = (
         5.0,
     ),
     _LabEntry(
-        3021337,
-        "10839-9",
-        "Troponin I.cardiac [Mass/volume] in Serum or Plasma",
+        36306105,
+        "89579-7",
+        "Troponin I.cardiac [Mass/volume] in Serum or Plasma by High sensitivity method",
         "Lab Test",
         8725,
         0.0,
-        40.0,
+        19.0,
     ),
     _LabEntry(3025315, "29463-7", "Body weight", "Clinical Observation", 9529, 50.0, 95.0),
     _LabEntry(3036277, "8302-2", "Body height", "Clinical Observation", 8582, 150.0, 190.0),
@@ -1310,7 +1394,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
     _ConceptRow(9202, "Outpatient Visit", "Visit", "Visit", "Visit", "S", "OP"),
     _ConceptRow(9203, "Emergency Room Visit", "Visit", "Visit", "Visit", "S", "ER"),
     _ConceptRow(262, "Emergency Room and Inpatient Visit", "Visit", "Visit", "Visit", "S", "ERIP"),
-    _ConceptRow(32037, "Intensive Care", "Visit", "Visit", "Visit", "S", "ICU"),
+    _ConceptRow(32037, "Intensive Care", "Visit", "Visit", "Visit", "S", "OMOP4822460"),
     # Type concepts (OMOP standard 328xx)
     _ConceptRow(32810, "Claim", "Type Concept", "Type Concept", "Type Concept", "S", "OMOP4976883"),
     _ConceptRow(
@@ -1391,26 +1475,32 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
         "S",
         "OMOP4976978",
     ),
-    # CDM version concepts (standard_concept=None, matching real OHDSI Athena & GiBleed_5.5)
-    _ConceptRow(756265, "OMOP CDM Version 5.4.0", "Metadata", "CDM", "CDM", None, "CDM v5.4.0"),
-    _ConceptRow(902984, "OMOP CDM Version 5.5.0", "Metadata", "CDM", "CDM", None, "CDM v5.5.0"),
+    # CDM version concepts (standard_concept='S', verified against OHDSI Athena 2026-10b)
+    _ConceptRow(756265, "OMOP CDM Version 5.4.0", "Metadata", "CDM", "CDM", "S", "CDM v5.4.0"),
+    _ConceptRow(902984, "OMOP CDM Version 5.5.0", "Metadata", "CDM", "CDM", "S", "CDM v5.5.0"),
     _ConceptRow(
-        4180186, "English language", "Language", "SNOMED", "Qualifier Value", "S", "CORE_LANG_EN"
+        4180186,
+        "Synthetic qualifier: English language",
+        "Language",
+        "SNOMED",
+        "Qualifier Value",
+        "S",
+        "CORE_LANG_EN",
     ),
     # Clinical Finding root (for Concepts("condition", ancestors=True))
     _ConceptRow(
         441840,
-        "Clinical finding",
+        "Synthetic root: clinical finding",
         "Condition",
         "SNOMED",
         "Clinical Finding",
         "S",
         "CORE_ROOT_441840",
     ),
-    # Verified Standard Procedures (real Athena SNOMED standard IDs, clean-room labels)
+    # Verified Standard Procedures (real Athena SNOMED standard IDs, clean-room synthetic labels)
     _ConceptRow(
         4036803,
-        "General medical examination",
+        "Synthetic procedure: general medical exam",
         "Procedure",
         "SNOMED",
         "Procedure",
@@ -1419,7 +1509,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
     ),
     _ConceptRow(
         4163951,
-        "Electrocardiographic procedure",
+        "Synthetic procedure: electrocardiogram",
         "Procedure",
         "SNOMED",
         "Procedure",
@@ -1428,7 +1518,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
     ),
     _ConceptRow(
         4294382,
-        "Upper gastrointestinal endoscopy",
+        "Synthetic procedure: upper GI endoscopy",
         "Procedure",
         "SNOMED",
         "Procedure",
@@ -1453,7 +1543,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
     _ConceptRow(
         648994, "Alcohol use", "Observation", "LOINC", "Clinical Observation", "S", "111840-5"
     ),
-    # Verified Medicare Specialties
+    # Verified Medicare Specialties (exact Athena 2026-10b concept_codes: '1', '11', '6')
     _ConceptRow(
         38004446,
         "General Practice",
@@ -1461,7 +1551,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
         "Medicare Specialty",
         "Physician Specialty",
         "S",
-        "01",
+        "1",
     ),
     _ConceptRow(
         38004456,
@@ -1473,11 +1563,17 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
         "11",
     ),
     _ConceptRow(
-        38004451, "Cardiology", "Provider", "Medicare Specialty", "Physician Specialty", "S", "06"
+        38004451, "Cardiology", "Provider", "Medicare Specialty", "Physician Specialty", "S", "6"
     ),
     # Verified Route of administration
     _ConceptRow(
-        4132161, "Oral route", "Route", "SNOMED", "Qualifier Value", "S", "CORE_ROUTE_ORAL"
+        4132161,
+        "Synthetic qualifier: oral route",
+        "Route",
+        "SNOMED",
+        "Qualifier Value",
+        "S",
+        "CORE_ROUTE_ORAL",
     ),
 )
 
@@ -1580,36 +1676,39 @@ _DOMAIN_DEFS: tuple[tuple[str, str, int], ...] = (
 
 _CONCEPT_CLASS_DEFS: tuple[tuple[str, str, int], ...] = (
     ("Undefined", "Undefined", 44819044),
+    ("Disorder", "Disorder", 33099),
     ("Clinical Finding", "Clinical Finding", 44818997),
     ("Ingredient", "Ingredient", 44818981),
     ("Clinical Drug", "Semantic Clinical Drug", 44819028),
-    ("Lab Test", "Lab Test", 45754678),
-    ("Clinical Observation", "Clinical Observation", 44819093),
-    ("Answer", "Answer", 45754682),
+    ("Lab Test", "Laboratory Class", 45754678),
+    ("Clinical Observation", "Clinical Class", 45754679),
+    ("Answer", "Answers", 45754682),
     ("Unit", "Unit", 44819072),
     ("Procedure", "Procedure", 44819080),
-    ("Visit", "Visit", 44819023),
+    ("Visit", "OMOP Visit", 44819023),
     ("Gender", "Gender", 44819086),
     ("Race", "Race", 44819030),
     ("Ethnicity", "Ethnicity", 44819035),
     ("Type Concept", "Type Concept", 581453),
     ("Condition Status", "OMOP Condition Status", 32888),
-    ("Physician Specialty", "Physician Specialty", 32576),
+    ("Physician Specialty", "OMOP Physician Specialty", 32576),
     ("CDM", "CDM", 32522),
     ("Qualifier Value", "Qualifier Value", 44819021),
     ("Domain", "Domain", 44819025),
-    ("Vocabulary", "Vocabulary", 44819232),
-    ("Concept Class", "Concept Class", 44819233),
-    ("Relationship", "Concept Relationship", 44819026),
+    ("Vocabulary", "OMOP Vocabulary", 44819279),
+    ("Concept Class", "OMOP Concept Class", 44819247),
+    ("Relationship", "OMOP Relationship", 44819274),
+    ("3-char nonbill code", "3-character non-billing code", 46233658),
+    ("4-char nonbill code", "4-character non-billing code", 46233659),
     ("3-char billing code", "3-character billing code", 46233663),
     ("4-char billing code", "4-character billing code", 46233664),
     ("5-char billing code", "5-character billing code", 46233665),
     ("6-char billing code", "6-character billing code", 46233666),
     ("7-char billing code", "7-character billing code", 46233667),
-    ("4-char nonbill code", "4-character non-billing code", 46233668),
     ("3-dig billing code", "3-digit billing code", 45754868),
     ("4-dig billing code", "4-digit billing code", 45754869),
     ("5-dig billing code", "5-digit billing code", 45754870),
+    ("3-dig nonbill code", "3-digit non-billing code", 45754876),
     ("4-dig nonbill code", "4-digit non-billing code", 45754877),
 )
 
@@ -1648,7 +1747,19 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
     concepts: dict[int, _ConceptRow] = {}
     rel_rows: set[tuple[int, int, str]] = set()
     anc_rows: dict[tuple[int, int], tuple[int, int]] = {}
-    strength_rows: list[tuple[int, int, float, int]] = []
+    # (drug_id, ingredient_id, amount_val, amount_unit, num_val, num_unit, den_val, den_unit)
+    strength_rows: list[
+        tuple[
+            int,
+            int,
+            float | None,
+            int | None,
+            float | None,
+            int | None,
+            float | None,
+            int | None,
+        ]
+    ] = []
 
     def add_concept(row: _ConceptRow) -> None:
         concepts[row.concept_id] = row
@@ -1680,21 +1791,21 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
         )
 
     # 2. Metadata concepts referenced by vocabulary / domain / concept_class / relationship
-    # (eliminates all 42 dangling metadata FKs!)
+    # (uses Athena's standard 'OMOP generated' concept_code and eliminates dangling metadata FKs)
     for vid, vname, _vref, _vver, vcid in _VOCABULARY_DEFS:
         if vcid not in concepts:
+            code = "OMOP generated" if vcid < 2_000_000_000 else f"OMOP_VOCAB_{vid}"
             add_concept(
-                _ConceptRow(
-                    vcid, vname, "Metadata", "Vocabulary", "Vocabulary", None, f"OMOP_VOCAB_{vid}"
-                )
+                _ConceptRow(vcid, vname, "Metadata", "Vocabulary", "Vocabulary", None, code)
             )
-    for did, dname, dcid in _DOMAIN_DEFS:
+    for _did, dname, dcid in _DOMAIN_DEFS:
         if dcid not in concepts:
             add_concept(
-                _ConceptRow(dcid, dname, "Metadata", "Domain", "Domain", None, f"OMOP_DOM_{did}")
+                _ConceptRow(dcid, dname, "Metadata", "Domain", "Domain", None, "OMOP generated")
             )
-    for ccid, ccname, cccid in _CONCEPT_CLASS_DEFS:
+    for _ccid, ccname, cccid in _CONCEPT_CLASS_DEFS:
         if cccid not in concepts:
+            cc_code = {45754678: "1", 45754679: "2"}.get(cccid, "OMOP generated")
             add_concept(
                 _ConceptRow(
                     cccid,
@@ -1703,10 +1814,10 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
                     "Concept Class",
                     "Concept Class",
                     None,
-                    f"OMOP_CC_{ccid}",
+                    cc_code,
                 )
             )
-    for rid, rname, _ih, _da, _rev, rcid in _RELATIONSHIP_DEFS:
+    for _rid, rname, _ih, _da, _rev, rcid in _RELATIONSHIP_DEFS:
         if rcid not in concepts:
             add_concept(
                 _ConceptRow(
@@ -1716,24 +1827,18 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
                     "Relationship",
                     "Relationship",
                     None,
-                    f"OMOP_REL_{rid}",
+                    "OMOP generated",
                 )
             )
 
-    # 3. Condition parents (placed at depth 3 under 441840 Clinical finding)
+    # 3. Condition parents (exact Athena standard_concept & concept_class_id, clean-room labels)
     add_anc(441840, 441840, 0, 0)
-    for pid, pname in _CONDITION_PARENTS:
-        add_concept(
-            _ConceptRow(
-                pid, pname, "Condition", "SNOMED", "Clinical Finding", "S", f"CORE_GRP_{pid}"
-            )
-        )
-        add_anc(pid, pid, 0, 0)
-        add_anc(441840, pid, 3, 3)
-        rel_rows.add((pid, 441840, "Is a"))
-        rel_rows.add((441840, pid, "Subsumes"))
+    for pid, pname, pclass, pstd in _CONDITION_PARENTS:
+        add_concept(_ConceptRow(pid, pname, "Condition", "SNOMED", pclass, pstd, f"CORE_GRP_{pid}"))
+        if pstd == "S":
+            add_anc(pid, pid, 0, 0)
 
-    # 4. Conditions + verified ICD-10-CM & ICD-9-CM source codes + Maps to
+    # 4. Conditions + verified active Athena ICD-10-CM & ICD-9-CM source codes + Maps to
     for entry in _CONDITIONS:
         add_concept(
             _ConceptRow(
@@ -1741,19 +1846,12 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
                 entry.name,
                 "Condition",
                 "SNOMED",
-                "Clinical Finding",
+                entry.concept_class_id,
                 "S",
                 f"CORE_COND_{entry.concept_id}",
             )
         )
         add_anc(entry.concept_id, entry.concept_id, 0, 0)
-        add_anc(441840, entry.concept_id, 4, 4)
-
-        for depth_idx, parent_id in enumerate(entry.parent_ids, start=1):
-            add_anc(parent_id, entry.concept_id, depth_idx, depth_idx)
-            if depth_idx == 1:
-                rel_rows.add((entry.concept_id, parent_id, "Is a"))
-                rel_rows.add((parent_id, entry.concept_id, "Subsumes"))
 
         if entry.icd10 is not None:
             add_concept(
@@ -1770,21 +1868,44 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
             rel_rows.add((entry.icd10.concept_id, entry.concept_id, "Maps to"))
             rel_rows.add((entry.concept_id, entry.icd10.concept_id, "Mapped from"))
 
-        icd9_list = ([entry.icd9] if entry.icd9 is not None else []) + list(entry.extra_icd9)
-        for icd9 in icd9_list:
+        if entry.icd9 is not None:
             add_concept(
                 _ConceptRow(
-                    icd9.concept_id,
-                    icd9.name,
+                    entry.icd9.concept_id,
+                    entry.icd9.name,
                     "Condition",
                     "ICD9CM",
-                    icd9.concept_class_id,
+                    entry.icd9.concept_class_id,
                     None,
-                    icd9.code,
+                    entry.icd9.code,
                 )
             )
-            rel_rows.add((icd9.concept_id, entry.concept_id, "Maps to"))
-            rel_rows.add((entry.concept_id, icd9.concept_id, "Mapped from"))
+            rel_rows.add((entry.icd9.concept_id, entry.concept_id, "Maps to"))
+            rel_rows.add((entry.concept_id, entry.icd9.concept_id, "Mapped from"))
+
+    # Additional verified multi-target / parent Athena Maps-to edges (incl. ICD9CM '250.4' DCSI)
+    for extra in _EXTRA_ICD_MAPS:
+        add_concept(
+            _ConceptRow(
+                extra.icd.concept_id,
+                extra.icd.name,
+                "Condition",
+                extra.vocabulary_id,
+                extra.icd.concept_class_id,
+                None,
+                extra.icd.code,
+            )
+        )
+        for target_id in extra.target_ids:
+            rel_rows.add((extra.icd.concept_id, target_id, "Maps to"))
+            rel_rows.add((target_id, extra.icd.concept_id, "Mapped from"))
+
+    # Exact Athena 2026-10b non-self CONCEPT_ANCESTOR closure across all Tier-0 SNOMED & Visit IDs
+    for anc_id, desc_id, min_sep, max_sep in _ATHENA_NON_CUSTOM_ANCESTORS:
+        add_anc(anc_id, desc_id, min_sep, max_sep)
+        if min_sep == 1:
+            rel_rows.add((desc_id, anc_id, "Is a"))
+            rel_rows.add((anc_id, desc_id, "Subsumes"))
 
     # 5. Verified RxNorm Ingredients + Clinical Drugs + drug_strength (NO WHO ATC in Tier-0)
     for d in _DRUGS:
@@ -1815,14 +1936,20 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
         add_anc(d.ingredient_id, d.drug_id, 1, 1)
         rel_rows.add((d.drug_id, d.ingredient_id, "RxNorm has ing"))
         rel_rows.add((d.ingredient_id, d.drug_id, "RxNorm ing of"))
-        strength_rows.append((d.drug_id, d.ingredient_id, d.amount_mg, 8576))  # 8576 = mg
+        if d.drug_id == 42903088:
+            # Exact Athena DRUG_STRENGTH for albuterol 0.09 MG/ACTUAT Metered Dose Inhaler
+            strength_rows.append(
+                (d.drug_id, d.ingredient_id, None, None, 0.09, 8576, None, 45744809)
+            )
+        else:
+            strength_rows.append(
+                (d.drug_id, d.ingredient_id, d.amount_mg, 8576, None, None, None, None)
+            )
 
-    # 6. Visit, Procedure, Measurement, Observation self-rows & Visit hierarchy in concept_ancestor
-    # (Required by OHDSI FeatureExtraction DomainConcept.sql inpatient covariate joins!)
+    # 6. Visit, Procedure, Measurement, Observation self-rows in concept_ancestor
+    # (Visit hierarchy (9201 -> 32037) is already in _ATHENA_NON_CUSTOM_ANCESTORS)
     for vid in (9201, 9202, 9203, 262, 32037):
         add_anc(vid, vid, 0, 0)
-    add_anc(9201, 262, 1, 1)
-    add_anc(9201, 32037, 1, 1)
     for pid in (4036803, 4163951, 4294382):
         add_anc(pid, pid, 0, 0)
     for lab in _LABS:
@@ -1979,10 +2106,10 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
             "ingredient_concept_id": pa.array([r[1] for r in strength_rows], type=pa.int32()),
             "amount_value": pa.array([r[2] for r in strength_rows], type=pa.float64()),
             "amount_unit_concept_id": pa.array([r[3] for r in strength_rows], type=pa.int32()),
-            "numerator_value": pa.array([None] * len(strength_rows), type=pa.float64()),
-            "numerator_unit_concept_id": pa.array([None] * len(strength_rows), type=pa.int32()),
-            "denominator_value": pa.array([None] * len(strength_rows), type=pa.float64()),
-            "denominator_unit_concept_id": pa.array([None] * len(strength_rows), type=pa.int32()),
+            "numerator_value": pa.array([r[4] for r in strength_rows], type=pa.float64()),
+            "numerator_unit_concept_id": pa.array([r[5] for r in strength_rows], type=pa.int32()),
+            "denominator_value": pa.array([r[6] for r in strength_rows], type=pa.float64()),
+            "denominator_unit_concept_id": pa.array([r[7] for r in strength_rows], type=pa.int32()),
             "box_size": pa.array([None] * len(strength_rows), type=pa.int32()),
             "valid_start_date": pa.array([_VALID_START] * len(strength_rows), type=pa.date32()),
             "valid_end_date": pa.array([_VALID_END] * len(strength_rows), type=pa.date32()),

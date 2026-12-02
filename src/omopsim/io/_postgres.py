@@ -160,7 +160,7 @@ def ingest_parquet_table(
     pf = pq.ParquetFile(pq_file)
     arrow_schema = pf.schema_arrow
     if overwrite:
-        cursor.execute(f"DROP TABLE IF EXISTS {qualified} CASCADE")
+        cursor.execute(f"DROP TABLE IF EXISTS {qualified}")
     cursor.execute(create_table_ddl(arrow_schema, schema_name=schema_name, table_name=table_name))
 
     total_rows = int(pf.metadata.num_rows)
@@ -236,23 +236,43 @@ def load_parquet_into_postgresql(
 
     driver = _import_adbc_postgresql() if dbapi_module is None else dbapi_module
     vocab_set = set(vocab_tables)
+    all_cdm_set = set(all_cdm_tables)
     cdm_dir = parquet_root / "cdm"
     oracle_dir = parquet_root / "oracle"
     ingested: dict[str, int] = {}
 
+    # Validate all required source Parquet files BEFORE opening/mutating the target DB
+    for table in all_cdm_tables:
+        if not include_vocab and table in vocab_set:
+            continue
+        pq_file = cdm_dir / f"{table}.parquet"
+        if not pq_file.is_file():
+            raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+
     con = driver.connect(url)
     try:
         with con.cursor() as cur:
-            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(cdm_sch, 'cdm_schema')}")
+            q_cdm = _quote_ident(cdm_sch, "cdm_schema")
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {q_cdm}")
             if coh_sch is not None and coh_sch.lower() != cdm_sch.lower():
                 cur.execute(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(coh_sch, 'cohort_schema')}")
+
+            # When overwriting with CDM v5.4, remove stale v5.5-only vocabulary tables
+            if overwrite and include_vocab:
+                for extra_v55 in (
+                    "pack_content",
+                    "concept_metadata",
+                    "concept_relationship_metadata",
+                ):
+                    if extra_v55 not in all_cdm_set:
+                        cur.execute(
+                            f"DROP TABLE IF EXISTS {q_cdm}.{_quote_ident(extra_v55, 'table')}"
+                        )
 
             for table in all_cdm_tables:
                 if not include_vocab and table in vocab_set:
                     continue
                 pq_file = cdm_dir / f"{table}.parquet"
-                if not pq_file.is_file():
-                    raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
                 rows = ingest_parquet_table(
                     cur,
                     pq_file,
@@ -291,6 +311,10 @@ def load_parquet_into_postgresql(
                             batch_size=batch_size,
                         )
                         ingested[f"{orc_sch}.{table}"] = rows
+            elif overwrite and include_oracle:
+                q_orc = _quote_ident(orc_sch, "oracle_schema")
+                for table in oracle_tables:
+                    cur.execute(f"DROP TABLE IF EXISTS {q_orc}.{_quote_ident(table, 'table')}")
 
             if create_indexes:
                 for stmt in index_ddl_statements(cdm_sch, include_vocab=include_vocab):

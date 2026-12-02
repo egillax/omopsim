@@ -62,9 +62,11 @@ def test_oracle_monte_carlo_convergence_and_discrimination(tmp_path: Path) -> No
 
     con = run.to_duckdb(":memory:", materialize=False)
     try:
-        # 1. Exact Gompertz all-cause death convergence
+        # 1. Exact Gompertz all-cause death convergence (+ finite Monte Carlo SE column)
         pred_death = reopened.predict_risk(cohort, "death", horizon_days=horizon)
         p_star_death = pred_death["true_risk"].to_numpy()
+        se_mc_death = pred_death["true_risk_se"].to_numpy()
+        assert np.all(np.isfinite(se_mc_death)) and np.all(se_mc_death >= 0.0)
         y_death = (
             con.execute(
                 f"""
@@ -217,7 +219,7 @@ def test_longitudinal_ou_autocorrelation_and_zipf_background_cloud(tmp_path: Pat
     con = run.to_duckdb(":memory:", materialize=False)
     try:
         # 1. Verify OU within-person consecutive-visit autocorrelation for BMI (3038553) & eGFR
-        for cid, min_r in ((3038553, 0.70), (3049187, 0.65), (3004249, 0.45)):
+        for cid, min_r in ((3038553, 0.70), (1619025, 0.65), (3004249, 0.45)):
             pairs = con.execute(
                 f"""
                 WITH ordered AS (

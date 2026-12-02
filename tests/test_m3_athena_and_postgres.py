@@ -102,6 +102,45 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                             "20991231",
                             "",
                         ),
+                        # Pregnancy leaf under T2DM (must be excluded from leaf scattering!)
+                        (
+                            40_009_001,
+                            "Type 2 diabetes mellitus in pregnancy",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_PREG_1",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        # Negative-control descendant under OA (must be excluded from OA leaves!)
+                        (
+                            40_009_002,
+                            "Osteoarthritis with ingrowing nail overlap",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_NC_OVL",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        # Broad parent ancestor of T2DM (must be excluded from background cloud!)
+                        (
+                            40_009_003,
+                            "Endocrine disorder parent of diabetes",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_PARENT_1",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
                     ]
                     # 40 realistic Athena SNOMED background conditions
                     for idx in range(40):
@@ -150,6 +189,13 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                         (192671, 4318535, 1, 1),
                         (441840, 4318535, 4, 4),
                         (4318535, 4318535, 0, 0),
+                        (201826, 40_009_001, 1, 1),
+                        (40_009_001, 40_009_001, 0, 0),
+                        (80180, 40_009_002, 1, 1),
+                        (139099, 40_009_002, 1, 1),
+                        (40_009_002, 40_009_002, 0, 0),
+                        (40_009_003, 201826, 1, 1),
+                        (40_009_003, 40_009_003, 0, 0),
                     ]
                     for idx in range(40):
                         cid = 40_000_001 + idx
@@ -218,6 +264,12 @@ def test_athena_compile_and_granular_leaf_scattering_e2e(tmp_path: Path) -> None
         assert (cache_dir / f"{tbl}.parquet").is_file()
     assert (cache_dir / LEAF_INDEX_FILENAME).is_file()
     assert (cache_dir / BACKGROUND_CLOUD_FILENAME).is_file()
+    # Verify Pass-2 Tier-1 filters: no pregnancy leaves, no NC overlap leaves, no pathway ancestors
+    leaf_ids = set(pq.read_table(cache_dir / LEAF_INDEX_FILENAME)["leaf_concept_id"].to_pylist())
+    bg_ids = set(pq.read_table(cache_dir / BACKGROUND_CLOUD_FILENAME)["concept_id"].to_pylist())
+    assert 40_009_001 not in leaf_ids, "Pregnancy leaf leaked into Tier-1 leaf index"
+    assert 40_009_002 not in leaf_ids, "NC-overlapping leaf leaked into Tier-1 leaf index"
+    assert 40_009_003 not in bg_ids, "Pathway parent ancestor leaked into Tier-1 background cloud"
 
     pop = osim.Population(n=1_000, calendar=("2016-01-01", "2024-12-31"))
     clin = osim.ClinicalModel.general_population(background_cloud_size=40)
