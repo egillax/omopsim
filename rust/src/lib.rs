@@ -104,6 +104,7 @@ mod pybindings {
         outcome,
         horizon_days,
         intervention,
+        person_ids,
         birth_days,
         index_days,
         u1,
@@ -112,13 +113,21 @@ mod pybindings {
         u4,
         u5,
         u_unobs,
+        deprivation,
         care_seeking,
-        has_ulcer,
-        has_afib,
-        has_htn,
-        has_cad,
+        adherence_pdc,
+        provider_iv_nsaid,
+        provider_iv_anticoag,
+        state_flags,
         nsaid_arm,
-        anticoag_arm
+        anticoag_arm,
+        last_gi_days,
+        last_ami_days,
+        last_stroke_days,
+        last_sepsis_days,
+        last_covid_days,
+        last_inf_days,
+        peer_intervention=None
     ))]
     fn oracle_evaluate_risk<'py>(
         py: Python<'py>,
@@ -126,6 +135,7 @@ mod pybindings {
         outcome: &str,
         horizon_days: f64,
         intervention: &str,
+        person_ids: PyReadonlyArray1<'py, i64>,
         birth_days: PyReadonlyArray1<'py, i32>,
         index_days: PyReadonlyArray1<'py, i32>,
         u1: PyReadonlyArray1<'py, f64>,
@@ -134,13 +144,21 @@ mod pybindings {
         u4: PyReadonlyArray1<'py, f64>,
         u5: PyReadonlyArray1<'py, f64>,
         u_unobs: PyReadonlyArray1<'py, f64>,
+        deprivation: PyReadonlyArray1<'py, f64>,
         care_seeking: PyReadonlyArray1<'py, f64>,
-        has_ulcer: PyReadonlyArray1<'py, u8>,
-        has_afib: PyReadonlyArray1<'py, u8>,
-        has_htn: PyReadonlyArray1<'py, u8>,
-        has_cad: PyReadonlyArray1<'py, u8>,
+        adherence_pdc: PyReadonlyArray1<'py, f64>,
+        provider_iv_nsaid: PyReadonlyArray1<'py, f64>,
+        provider_iv_anticoag: PyReadonlyArray1<'py, f64>,
+        state_flags: PyReadonlyArray1<'py, u32>,
         nsaid_arm: PyReadonlyArray1<'py, i32>,
         anticoag_arm: PyReadonlyArray1<'py, i32>,
+        last_gi_days: PyReadonlyArray1<'py, i32>,
+        last_ami_days: PyReadonlyArray1<'py, i32>,
+        last_stroke_days: PyReadonlyArray1<'py, i32>,
+        last_sepsis_days: PyReadonlyArray1<'py, i32>,
+        last_covid_days: PyReadonlyArray1<'py, i32>,
+        last_inf_days: PyReadonlyArray1<'py, i32>,
+        peer_intervention: Option<&str>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -149,6 +167,7 @@ mod pybindings {
     )> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
         let view = OracleCohortView {
+            person_ids: person_ids.as_slice()?,
             birth_days: birth_days.as_slice()?,
             index_days: index_days.as_slice()?,
             u1: u1.as_slice()?,
@@ -157,16 +176,32 @@ mod pybindings {
             u4: u4.as_slice()?,
             u5: u5.as_slice()?,
             u_unobs: u_unobs.as_slice()?,
+            deprivation: deprivation.as_slice()?,
             care_seeking: care_seeking.as_slice()?,
-            has_ulcer: has_ulcer.as_slice()?,
-            has_afib: has_afib.as_slice()?,
-            has_htn: has_htn.as_slice()?,
-            has_cad: has_cad.as_slice()?,
+            adherence_pdc: adherence_pdc.as_slice()?,
+            provider_iv_nsaid: provider_iv_nsaid.as_slice()?,
+            provider_iv_anticoag: provider_iv_anticoag.as_slice()?,
+            state_flags: state_flags.as_slice()?,
             nsaid_arm: nsaid_arm.as_slice()?,
             anticoag_arm: anticoag_arm.as_slice()?,
+            last_gi_days: last_gi_days.as_slice()?,
+            last_ami_days: last_ami_days.as_slice()?,
+            last_stroke_days: last_stroke_days.as_slice()?,
+            last_sepsis_days: last_sepsis_days.as_slice()?,
+            last_covid_days: last_covid_days.as_slice()?,
+            last_inf_days: last_inf_days.as_slice()?,
         };
         let res = py
-            .detach(|| evaluate_risk_batch(&spec, &view, outcome, horizon_days, intervention))
+            .detach(|| {
+                evaluate_risk_batch(
+                    &spec,
+                    &view,
+                    outcome,
+                    horizon_days,
+                    intervention,
+                    peer_intervention,
+                )
+            })
             .map_err(PyValueError::new_err)?;
 
         Ok((

@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from omopsim import _native
+from omopsim._errors import OmopsimError
 from omopsim.io import CdmVersion
 from omopsim.population import Population
 from omopsim.simulation import Simulation
 from omopsim.site import SitePresetName, SiteProfile
 from omopsim.validate import validate_parquet
 from omopsim.vocab import Vocab, compile_athena
+
+
+def _python_version() -> str:
+    try:
+        return importlib.metadata.version("omopsim")
+    except importlib.metadata.PackageNotFoundError:
+        return _native.native_version()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     val_cmd = sub.add_parser(
         "validate",
-        help="Validate an omopsim Parquet directory against OMOP CDM v5.4 contracts.",
+        help="Validate an omopsim Parquet directory against OMOP CDM v5.4/v5.5 contracts.",
     )
     val_cmd.add_argument("path", type=Path, help="Path to generated Parquet output directory.")
 
@@ -108,59 +118,63 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``omopsim`` console script."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "version":
-        print(f"omopsim {_native.native_version()} (native={_native.native_version()})")
-        return 0
-    if args.command == "inspect-spec":
-        profile: SitePresetName = args.profile
-        spec_ver: CdmVersion = args.cdm_version
-        sim = Simulation(
-            population=Population(n=args.n),
-            site=SiteProfile.preset(profile),
-            cdm_version=spec_ver,
-            seed=args.seed,
-        )
-        print(sim.to_spec_json())
-        return 0
-    if args.command == "generate":
-        gen_profile: SitePresetName = args.profile
-        gen_ver: CdmVersion = args.cdm_version
-        vocab = Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
-        sim = Simulation(
-            population=Population(n=args.n),
-            site=SiteProfile.preset(gen_profile),
-            vocab=vocab,
-            cdm_version=gen_ver,
-            seed=args.seed,
-        )
-        run = sim.generate(
-            args.out,
-            oracle=not args.no_oracle,
-            num_threads=args.threads,
-        )
-        if args.duckdb is not None:
-            con = run.to_duckdb(args.duckdb, materialize=True)
-            con.close()
-        total_rows = sum(run.row_counts.values())
-        print(
-            f"Generated {run.row_counts['person']} persons ({total_rows:,} clinical rows) "
-            f"to {run.parquet_dir}"
-        )
-        return 0
-    if args.command == "validate":
-        report = validate_parquet(args.path)
-        for chk in report.checks:
-            status = "PASS" if chk.passed else "FAIL"
-            print(f"[{status}] {chk.name} (violations={chk.violations}) {chk.detail}".rstrip())
-        return 0 if report.passed else 1
-    if args.command == "vocab" and args.vocab_command == "compile":
-        summary = compile_athena(args.source, args.out)
-        print(
-            f"Compiled Athena vocabulary to {summary.out_dir}: "
-            f"{summary.concept_count:,} concepts, {summary.ancestor_count:,} ancestors, "
-            f"{summary.leaf_mappings_count:,} pathway leaves, "
-            f"{summary.background_concepts_count:,} background concepts"
-        )
-        return 0
+    try:
+        if args.command == "version":
+            print(f"omopsim {_python_version()} (native={_native.native_version()})")
+            return 0
+        if args.command == "inspect-spec":
+            profile: SitePresetName = args.profile
+            spec_ver: CdmVersion = args.cdm_version
+            sim = Simulation(
+                population=Population(n=args.n),
+                site=SiteProfile.preset(profile),
+                cdm_version=spec_ver,
+                seed=args.seed,
+            )
+            print(sim.to_spec_json())
+            return 0
+        if args.command == "generate":
+            gen_profile: SitePresetName = args.profile
+            gen_ver: CdmVersion = args.cdm_version
+            vocab = Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
+            sim = Simulation(
+                population=Population(n=args.n),
+                site=SiteProfile.preset(gen_profile),
+                vocab=vocab,
+                cdm_version=gen_ver,
+                seed=args.seed,
+            )
+            with sim.generate(
+                args.out,
+                oracle=not args.no_oracle,
+                num_threads=args.threads,
+            ) as run:
+                if args.duckdb is not None:
+                    con = run.to_duckdb(args.duckdb, materialize=True)
+                    con.close()
+                total_rows = sum(run.row_counts.values())
+                print(
+                    f"Generated {run.row_counts['person']} persons "
+                    f"({total_rows:,} clinical rows) to {run.parquet_dir}"
+                )
+            return 0
+        if args.command == "validate":
+            report = validate_parquet(args.path)
+            for chk in report.checks:
+                status = "PASS" if chk.passed else "FAIL"
+                print(f"[{status}] {chk.name} (violations={chk.violations}) {chk.detail}".rstrip())
+            return 0 if report.passed else 1
+        if args.command == "vocab" and args.vocab_command == "compile":
+            summary = compile_athena(args.source, args.out)
+            print(
+                f"Compiled Athena vocabulary to {summary.out_dir}: "
+                f"{summary.concept_count:,} concepts, {summary.ancestor_count:,} ancestors, "
+                f"{summary.leaf_mappings_count:,} pathway leaves, "
+                f"{summary.background_concepts_count:,} background concepts"
+            )
+            return 0
+    except (OmopsimError, FileNotFoundError) as exc:
+        print(f"omopsim error: {exc}", file=sys.stderr)
+        return 2
     parser.error(f"Unknown command: {args.command}")
     return 2

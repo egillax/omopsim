@@ -6,7 +6,8 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import duckdb
 
@@ -25,6 +26,8 @@ from omopsim.population import Population
 from omopsim.site import SiteProfile
 from omopsim.vocab import Vocab, core_vocab_dir
 
+_MAX_CHUNK_SIZE = 10_000_000
+
 
 @dataclass(slots=True)
 class SimulationRun:
@@ -37,16 +40,35 @@ class SimulationRun:
     oracle: OracleHandle | None = None
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(default=None, repr=False)
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
     def to_parquet(self, path: str | Path, *, overwrite: bool = False) -> Path:
         """Export the complete ``cdm/`` (and optional ``oracle/``) Parquet directory."""
         dst = Path(path).resolve()
         src = self.parquet_dir.resolve()
         if dst == src:
             return dst
+        if src.is_relative_to(dst) or dst.is_relative_to(src):
+            raise SpecificationError(
+                f"Destination {dst} cannot be an ancestor or descendant of source {src}"
+            )
         if dst.exists():
             if not overwrite:
                 raise FileExistsError(
                     f"Destination {dst} already exists; pass overwrite=True to replace it."
+                )
+            if not dst.is_dir() or dst.is_symlink():
+                raise SpecificationError(
+                    f"Refusing to overwrite non-directory path {dst}; pass a directory path."
                 )
             shutil.rmtree(dst)
         shutil.copytree(src, dst)
@@ -84,8 +106,9 @@ class SimulationRun:
         include_oracle: bool = True,
         create_indexes: bool = True,
         overwrite: bool = True,
+        batch_size: int = 131_072,
     ) -> dict[str, int]:
-        """Bulk-load the generated OMOP CDM v5.4 (and optional oracle) into PostgreSQL via ADBC."""
+        """Bulk-load the generated OMOP CDM (and optional oracle) into PostgreSQL via ADBC."""
         return load_parquet_into_postgresql(
             self.parquet_dir,
             url,
@@ -96,6 +119,7 @@ class SimulationRun:
             include_oracle=include_oracle,
             create_indexes=create_indexes,
             overwrite=overwrite,
+            batch_size=batch_size,
         )
 
     def close(self) -> None:
@@ -107,13 +131,14 @@ class SimulationRun:
 
 @dataclass(frozen=True, slots=True)
 class Simulation:
-    """Declarative two-layer OMOP CDM v5.4 simulation specification.
+    """Declarative two-layer OMOP CDM v5.4 / v5.5 simulation specification.
 
     Attributes:
         population: Target demographics and study calendar window.
         clinical: Unified Layer-1 general-population clinical biology model.
         site: Layer-2 healthcare-system observation lens (``gp``, ``claims``, ``ehr``, ``linked``).
         vocab: Vocabulary tier (defaults to zero-download ``Vocab.core()``).
+        cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
         seed: Master deterministic 64-bit RNG seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
     """
@@ -131,10 +156,16 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if self.seed < 0 or self.seed >= (1 << 64):
-            raise SpecificationError(f"Simulation.seed must be a u64 integer, got {self.seed}")
-        if self.chunk_size < 1:
-            raise SpecificationError(f"Simulation.chunk_size must be >= 1, got {self.chunk_size}")
+        if isinstance(self.seed, bool) or self.seed < 0 or self.seed >= (1 << 64):
+            raise SpecificationError(f"Simulation.seed must be a u64 integer, got {self.seed!r}")
+        if (
+            isinstance(self.chunk_size, bool)
+            or self.chunk_size < 1
+            or self.chunk_size > _MAX_CHUNK_SIZE
+        ):
+            raise SpecificationError(
+                f"Simulation.chunk_size must be in 1..={_MAX_CHUNK_SIZE}, got {self.chunk_size!r}"
+            )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Serialize the complete simulation into the canonical Rust spec dictionary."""
@@ -179,7 +210,7 @@ class Simulation:
         oracle: bool = True,
         num_threads: int | None = None,
     ) -> SimulationRun:
-        """Run the Rust chunk-parallel DGP and stream OMOP CDM v5.4 Parquet tables.
+        """Run the Rust chunk-parallel DGP and stream OMOP CDM v5.4/v5.5 Parquet tables.
 
         Args:
             out_dir: Optional destination directory for ``cdm/`` (and ``oracle/``). When
@@ -189,8 +220,11 @@ class Simulation:
                 identical across all thread counts).
 
         Returns:
-            ``SimulationRun`` handle for exporting to Parquet or DuckDB.
+            ``SimulationRun`` handle (supports context manager ``with sim.generate() as run:``).
         """
+        if num_threads is not None and (isinstance(num_threads, bool) or num_threads < 1):
+            raise SpecificationError(f"num_threads must be >= 1, got {num_threads!r}")
+
         spec_json = self.to_spec_json()
         digest = spec_sha256(spec_json)
         vocab_dir = self._resolve_vocab_dir()
@@ -204,15 +238,28 @@ class Simulation:
             target_dir.mkdir(parents=True, exist_ok=True)
 
         native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
-        row_counts = _native.generate_parquet(
-            spec_json,
-            digest,
-            str(target_dir),
-            vocab_dir=native_vocab_dir,
-            oracle=oracle,
-            num_threads=num_threads,
-        )
-        copy_vocab_to_cdm(vocab_dir, target_dir / "cdm", cdm_version=self.cdm_version)
+        try:
+            try:
+                row_counts = _native.generate_parquet(
+                    spec_json,
+                    digest,
+                    str(target_dir),
+                    vocab_dir=native_vocab_dir,
+                    oracle=oracle,
+                    num_threads=num_threads,
+                )
+            except ValueError as exc:
+                raise SpecificationError(str(exc)) from exc
+            copy_vocab_to_cdm(
+                vocab_dir,
+                target_dir / "cdm",
+                cdm_version=self.cdm_version,
+                allow_hardlink=(self.vocab.tier != "core"),
+            )
+        except Exception:
+            if temp_dir is not None:
+                temp_dir.cleanup()
+            raise
 
         oracle_handle = (
             OracleHandle(path=target_dir / "oracle", spec_sha256=digest) if oracle else None

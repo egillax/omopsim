@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{
     Date32Builder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
-    TimestampMicrosecondBuilder,
+    TimestampMicrosecondBuilder, UInt64Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -22,7 +22,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
 
-use crate::biology::simulate_latent_person;
+use crate::biology::{simulate_latent_person, BG_COND_MAX_COUNT};
 use crate::calendar::{days_to_timestamp_us, days_to_ymd, parse_iso_date};
 use crate::lens::{project_to_omop, ObservedPerson, TYPE_DEATH_CERT};
 use crate::rng::{Pcg64, StreamDomain};
@@ -372,6 +372,7 @@ fn schema_payer_plan_period() -> SchemaRef {
 fn schema_oracle_person() -> SchemaRef {
     Arc::new(Schema::new(vec![
         f("person_id", DataType::Int64, false),
+        f("gender_concept_id", DataType::Int32, false),
         f("true_birth_date", DataType::Date32, false),
         f("true_death_date", DataType::Date32, true),
         f("u1", DataType::Float64, false),
@@ -385,6 +386,8 @@ fn schema_oracle_person() -> SchemaRef {
         f("adherence_pdc", DataType::Float64, false),
         f("provider_id", DataType::Int64, false),
         f("provider_iv", DataType::Float64, false),
+        f("provider_iv_anticoag", DataType::Float64, false),
+        f("provider_iv_dm", DataType::Float64, false),
     ]))
 }
 
@@ -405,18 +408,20 @@ fn schema_oracle_treatment() -> SchemaRef {
         f("drug_concept_id", DataType::Int32, false),
         f("ingredient_concept_id", DataType::Int32, false),
         f("index_date", DataType::Date32, false),
+        f("stop_date", DataType::Date32, false),
         f("true_propensity", DataType::Float64, false),
         f("true_log_hr", DataType::Float64, false),
     ]))
 }
 
 // ---------------------------------------------------------------------------
-// Dimension tables (location, care_site, provider, cdm_source) & v5.4 stubs
+// Dimension tables (location, care_site, provider, cdm_source) & v5.4/v5.5 stubs
 // ---------------------------------------------------------------------------
 
 fn write_dimension_tables(
     cdm_dir: &Path,
     spec: &SimulationSpec,
+    vocab: &VocabIndex,
     spec_sha256: &str,
     cal_end: i32,
 ) -> Result<(), String> {
@@ -457,7 +462,7 @@ fn write_dimension_tables(
         zip.append_value(format!("{:05}", 10_000 + i * 137));
         county.append_value(format!("District_{}", (i - 1) / 4 + 1));
         src.append_value(format!("LOC_{i:03}"));
-        country_id.append_value(0);
+        country_id.append_null();
         country_src.append_value("SYNTH");
         lat.append_value(40.0 + (i as f64) * 0.25);
         lon.append_value(-74.0 + (i as f64) * 0.30);
@@ -539,7 +544,7 @@ fn write_dimension_tables(
         f("gender_source_value", DataType::Utf8, true),
         f("gender_source_concept_id", DataType::Int32, true),
     ]));
-    let specialties = [38004456_i32, 38004446, 38004450, 38004510];
+    let specialties = [38004446_i32, 38004456, 38004451];
     let mut p_id = Int64Builder::new();
     let mut p_name = StringBuilder::new();
     let mut npi = StringBuilder::new();
@@ -566,9 +571,9 @@ fn write_dimension_tables(
         p_gen.append_value(g);
         p_src.append_value(format!("PROV_{i:03}"));
         sp_src.append_value(format!("SPEC_{sp}"));
-        sp_src_id.append_value(0);
+        sp_src_id.append_null();
         g_src.append_value(if g == 8532 { "F" } else { "M" });
-        g_src_id.append_value(0);
+        g_src_id.append_null();
     }
     let prov_batch = RecordBatch::try_new(
         prov_schema.clone(),
@@ -647,13 +652,17 @@ fn write_dimension_tables(
     b_etl.append_value(format!("omopsim {}", env!("CARGO_PKG_VERSION")));
     b_sdate.append_value(cal_end);
     if is_v55 {
-        let short_sha = &spec_sha256[..spec_sha256.len().min(12)];
+        let short_sha: String = spec_sha256.chars().take(12).collect();
         b_relid.append_value(format!("omopsim-{}-{short_sha}", env!("CARGO_PKG_VERSION")));
     }
     b_cdate.append_value(cal_end);
     b_cver.append_value(cdm_ver_str);
     b_cvid.append_value(cdm_ver_cid);
-    b_vver.append_value(format!("v5.0 omopsim-{}-{}", spec.vocab.tier, env!("CARGO_PKG_VERSION")));
+    let vocab_ver = vocab
+        .vocabulary_version()
+        .unwrap_or("v5.0 omopsim-0.1");
+    let vocab_ver_20: String = vocab_ver.chars().take(20).collect();
+    b_vver.append_value(&vocab_ver_20);
 
     let mut src_cols: Vec<ArrayRef> = vec![
         Arc::new(b_name.finish()),
@@ -901,18 +910,18 @@ fn write_oracle_metadata(
     let schema = Arc::new(Schema::new(vec![
         f("spec_json", DataType::Utf8, false),
         f("spec_sha256", DataType::Utf8, false),
-        f("seed", DataType::Int64, false),
+        f("seed", DataType::UInt64, false),
         f("omopsim_version", DataType::Utf8, false),
         f("vocab_tier", DataType::Utf8, false),
     ]));
     let mut b_json = StringBuilder::new();
     let mut b_sha = StringBuilder::new();
-    let mut b_seed = Int64Builder::new();
+    let mut b_seed = UInt64Builder::new();
     let mut b_ver = StringBuilder::new();
     let mut b_tier = StringBuilder::new();
     b_json.append_value(spec_json);
     b_sha.append_value(spec_sha256);
-    b_seed.append_value(spec.seed as i64);
+    b_seed.append_value(spec.seed);
     b_ver.append_value(env!("CARGO_PKG_VERSION"));
     b_tier.append_value(&spec.vocab.tier);
 
@@ -961,7 +970,19 @@ pub fn generate_to_parquet(
 ) -> Result<GenerationStats, String> {
     let cal_start = parse_iso_date(&spec.population.calendar_start)?;
     let cal_end = parse_iso_date(&spec.population.calendar_end)?;
+    let custom_pool = match num_threads {
+        Some(0) => return Err("num_threads must be >= 1".to_string()),
+        Some(t) => Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .map_err(|e| format!("failed to build Rayon pool: {e}"))?,
+        ),
+        None => None,
+    };
     let vocab = VocabIndex::load_optional(vocab_dir)?;
+    let bg_cloud_size =
+        vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
 
     let cdm_dir = out_dir.join("cdm");
     fs::create_dir_all(&cdm_dir)
@@ -970,9 +991,12 @@ pub fn generate_to_parquet(
     if write_oracle {
         fs::create_dir_all(&oracle_dir)
             .map_err(|e| format!("failed to create {}: {e}", oracle_dir.display()))?;
+    } else if oracle_dir.exists() {
+        fs::remove_dir_all(&oracle_dir)
+            .map_err(|e| format!("failed to clean stale {}: {e}", oracle_dir.display()))?;
     }
 
-    write_dimension_tables(&cdm_dir, spec, spec_sha256, cal_end)?;
+    write_dimension_tables(&cdm_dir, spec, &vocab, spec_sha256, cal_end)?;
     if write_oracle {
         write_oracle_metadata(&oracle_dir, spec, spec_json, spec_sha256)?;
     }
@@ -1026,17 +1050,6 @@ pub fn generate_to_parquet(
         None
     };
 
-    let custom_pool = match num_threads {
-        Some(0) => return Err("num_threads must be >= 1".to_string()),
-        Some(t) => Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(t)
-                .build()
-                .map_err(|e| format!("failed to build Rayon pool: {e}"))?,
-        ),
-        None => None,
-    };
-
     let mut seq = SeqIds::default();
     let mut stats = GenerationStats::default();
     let total_n = spec.population.n as i64;
@@ -1052,10 +1065,30 @@ pub fn generate_to_parquet(
                 .into_par_iter()
                 .map(|pid| {
                     let mut bio_rng = Pcg64::for_person(spec.seed, pid as u64, StreamDomain::Biology);
+                    let mut bio_lab_rng = Pcg64::for_person(
+                        spec.seed ^ 0x4C41_4253_5F30_3031,
+                        pid as u64,
+                        StreamDomain::Biology,
+                    );
                     let mut site_rng =
                         Pcg64::for_person(spec.seed, pid as u64, StreamDomain::SiteObservation);
-                    let latent = simulate_latent_person(pid, spec, cal_start, cal_end, &mut bio_rng);
-                    project_to_omop(latent, spec, &vocab, cal_start, cal_end, &mut site_rng)
+                    let latent = simulate_latent_person(
+                        pid,
+                        spec,
+                        cal_start,
+                        cal_end,
+                        bg_cloud_size,
+                        &mut bio_rng,
+                    );
+                    project_to_omop(
+                        latent,
+                        spec,
+                        &vocab,
+                        cal_start,
+                        cal_end,
+                        &mut bio_lab_rng,
+                        &mut site_rng,
+                    )
                 })
                 .collect()
         };
@@ -1390,6 +1423,7 @@ fn flush_chunk(
     // Oracle builders
     let write_oracle = operson_out.1.is_some();
     let mut orp_pid = Int64Builder::new();
+    let mut orp_gen = Int32Builder::new();
     let mut orp_bd = Date32Builder::new();
     let mut orp_dd = Date32Builder::new();
     let mut orp_u1 = Float64Builder::new();
@@ -1403,6 +1437,8 @@ fn flush_chunk(
     let mut orp_pdc = Float64Builder::new();
     let mut orp_prov = Int64Builder::new();
     let mut orp_iv = Float64Builder::new();
+    let mut orp_iv_ac = Float64Builder::new();
+    let mut orp_iv_dm = Float64Builder::new();
 
     let mut oro_pid = Int64Builder::new();
     let mut oro_pw = StringBuilder::new();
@@ -1415,6 +1451,7 @@ fn flush_chunk(
     let mut ort_did = Int32Builder::new();
     let mut ort_iid = Int32Builder::new();
     let mut ort_day = Date32Builder::new();
+    let mut ort_stop = Date32Builder::new();
     let mut ort_prop = Float64Builder::new();
     let mut ort_hr = Float64Builder::new();
 
@@ -1441,7 +1478,7 @@ fn flush_chunk(
         let _ = write!(&mut fmt_buf, "P{pid:09}");
         p_src.append_value(&fmt_buf);
         p_gsrc.append_value(if lp.gender_concept_id == 8532 { "F" } else { "M" });
-        p_gsrc_id.append_value(0);
+        p_gsrc_id.append_null();
         p_rsrc.append_value(match lp.race_concept_id {
             8527 => "R8527",
             8516 => "R8516",
@@ -1450,9 +1487,9 @@ fn flush_chunk(
             8657 => "R8657",
             _ => "R0",
         });
-        p_rsrc_id.append_value(0);
+        p_rsrc_id.append_null();
         p_esrc.append_value(if lp.ethnicity_concept_id == 38003563 { "Hispanic" } else { "Not Hispanic" });
-        p_esrc_id.append_value(0);
+        p_esrc_id.append_null();
         stats.persons += 1;
 
         for p in &obs.obs_periods {
@@ -1464,25 +1501,27 @@ fn flush_chunk(
             op_t.append_value(p.period_type_concept_id);
             stats.observation_periods += 1;
 
-            seq.payer_plan += 1;
-            pp_id.append_value(seq.payer_plan);
-            pp_pid.append_value(pid);
-            pp_s.append_value(p.start_day);
-            pp_e.append_value(p.end_day);
-            pp_pc.append_value(0);
-            pp_ps.append_value("SYNTH_PAYER");
-            pp_psc.append_value(0);
-            pp_plc.append_value(0);
-            pp_pls.append_value("STANDARD_PLAN");
-            pp_plsc.append_value(0);
-            pp_sc.append_value(0);
-            pp_ss.append_null();
-            pp_ssc.append_value(0);
-            pp_fam.append_null();
-            pp_stc.append_value(0);
-            pp_sts.append_null();
-            pp_stsc.append_value(0);
-            stats.payer_plan_periods += 1;
+            if obs.emit_payer_plan {
+                seq.payer_plan += 1;
+                pp_id.append_value(seq.payer_plan);
+                pp_pid.append_value(pid);
+                pp_s.append_value(p.start_day);
+                pp_e.append_value(p.end_day);
+                pp_pc.append_null();
+                pp_ps.append_value("SYNTH_PAYER");
+                pp_psc.append_null();
+                pp_plc.append_null();
+                pp_pls.append_value("STANDARD_PLAN");
+                pp_plsc.append_null();
+                pp_sc.append_null();
+                pp_ss.append_null();
+                pp_ssc.append_null();
+                pp_fam.append_null();
+                pp_stc.append_null();
+                pp_sts.append_null();
+                pp_stsc.append_null();
+                stats.payer_plan_periods += 1;
+            }
         }
 
         if let Some(dd) = obs.observed_death_day {
@@ -1614,10 +1653,10 @@ fn flush_chunk(
             dr_qty.append_value(dr.quantity);
             dr_ds.append_value(dr.days_supply);
             dr_sig.append_null();
-            dr_route.append_value(0);
+            dr_route.append_null();
             dr_lot.append_null();
             dr_prov.append_value(dr.provider_id);
-            dr_vo.append_value(visit_global_ids[dr.visit_local_idx]);
+            dr_vo.append_option(dr.visit_local_idx.map(|idx| visit_global_ids[idx]));
             dr_vd.append_null();
             fmt_buf.clear();
             let _ = write!(&mut fmt_buf, "RX{}", dr.concept_id);
@@ -1646,13 +1685,18 @@ fn flush_chunk(
             m_pid.append_value(pid);
             m_cid.append_value(m.concept_id);
             m_d.append_value(m.day);
-            m_dt.append_value(days_to_timestamp_us(m.day, 36_000));
-            m_time.append_value("10:00:00");
+            m_dt.append_value(days_to_timestamp_us(m.day, i64::from(m.time_of_day_sec)));
+            let hh = m.time_of_day_sec / 3_600;
+            let mm = (m.time_of_day_sec % 3_600) / 60;
+            let ss = m.time_of_day_sec % 60;
+            fmt_buf.clear();
+            let _ = write!(&mut fmt_buf, "{hh:02}:{mm:02}:{ss:02}");
+            m_time.append_value(&fmt_buf);
             m_type.append_value(m.type_concept_id);
-            m_op.append_value(0);
+            m_op.append_null();
             m_val.append_option(m.value_as_number);
-            m_vcid.append_value(0);
-            m_uid.append_value(m.unit_concept_id);
+            m_vcid.append_null();
+            m_uid.append_option(m.unit_concept_id);
             m_rl.append_option(m.range_low);
             m_rh.append_option(m.range_high);
             m_prov.append_value(m.provider_id);
@@ -1660,8 +1704,8 @@ fn flush_chunk(
             m_vd.append_null();
             m_src.append_value(m.source_value);
             m_src_id.append_value(m.concept_id);
-            m_usrc.append_value(m.unit_source_value);
-            m_usrc_id.append_value(m.unit_concept_id);
+            m_usrc.append_option(m.unit_source_value);
+            m_usrc_id.append_option(m.unit_concept_id);
             match m.value_as_number {
                 Some(v) => {
                     let scaled = (v * 100.0).round() as i64;
@@ -1677,7 +1721,7 @@ fn flush_chunk(
                 m_vsrc_id.append_null();
             }
             m_ev_id.append_null();
-            m_ev_fid.append_value(0);
+            m_ev_fid.append_null();
             stats.measurements += 1;
         }
 
@@ -1691,7 +1735,7 @@ fn flush_chunk(
             o_type.append_value(o.type_concept_id);
             o_vnum.append_option(o.value_as_number);
             o_vstr.append_option(o.value_as_string);
-            o_vcid.append_null();
+            o_vcid.append_option(o.value_as_concept_id);
             if is_v55 {
                 o_vdate.append_null();
             }
@@ -1711,10 +1755,10 @@ fn flush_chunk(
             o_qsrc.append_null();
             o_vsrc.append_option(o.value_as_string);
             if is_v55 {
-                o_vsrc_id.append_null();
+                o_vsrc_id.append_option(o.value_as_concept_id);
             }
             o_ev_id.append_null();
-            o_ev_fid.append_value(0);
+            o_ev_fid.append_null();
             stats.observations += 1;
         }
 
@@ -1728,7 +1772,7 @@ fn flush_chunk(
             pr_ed.append_value(pr.end_day);
             pr_edt.append_value(days_to_timestamp_us(pr.end_day, 43_200));
             pr_type.append_value(pr.type_concept_id);
-            pr_mod.append_value(0);
+            pr_mod.append_null();
             pr_qty.append_value(1);
             pr_prov.append_value(pr.provider_id);
             pr_vo.append_value(visit_global_ids[pr.visit_local_idx]);
@@ -1743,6 +1787,7 @@ fn flush_chunk(
 
         if write_oracle {
             orp_pid.append_value(pid);
+            orp_gen.append_value(lp.gender_concept_id);
             orp_bd.append_value(lp.birth_day);
             orp_dd.append_option(lp.true_death_day);
             orp_u1.append_value(lp.u[0]);
@@ -1756,6 +1801,8 @@ fn flush_chunk(
             orp_pdc.append_value(lp.adherence_pdc);
             orp_prov.append_value(lp.provider_id);
             orp_iv.append_value(lp.provider_iv);
+            orp_iv_ac.append_value(lp.provider_iv_anticoag);
+            orp_iv_dm.append_value(lp.provider_iv_dm);
 
             for oo in &obs.oracle_onsets {
                 oro_pid.append_value(pid);
@@ -1770,6 +1817,7 @@ fn flush_chunk(
                 ort_did.append_value(ot.drug_concept_id);
                 ort_iid.append_value(ot.ingredient_concept_id);
                 ort_day.append_value(ot.index_day);
+                ort_stop.append_value(ot.stop_day);
                 ort_prop.append_value(ot.true_propensity);
                 ort_hr.append_value(ot.true_log_hr);
             }
@@ -2103,11 +2151,12 @@ fn flush_chunk(
 
     if let Some(w) = operson_out.1 {
         push_job(
-        &mut jobs,
+            &mut jobs,
             operson_out.0,
             w,
             vec![
                 Arc::new(orp_pid.finish()),
+                Arc::new(orp_gen.finish()),
                 Arc::new(orp_bd.finish()),
                 Arc::new(orp_dd.finish()),
                 Arc::new(orp_u1.finish()),
@@ -2121,12 +2170,14 @@ fn flush_chunk(
                 Arc::new(orp_pdc.finish()),
                 Arc::new(orp_prov.finish()),
                 Arc::new(orp_iv.finish()),
+                Arc::new(orp_iv_ac.finish()),
+                Arc::new(orp_iv_dm.finish()),
             ],
         )?;
     }
     if let Some(w) = oonset_out.1 {
         push_job(
-        &mut jobs,
+            &mut jobs,
             oonset_out.0,
             w,
             vec![
@@ -2140,7 +2191,7 @@ fn flush_chunk(
     }
     if let Some(w) = otreat_out.1 {
         push_job(
-        &mut jobs,
+            &mut jobs,
             otreat_out.0,
             w,
             vec![
@@ -2149,6 +2200,7 @@ fn flush_chunk(
                 Arc::new(ort_did.finish()),
                 Arc::new(ort_iid.finish()),
                 Arc::new(ort_day.finish()),
+                Arc::new(ort_stop.finish()),
                 Arc::new(ort_prop.finish()),
                 Arc::new(ort_hr.finish()),
             ],

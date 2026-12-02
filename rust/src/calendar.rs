@@ -34,7 +34,13 @@ pub fn days_to_ymd(days: i32) -> (i32, u32, u32) {
 /// Parse an ISO-8601 `"YYYY-MM-DD"` string to Unix epoch days (`Date32`).
 pub fn parse_iso_date(s: &str) -> Result<i32, String> {
     let bytes = s.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
         return Err(format!("invalid ISO date '{s}'; expected YYYY-MM-DD"));
     }
     let year: i32 = s[0..4]
@@ -46,8 +52,8 @@ pub fn parse_iso_date(s: &str) -> Result<i32, String> {
     let day: u32 = s[8..10]
         .parse()
         .map_err(|_| format!("invalid day in ISO date '{s}'"))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(format!("out-of-range calendar date '{s}'"));
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(format!("out-of-range calendar date '{s}' (expected year 1900..=2100)"));
     }
     let days = ymd_to_days(year, month, day);
     if days_to_ymd(days) != (year, month, day) {

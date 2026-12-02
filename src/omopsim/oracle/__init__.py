@@ -17,16 +17,67 @@ from omopsim._errors import SpecificationError
 from omopsim._rust import native as _native_mod
 
 _EPOCH = date(1970, 1, 1)
+_NO_DAY = -(2**31)
+
+# Must stay strictly aligned with `rust/src/biology.rs::NEGATIVE_CONTROL_CONDITIONS`
+_NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
+    139099,
+    40568467,
+    374375,
+    81151,
+    373478,
+    134438,
+    257007,
+    4002650,
+    81878,
+    194133,
+    260139,
+    380094,
+    140673,
+    436070,
+    318800,
+    75860,
+    376382,
+    318736,
+    81902,
+    379019,
+    372328,
+    133141,
+    139900,
+    440358,
+    195562,
+)
 
 
 def _sql_path(path: Path) -> str:
     return "'" + str(path.resolve()).replace("'", "''") + "'"
 
 
+def _resolve_target_nc_concept_id(outcome: str) -> int:
+    """Return the standard concept_id if `outcome` targets a negative control, else -1."""
+    low = outcome.strip().lower()
+    if low.startswith("negative_control:"):
+        try:
+            idx = int(low.split(":", 1)[1])
+        except ValueError:
+            return -1
+        if 0 <= idx < len(_NEGATIVE_CONTROL_IDS):
+            return _NEGATIVE_CONTROL_IDS[idx]
+        return -1
+    try:
+        cid = int(low)
+    except ValueError:
+        return -1
+    return cid if cid in _NEGATIVE_CONTROL_IDS else -1
+
+
 def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
-    """Normalize a cohort input into a 2-column Arrow table `(person_id, cohort_start_date)`."""
+    """Normalize a cohort input into `(row_idx, person_id, cohort_start_date)`."""
     if isinstance(cohort, dict):
-        tbl = pa.table(cohort)
+        try:
+            tbl = pa.table(cohort)
+        except Exception as exc:
+            raise SpecificationError(f"invalid cohort dictionary: {exc}") from exc
     elif isinstance(cohort, pa.Table):
         tbl = cohort
     else:
@@ -35,12 +86,20 @@ def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
         )
 
     names = set(tbl.column_names)
-    if "person_id" in names:
-        pid_col = tbl["person_id"].cast(pa.int64())
-    elif "subject_id" in names:
-        pid_col = tbl["subject_id"].cast(pa.int64())
-    else:
-        raise SpecificationError("cohort must contain a 'person_id' or 'subject_id' column")
+    try:
+        if "person_id" in names:
+            pid_col = tbl["person_id"].cast(pa.int64())
+        elif "subject_id" in names:
+            pid_col = tbl["subject_id"].cast(pa.int64())
+        else:
+            raise SpecificationError("cohort must contain a 'person_id' or 'subject_id' column")
+    except SpecificationError:
+        raise
+    except Exception as exc:
+        raise SpecificationError(f"invalid person_id/subject_id column: {exc}") from exc
+
+    if pid_col.null_count > 0:
+        raise SpecificationError("cohort person_id/subject_id column cannot contain null values")
 
     if "cohort_start_date" in names:
         raw_dates = tbl["cohort_start_date"]
@@ -54,10 +113,20 @@ def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
         for raw_val in raw_dates.to_pylist():
             if not isinstance(raw_val, str):
                 raise SpecificationError("cohort_start_date cannot contain null values")
-            parsed_dates.append(date.fromisoformat(raw_val))
+            try:
+                parsed_dates.append(date.fromisoformat(raw_val))
+            except ValueError as exc:
+                raise SpecificationError(
+                    f"invalid ISO date in cohort_start_date: {raw_val!r}"
+                ) from exc
         date_col = pa.array(parsed_dates, type=pa.date32())
     else:
-        date_col = raw_dates.cast(pa.date32())
+        try:
+            date_col = raw_dates.cast(pa.date32())
+        except Exception as exc:
+            raise SpecificationError(f"invalid cohort_start_date column: {exc}") from exc
+        if date_col.null_count > 0:
+            raise SpecificationError("cohort_start_date cannot contain null values")
 
     return pa.table(
         {
@@ -74,8 +143,8 @@ class OracleHandle:
 
     Evaluates exact cause-specific cumulative incidence ``p*(x, h)``, event-free survival
     ``S*(x, h)``, competing mortality risk, and potential-outcome counterfactuals
-    ``Y(1)`` vs ``Y(0)`` on demand using the exact same Rust hazard kernels that generated
-    the synthetic population.
+    ``Y(1)`` vs ``Y(0)`` conditioned strictly on history ``<= cohort_start_date`` using the
+    exact same Rust hazard kernels that generated the synthetic population.
     """
 
     path: Path
@@ -90,12 +159,16 @@ class OracleHandle:
         if not meta_path.is_file():
             raise FileNotFoundError(f"oracle_metadata.parquet not found in {oracle_dir}")
         meta = pq.read_table(meta_path)
+        if meta.num_rows == 0 or "spec_sha256" not in meta.column_names:
+            raise SpecificationError(f"oracle_metadata.parquet in {oracle_dir} is empty or invalid")
         sha = str(meta.column("spec_sha256").to_pylist()[0])
         return cls(path=oracle_dir, spec_sha256=sha)
 
     def spec_json(self) -> str:
         """Return the canonical JSON ``SimulationSpec`` stored in ``oracle_metadata``."""
         meta = pq.read_table(self.path / "oracle_metadata.parquet")
+        if meta.num_rows == 0 or "spec_json" not in meta.column_names:
+            raise SpecificationError(f"oracle_metadata.parquet in {self.path} is empty or invalid")
         return str(meta.column("spec_json").to_pylist()[0])
 
     def person_table(self) -> pa.Table:
@@ -111,10 +184,14 @@ class OracleHandle:
         return pq.read_table(self.path / "oracle_treatment.parquet")
 
     def _prepare_cohort_features(
-        self, cohort: pa.Table | dict[str, Any]
+        self,
+        cohort: pa.Table | dict[str, Any],
+        outcome: str,
     ) -> tuple[pa.Table, dict[str, NDArray[Any]]]:
-        """Join cohort entries against oracle Parquet tables into contiguous NumPy arrays."""
+        """Join cohort entries strictly against `<= cohort_start_date` oracle state."""
         norm = _normalize_cohort_table(cohort)
+        target_nc_cid = _resolve_target_nc_concept_id(outcome)
+
         con = duckdb.connect(":memory:")
         try:
             con.register("_cohort_in", norm)
@@ -124,33 +201,94 @@ class OracleHandle:
 
             joined = con.sql(
                 f"""
-                WITH cond_flags AS (
+                WITH cond_at_idx AS (
                     SELECT
-                        person_id,
-                        MAX(
-                            CASE WHEN condition_concept_id = 4027663 THEN 1 ELSE 0 END
-                        ) AS has_ulcer,
-                        MAX(CASE WHEN condition_concept_id = 313217 THEN 1 ELSE 0 END) AS has_afib,
-                        MAX(CASE WHEN condition_concept_id = 320128 THEN 1 ELSE 0 END) AS has_htn,
-                        MAX(CASE WHEN condition_concept_id = 317576 THEN 1 ELSE 0 END) AS has_cad
-                    FROM read_parquet({d_path})
-                    GROUP BY person_id
+                        c.row_idx,
+                        MAX(CASE WHEN d.condition_concept_id = 320128
+                                 THEN 1 ELSE 0 END) AS has_htn,
+                        MAX(CASE WHEN d.condition_concept_id = 432867
+                                 THEN 1 ELSE 0 END) AS has_lipid,
+                        MAX(CASE WHEN d.condition_concept_id = 201826
+                                 THEN 1 ELSE 0 END) AS has_t2dm,
+                        MAX(CASE WHEN d.condition_concept_id = 46271022
+                                 THEN 1 ELSE 0 END) AS has_ckd,
+                        MAX(CASE WHEN d.condition_concept_id = 317576
+                                 THEN 1 ELSE 0 END) AS has_cad,
+                        MAX(CASE WHEN d.condition_concept_id = 313217
+                                 THEN 1 ELSE 0 END) AS has_afib,
+                        MAX(CASE WHEN d.condition_concept_id = 4027663
+                                 THEN 1 ELSE 0 END) AS has_ulcer,
+                        MAX(CASE WHEN d.condition_concept_id = 80180
+                                 THEN 1 ELSE 0 END) AS has_oa,
+                        MAX(CASE WHEN d.condition_concept_id = 255573
+                                 THEN 1 ELSE 0 END) AS has_copd,
+                        MAX(CASE WHEN d.condition_concept_id = 316139
+                                 THEN 1 ELSE 0 END) AS has_chf,
+                        MAX(CASE WHEN d.condition_concept_id = 443392
+                                 THEN 1 ELSE 0 END) AS has_malig,
+                        MAX(CASE WHEN d.condition_concept_id = 4182210
+                                 THEN 1 ELSE 0 END) AS has_dementia,
+                        MAX(CASE WHEN d.condition_concept_id = 312327
+                                 THEN 1 ELSE 0 END) AS has_ami,
+                        MAX(CASE WHEN d.condition_concept_id = 443454
+                                 THEN 1 ELSE 0 END) AS has_stroke,
+                        MAX(CASE WHEN d.condition_concept_id = {target_nc_cid}
+                                 THEN 1 ELSE 0 END) AS has_prior_nc,
+                        MAX(CASE WHEN d.condition_concept_id = 192671
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_gi_day,
+                        MAX(CASE WHEN d.condition_concept_id = 312327
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_ami_day,
+                        MAX(CASE WHEN d.condition_concept_id = 443454
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_stroke_day,
+                        MAX(CASE WHEN d.condition_concept_id = 132797
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_sepsis_day,
+                        MAX(CASE WHEN d.condition_concept_id = 37311061
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_covid_day,
+                        MAX(CASE WHEN d.condition_concept_id IN (4266367, 37311061)
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_inf_day
+                    FROM _cohort_in c
+                    LEFT JOIN read_parquet({d_path}) d
+                      ON d.person_id = c.person_id
+                     AND d.true_onset_date <= c.cohort_start_date
+                    GROUP BY c.row_idx
                 ),
-                treat_flags AS (
+                treat_at_idx AS (
                     SELECT
-                        person_id,
+                        c.row_idx,
                         MAX(CASE
-                            WHEN ingredient_concept_id = 1118084 THEN 2
-                            WHEN ingredient_concept_id IN (1124300, 1115008, 1177480) THEN 1
+                            WHEN t.ingredient_concept_id IN (1118084, 1124300, 1115008, 1177480)
+                            THEN 1 ELSE 0
+                        END) AS ever_nsaid,
+                        MAX(CASE
+                            WHEN t.stop_date > c.cohort_start_date
+                             AND t.ingredient_concept_id = 1118084 THEN 2
+                            WHEN t.stop_date > c.cohort_start_date
+                             AND t.ingredient_concept_id IN (1124300, 1115008, 1177480) THEN 1
                             ELSE 0
                         END) AS nsaid_arm,
                         MAX(CASE
-                            WHEN ingredient_concept_id IN (43013024, 40241331) THEN 2
-                            WHEN ingredient_concept_id = 1310149 THEN 1
+                            WHEN t.stop_date > c.cohort_start_date
+                             AND t.ingredient_concept_id IN (43013024, 40241331) THEN 2
+                            WHEN t.stop_date > c.cohort_start_date
+                             AND t.ingredient_concept_id = 1310149 THEN 1
                             ELSE 0
-                        END) AS anticoag_arm
-                    FROM read_parquet({t_path})
-                    GROUP BY person_id
+                        END) AS anticoag_arm,
+                        MAX(CASE
+                            WHEN t.stop_date > c.cohort_start_date
+                             AND t.ingredient_concept_id = 923645 THEN 1
+                            ELSE 0
+                        END) AS on_ppi
+                    FROM _cohort_in c
+                    LEFT JOIN read_parquet({t_path}) t
+                      ON t.person_id = c.person_id
+                     AND t.index_date <= c.cohort_start_date
+                    GROUP BY c.row_idx
                 )
                 SELECT
                     c.row_idx,
@@ -160,17 +298,48 @@ class OracleHandle:
                     DATE_DIFF('day', DATE '1970-01-01', c.cohort_start_date)::INTEGER AS index_day,
                     p.u1, p.u2, p.u3, p.u4, p.u5,
                     p.u_unobs,
+                    p.deprivation,
                     p.care_seeking,
-                    COALESCE(cf.has_ulcer, 0)::UTINYINT AS has_ulcer,
-                    COALESCE(cf.has_afib, 0)::UTINYINT AS has_afib,
-                    COALESCE(cf.has_htn, 0)::UTINYINT AS has_htn,
-                    COALESCE(cf.has_cad, 0)::UTINYINT AS has_cad,
+                    p.adherence_pdc,
+                    p.provider_iv AS provider_iv_nsaid,
+                    p.provider_iv_anticoag,
+                    (
+                        (CASE WHEN p.gender_concept_id = 8532 THEN 1 ELSE 0 END)
+                        | (CASE
+                             WHEN p.true_death_date IS NOT NULL
+                              AND p.true_death_date <= c.cohort_start_date THEN 2
+                             ELSE 0
+                           END)
+                        | (COALESCE(cf.has_htn, 0) * 4)
+                        | (COALESCE(cf.has_lipid, 0) * 8)
+                        | (COALESCE(cf.has_t2dm, 0) * 16)
+                        | (COALESCE(cf.has_ckd, 0) * 32)
+                        | (COALESCE(cf.has_cad, 0) * 64)
+                        | (COALESCE(cf.has_afib, 0) * 128)
+                        | (COALESCE(cf.has_ulcer, 0) * 256)
+                        | (COALESCE(cf.has_oa, 0) * 512)
+                        | (COALESCE(cf.has_copd, 0) * 1024)
+                        | (COALESCE(cf.has_chf, 0) * 2048)
+                        | (COALESCE(cf.has_malig, 0) * 4096)
+                        | (COALESCE(cf.has_dementia, 0) * 8192)
+                        | (COALESCE(cf.has_ami, 0) * 16384)
+                        | (COALESCE(cf.has_stroke, 0) * 32768)
+                        | (COALESCE(tf.ever_nsaid, 0) * 65536)
+                        | (COALESCE(tf.on_ppi, 0) * 131072)
+                        | (COALESCE(cf.has_prior_nc, 0) * 262144)
+                    )::UINTEGER AS state_flags,
                     COALESCE(tf.nsaid_arm, 0)::INTEGER AS nsaid_arm,
-                    COALESCE(tf.anticoag_arm, 0)::INTEGER AS anticoag_arm
+                    COALESCE(tf.anticoag_arm, 0)::INTEGER AS anticoag_arm,
+                    COALESCE(cf.last_gi_day, {_NO_DAY})::INTEGER AS last_gi_day,
+                    COALESCE(cf.last_ami_day, {_NO_DAY})::INTEGER AS last_ami_day,
+                    COALESCE(cf.last_stroke_day, {_NO_DAY})::INTEGER AS last_stroke_day,
+                    COALESCE(cf.last_sepsis_day, {_NO_DAY})::INTEGER AS last_sepsis_day,
+                    COALESCE(cf.last_covid_day, {_NO_DAY})::INTEGER AS last_covid_day,
+                    COALESCE(cf.last_inf_day, {_NO_DAY})::INTEGER AS last_inf_day
                 FROM _cohort_in c
                 JOIN read_parquet({p_path}) p ON p.person_id = c.person_id
-                LEFT JOIN cond_flags cf ON cf.person_id = c.person_id
-                LEFT JOIN treat_flags tf ON tf.person_id = c.person_id
+                LEFT JOIN cond_at_idx cf ON cf.row_idx = c.row_idx
+                LEFT JOIN treat_at_idx tf ON tf.row_idx = c.row_idx
                 ORDER BY c.row_idx
                 """
             ).to_arrow_table()
@@ -184,6 +353,7 @@ class OracleHandle:
             )
 
         arrays: dict[str, NDArray[Any]] = {
+            "person_ids": np.ascontiguousarray(joined["person_id"].to_numpy(), dtype=np.int64),
             "birth_days": np.ascontiguousarray(joined["birth_day"].to_numpy(), dtype=np.int32),
             "index_days": np.ascontiguousarray(joined["index_day"].to_numpy(), dtype=np.int32),
             "u1": np.ascontiguousarray(joined["u1"].to_numpy(), dtype=np.float64),
@@ -192,17 +362,86 @@ class OracleHandle:
             "u4": np.ascontiguousarray(joined["u4"].to_numpy(), dtype=np.float64),
             "u5": np.ascontiguousarray(joined["u5"].to_numpy(), dtype=np.float64),
             "u_unobs": np.ascontiguousarray(joined["u_unobs"].to_numpy(), dtype=np.float64),
+            "deprivation": np.ascontiguousarray(joined["deprivation"].to_numpy(), dtype=np.float64),
             "care_seeking": np.ascontiguousarray(
                 joined["care_seeking"].to_numpy(), dtype=np.float64
             ),
-            "has_ulcer": np.ascontiguousarray(joined["has_ulcer"].to_numpy(), dtype=np.uint8),
-            "has_afib": np.ascontiguousarray(joined["has_afib"].to_numpy(), dtype=np.uint8),
-            "has_htn": np.ascontiguousarray(joined["has_htn"].to_numpy(), dtype=np.uint8),
-            "has_cad": np.ascontiguousarray(joined["has_cad"].to_numpy(), dtype=np.uint8),
+            "adherence_pdc": np.ascontiguousarray(
+                joined["adherence_pdc"].to_numpy(), dtype=np.float64
+            ),
+            "provider_iv_nsaid": np.ascontiguousarray(
+                joined["provider_iv_nsaid"].to_numpy(), dtype=np.float64
+            ),
+            "provider_iv_anticoag": np.ascontiguousarray(
+                joined["provider_iv_anticoag"].to_numpy(), dtype=np.float64
+            ),
+            "state_flags": np.ascontiguousarray(joined["state_flags"].to_numpy(), dtype=np.uint32),
             "nsaid_arm": np.ascontiguousarray(joined["nsaid_arm"].to_numpy(), dtype=np.int32),
             "anticoag_arm": np.ascontiguousarray(joined["anticoag_arm"].to_numpy(), dtype=np.int32),
+            "last_gi_days": np.ascontiguousarray(joined["last_gi_day"].to_numpy(), dtype=np.int32),
+            "last_ami_days": np.ascontiguousarray(
+                joined["last_ami_day"].to_numpy(), dtype=np.int32
+            ),
+            "last_stroke_days": np.ascontiguousarray(
+                joined["last_stroke_day"].to_numpy(), dtype=np.int32
+            ),
+            "last_sepsis_days": np.ascontiguousarray(
+                joined["last_sepsis_day"].to_numpy(), dtype=np.int32
+            ),
+            "last_covid_days": np.ascontiguousarray(
+                joined["last_covid_day"].to_numpy(), dtype=np.int32
+            ),
+            "last_inf_days": np.ascontiguousarray(
+                joined["last_inf_day"].to_numpy(), dtype=np.int32
+            ),
         }
         return joined, arrays
+
+    def _call_native_risk(
+        self,
+        spec_json: str,
+        outcome: str,
+        horizon_days: float,
+        intervention: str,
+        arr: dict[str, NDArray[Any]],
+        *,
+        peer_intervention: str | None = None,
+    ) -> tuple[
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]:
+        return _native_mod().oracle_evaluate_risk(
+            spec_json,
+            outcome,
+            float(horizon_days),
+            intervention,
+            arr["person_ids"],
+            arr["birth_days"],
+            arr["index_days"],
+            arr["u1"],
+            arr["u2"],
+            arr["u3"],
+            arr["u4"],
+            arr["u5"],
+            arr["u_unobs"],
+            arr["deprivation"],
+            arr["care_seeking"],
+            arr["adherence_pdc"],
+            arr["provider_iv_nsaid"],
+            arr["provider_iv_anticoag"],
+            arr["state_flags"],
+            arr["nsaid_arm"],
+            arr["anticoag_arm"],
+            arr["last_gi_days"],
+            arr["last_ami_days"],
+            arr["last_stroke_days"],
+            arr["last_sepsis_days"],
+            arr["last_covid_days"],
+            arr["last_inf_days"],
+            peer_intervention,
+        )
 
     def predict_risk(
         self,
@@ -219,37 +458,20 @@ class OracleHandle:
             outcome: Target outcome (``"gi_bleed"``, ``"stroke"``, ``"ami"``, ``"death"``,
                 ``"negative_control:<0..24>"``, or a standard concept ID string).
             horizon_days: Prediction horizon in days (default ``365.0``).
-            intervention: ``"observed"`` (factual treatment state) or a counterfactual
-                intervention (e.g. ``"celecoxib"``, ``"non_selective_nsaid"``, ``"doac"``,
-                ``"warfarin"``, ``"none"``).
+            intervention: ``"observed"`` (factual history at index) or a sustained
+                counterfactual intervention (``"celecoxib"``, ``"non_selective_nsaid"``,
+                ``"no_nsaid"``, ``"doac"``, ``"warfarin"``, ``"no_anticoag"``,
+                ``"omeprazole"``, ``"no_ppi"``, ``"none"``).
 
         Returns:
             PyArrow table with ``person_id``, ``cohort_start_date``, ``true_risk``,
             ``true_survival``, ``true_competing_death_risk``, and ``true_annual_hazard``.
         """
-        joined, arr = self._prepare_cohort_features(cohort)
+        joined, arr = self._prepare_cohort_features(cohort, outcome)
         spec_json = self.spec_json()
         try:
-            risk, surv, death_risk, rate = _native_mod().oracle_evaluate_risk(
-                spec_json,
-                outcome,
-                float(horizon_days),
-                intervention,
-                arr["birth_days"],
-                arr["index_days"],
-                arr["u1"],
-                arr["u2"],
-                arr["u3"],
-                arr["u4"],
-                arr["u5"],
-                arr["u_unobs"],
-                arr["care_seeking"],
-                arr["has_ulcer"],
-                arr["has_afib"],
-                arr["has_htn"],
-                arr["has_cad"],
-                arr["nsaid_arm"],
-                arr["anticoag_arm"],
+            risk, surv, death_risk, rate = self._call_native_risk(
+                spec_json, outcome, horizon_days, intervention, arr
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
@@ -275,52 +497,33 @@ class OracleHandle:
         horizon_days: float = 365.0,
     ) -> pa.Table:
         """Evaluate exact per-patient potential outcomes ``do(A=treat_1)`` vs ``do(A=treat_0)``."""
-        joined, arr = self._prepare_cohort_features(cohort)
+        joined, arr = self._prepare_cohort_features(cohort, outcome)
         spec_json = self.spec_json()
+        is_death = outcome.strip().lower() in {"death", "all_cause_death", "mortality"}
         try:
-            r1, s1, _, _ = _native_mod().oracle_evaluate_risk(
+            # Validate contrast class compatibility up front (even for death!)
+            if is_death:
+                # Validate via gi_bleed structural class check (rejects cross-class / observed)
+                _native_mod().oracle_structural_hr(spec_json, "gi_bleed", treat_1, treat_0)
+                hr = float("nan")
+            else:
+                hr = float(_native_mod().oracle_structural_hr(spec_json, outcome, treat_1, treat_0))
+            r1, s1, _, _ = self._call_native_risk(
                 spec_json,
                 outcome,
-                float(horizon_days),
+                horizon_days,
                 treat_1,
-                arr["birth_days"],
-                arr["index_days"],
-                arr["u1"],
-                arr["u2"],
-                arr["u3"],
-                arr["u4"],
-                arr["u5"],
-                arr["u_unobs"],
-                arr["care_seeking"],
-                arr["has_ulcer"],
-                arr["has_afib"],
-                arr["has_htn"],
-                arr["has_cad"],
-                arr["nsaid_arm"],
-                arr["anticoag_arm"],
+                arr,
+                peer_intervention=treat_0,
             )
-            r0, s0, _, _ = _native_mod().oracle_evaluate_risk(
+            r0, s0, _, _ = self._call_native_risk(
                 spec_json,
                 outcome,
-                float(horizon_days),
+                horizon_days,
                 treat_0,
-                arr["birth_days"],
-                arr["index_days"],
-                arr["u1"],
-                arr["u2"],
-                arr["u3"],
-                arr["u4"],
-                arr["u5"],
-                arr["u_unobs"],
-                arr["care_seeking"],
-                arr["has_ulcer"],
-                arr["has_afib"],
-                arr["has_htn"],
-                arr["has_cad"],
-                arr["nsaid_arm"],
-                arr["anticoag_arm"],
+                arr,
+                peer_intervention=treat_1,
             )
-            hr = _native_mod().oracle_structural_hr(spec_json, outcome, treat_1, treat_0)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
 

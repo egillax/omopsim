@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ ObservationMode = Literal["registration", "enrollment", "open_world_encounter", 
 _VALID_OBS_MODES: frozenset[str] = frozenset(
     {"registration", "enrollment", "open_world_encounter", "linked_registry"}
 )
+_MAX_U32 = (1 << 32) - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,13 +28,23 @@ class EtlQuirks:
     day0_outcome_leakage_prob: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.truncate_lookback_days is not None and self.truncate_lookback_days < 0:
+        if self.truncate_lookback_days is not None:
+            if (
+                isinstance(self.truncate_lookback_days, bool)
+                or self.truncate_lookback_days < 0
+                or self.truncate_lookback_days > _MAX_U32
+            ):
+                raise SpecificationError(
+                    f"truncate_lookback_days must be in 0..={_MAX_U32}, "
+                    f"got {self.truncate_lookback_days!r}"
+                )
+        if (
+            not math.isfinite(self.day0_outcome_leakage_prob)
+            or not 0.0 <= self.day0_outcome_leakage_prob <= 1.0
+        ):
             raise SpecificationError(
-                f"truncate_lookback_days must be >= 0, got {self.truncate_lookback_days}"
-            )
-        if not 0.0 <= self.day0_outcome_leakage_prob <= 1.0:
-            raise SpecificationError(
-                f"day0_outcome_leakage_prob must be in [0, 1], got {self.day0_outcome_leakage_prob}"
+                f"day0_outcome_leakage_prob must be finite and in [0, 1], "
+                f"got {self.day0_outcome_leakage_prob}"
             )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -48,7 +60,7 @@ class EtlQuirks:
 
 @dataclass(frozen=True, slots=True)
 class SiteProfile:
-    """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4.
+    """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4/v5.5.
 
     Attributes:
         name: Profile identifier (e.g. ``"gp"``, ``"claims"``, ``"ehr"``, ``"linked"``).
@@ -77,6 +89,8 @@ class SiteProfile:
     quirks: EtlQuirks = EtlQuirks()
 
     def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise SpecificationError("SiteProfile.name must be non-empty")
         if not self.cdm_source_name.strip():
             raise SpecificationError("SiteProfile.cdm_source_name must be non-empty")
         if self.observation_mode not in _VALID_OBS_MODES:
@@ -84,24 +98,38 @@ class SiteProfile:
                 f"Unknown observation_mode {self.observation_mode!r}; "
                 f"expected one of {sorted(_VALID_OBS_MODES)}"
             )
-        if self.median_obs_years <= 0.0:
+        if not math.isfinite(self.median_obs_years) or self.median_obs_years <= 0.0:
             raise SpecificationError(
-                f"SiteProfile.median_obs_years must be > 0, got {self.median_obs_years}"
+                f"SiteProfile.median_obs_years must be finite and > 0, got {self.median_obs_years}"
             )
         for field_name, val in (
             ("lab_value_completeness", self.lab_value_completeness),
             ("inpatient_death_capture", self.inpatient_death_capture),
             ("outpatient_death_capture", self.outpatient_death_capture),
         ):
-            if not 0.0 <= val <= 1.0:
-                raise SpecificationError(f"SiteProfile.{field_name} must be in [0, 1], got {val}")
-        if self.discharge_coding_lag_days < 0.0:
+            if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+                raise SpecificationError(
+                    f"SiteProfile.{field_name} must be finite and in [0, 1], got {val}"
+                )
+        if (
+            not math.isfinite(self.discharge_coding_lag_days)
+            or self.discharge_coding_lag_days < 0.0
+        ):
             raise SpecificationError(
-                f"discharge_coding_lag_days must be >= 0, got {self.discharge_coding_lag_days}"
+                f"discharge_coding_lag_days must be finite and >= 0, "
+                f"got {self.discharge_coding_lag_days}"
             )
-        if self.baseline_hazard_multiplier <= 0.0:
+        if not math.isfinite(self.ltfu_frailty_slope):
             raise SpecificationError(
-                f"baseline_hazard_multiplier must be > 0, got {self.baseline_hazard_multiplier}"
+                f"ltfu_frailty_slope must be finite, got {self.ltfu_frailty_slope}"
+            )
+        if (
+            not math.isfinite(self.baseline_hazard_multiplier)
+            or self.baseline_hazard_multiplier <= 0.0
+        ):
+            raise SpecificationError(
+                f"baseline_hazard_multiplier must be finite and > 0, "
+                f"got {self.baseline_hazard_multiplier}"
             )
 
     @classmethod

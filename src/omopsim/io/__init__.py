@@ -65,31 +65,31 @@ V55_EXTRA_VOCABULARY_TABLES: tuple[str, ...] = (
 _V55_EMPTY_VOCAB_SCHEMAS: dict[str, pa.Schema] = {
     "pack_content": pa.schema(
         [
-            ("pack_concept_id", pa.int32()),
-            ("drug_concept_id", pa.int32()),
-            ("amount", pa.int32()),
-            ("box_size", pa.int32()),
+            pa.field("pack_concept_id", pa.int32(), nullable=False),
+            pa.field("drug_concept_id", pa.int32(), nullable=False),
+            pa.field("amount", pa.int32(), nullable=True),
+            pa.field("box_size", pa.int32(), nullable=True),
         ]
     ),
     "concept_metadata": pa.schema(
         [
-            ("concept_id", pa.int32()),
-            ("concept_category", pa.string()),
-            ("reuse_status", pa.string()),
+            pa.field("concept_id", pa.int32(), nullable=False),
+            pa.field("concept_category", pa.string(), nullable=True),
+            pa.field("reuse_status", pa.string(), nullable=True),
         ]
     ),
     "concept_relationship_metadata": pa.schema(
         [
-            ("concept_id_1", pa.int32()),
-            ("concept_id_2", pa.int32()),
-            ("relationship_id", pa.string()),
-            ("relationship_predicate_id", pa.string()),
-            ("relationship_group", pa.int32()),
-            ("mapping_source", pa.string()),
-            ("confidence", pa.float64()),
-            ("mapping_tool", pa.string()),
-            ("mapper", pa.string()),
-            ("reviewer", pa.string()),
+            pa.field("concept_id_1", pa.int32(), nullable=False),
+            pa.field("concept_id_2", pa.int32(), nullable=False),
+            pa.field("relationship_id", pa.string(), nullable=False),
+            pa.field("relationship_predicate_id", pa.string(), nullable=True),
+            pa.field("relationship_group", pa.int32(), nullable=True),
+            pa.field("mapping_source", pa.string(), nullable=True),
+            pa.field("confidence", pa.float64(), nullable=True),
+            pa.field("mapping_tool", pa.string(), nullable=True),
+            pa.field("mapper", pa.string(), nullable=True),
+            pa.field("reviewer", pa.string(), nullable=True),
         ]
     ),
 }
@@ -171,24 +171,33 @@ def copy_vocab_to_cdm(
     cdm_dir: Path,
     *,
     cdm_version: CdmVersion = "5.4",
+    allow_hardlink: bool = False,
 ) -> None:
     """Attach OMOP CDM v5.4 (9) or v5.5 (12) vocabulary Parquet files into ``cdm_dir``.
 
-    Uses fast zero-copy hardlinks when on the same filesystem (crucial for large
-    compiled Tier-1 Athena caches) and falls back cleanly to file copy otherwise.
-    For OMOP CDM v5.5, optional v5.5 vocabulary tables absent from an older Tier-1
-    Athena cache are materialized as empty schema-compliant Parquet files.
+    Copies bundled Tier-0 vocabulary files (preventing user output mutations from
+    corrupting installed wheel assets). Only uses hardlinks when ``allow_hardlink=True``
+    (e.g. for large user-compiled Tier-1 Athena caches). Removes stale v5.5-only files
+    when writing CDM v5.4 into an existing directory.
     """
     cdm_dir.mkdir(parents=True, exist_ok=True)
+    if cdm_version == "5.4":
+        for extra in V55_EXTRA_VOCABULARY_TABLES:
+            stale = cdm_dir / f"{extra}.parquet"
+            if stale.exists() or stale.is_symlink():
+                stale.unlink()
     for table in vocab_tables_for_version(cdm_version):
         src = vocab_dir / f"{table}.parquet"
         dst = cdm_dir / f"{table}.parquet"
         if dst.exists() or dst.is_symlink():
             dst.unlink()
         if src.is_file():
-            try:
-                os.link(src, dst)
-            except OSError:
+            if allow_hardlink:
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+            else:
                 shutil.copy2(src, dst)
         elif table in _V55_EMPTY_VOCAB_SCHEMAS:
             schema = _V55_EMPTY_VOCAB_SCHEMAS[table]
@@ -229,13 +238,15 @@ def load_parquet_into_duckdb(
     """
     cdm_sch = _validate_identifier(cdm_schema, "cdm_schema")
     orc_sch = _validate_identifier(oracle_schema, "oracle_schema")
-    if cdm_sch == orc_sch:
+    if cdm_sch.lower() == orc_sch.lower():
         raise SpecificationError(
-            "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP v5.4"
+            "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP"
         )
     coh_sch = (
         None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
     )
+    if coh_sch is not None and coh_sch.lower() == orc_sch.lower():
+        raise SpecificationError("cohort_schema and oracle_schema must be distinct")
 
     db_target: str
     if str(db_path) == ":memory:":
@@ -251,41 +262,45 @@ def load_parquet_into_duckdb(
         db_target = str(resolved)
 
     con = duckdb.connect(db_target)
-    if cdm_sch != "main":
-        con.execute(f"CREATE SCHEMA IF NOT EXISTS {cdm_sch}")
+    try:
+        if cdm_sch.lower() != "main":
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {cdm_sch}")
 
-    kind = "TABLE" if materialize else "VIEW"
-    cdm_dir = parquet_root / "cdm"
-    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
-    for table in cdm_tables_for_version(cdm_ver):
-        pq_file = cdm_dir / f"{table}.parquet"
-        if not pq_file.is_file():
-            raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
-        con.execute(
-            f"CREATE OR REPLACE {kind} {cdm_sch}.{table} AS "
-            f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
-        )
+        kind = "TABLE" if materialize else "VIEW"
+        cdm_dir = parquet_root / "cdm"
+        cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+        for table in cdm_tables_for_version(cdm_ver):
+            pq_file = cdm_dir / f"{table}.parquet"
+            if not pq_file.is_file():
+                raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+            con.execute(
+                f"CREATE OR REPLACE {kind} {cdm_sch}.{table} AS "
+                f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
+            )
 
-    if coh_sch is not None and coh_sch != cdm_sch:
-        con.execute(f"CREATE SCHEMA IF NOT EXISTS {coh_sch}")
-        for res_tbl in ("cohort", "cohort_definition"):
-            pq_file = cdm_dir / f"{res_tbl}.parquet"
-            if pq_file.is_file():
-                con.execute(
-                    f"CREATE OR REPLACE TABLE {coh_sch}.{res_tbl} AS "
-                    f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
-                )
+        if coh_sch is not None and coh_sch.lower() != cdm_sch.lower():
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {coh_sch}")
+            for res_tbl in ("cohort", "cohort_definition"):
+                pq_file = cdm_dir / f"{res_tbl}.parquet"
+                if pq_file.is_file():
+                    con.execute(
+                        f"CREATE OR REPLACE TABLE {coh_sch}.{res_tbl} AS "
+                        f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
+                    )
 
-    oracle_dir = parquet_root / "oracle"
-    if oracle_dir.is_dir():
-        con.execute(f"CREATE SCHEMA IF NOT EXISTS {orc_sch}")
-        for table in ORACLE_TABLES:
-            pq_file = oracle_dir / f"{table}.parquet"
-            if pq_file.is_file():
-                con.execute(
-                    f"CREATE OR REPLACE {kind} {orc_sch}.{table} AS "
-                    f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
-                )
+        oracle_dir = parquet_root / "oracle"
+        if oracle_dir.is_dir():
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {orc_sch}")
+            for table in ORACLE_TABLES:
+                pq_file = oracle_dir / f"{table}.parquet"
+                if pq_file.is_file():
+                    con.execute(
+                        f"CREATE OR REPLACE {kind} {orc_sch}.{table} AS "
+                        f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
+                    )
+    except Exception:
+        con.close()
+        raise
 
     return con
 
@@ -307,13 +322,15 @@ def load_parquet_into_postgresql(
     """Validate schemas and stream an ``omopsim`` Parquet directory into PostgreSQL."""
     cdm_sch = _validate_identifier(cdm_schema, "cdm_schema")
     orc_sch = _validate_identifier(oracle_schema, "oracle_schema")
-    if cdm_sch == orc_sch:
+    if include_oracle and cdm_sch.lower() == orc_sch.lower():
         raise SpecificationError(
-            "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP v5.4"
+            "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP"
         )
     coh_sch = (
         None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
     )
+    if include_oracle and coh_sch is not None and coh_sch.lower() == orc_sch.lower():
+        raise SpecificationError("cohort_schema and oracle_schema must be distinct")
     cdm_ver = detect_cdm_version_from_parquet(parquet_root)
     return _load_pg(
         parquet_root,

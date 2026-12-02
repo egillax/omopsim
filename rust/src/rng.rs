@@ -108,12 +108,14 @@ impl Pcg64 {
         xorshifted.rotate_right(rot)
     }
 
-    /// Uniform double strictly in `(0.0, 1.0)` (safe for `ln()`).
+    /// Uniform double strictly in `(0.0, 1.0)` (safe for `ln()` and never rounds to `1.0`).
     #[inline(always)]
     pub fn next_uniform_open01(&mut self) -> f64 {
-        // Use 53 high bits with half-ULP offset -> ((u >> 11) + 0.5) * 2^-53 in (0, 1).
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) * (1.0 / ((1_u64 << 53) as f64))
+        // Use 52 high bits with half-ULP offset -> ((u >> 12) + 0.5) * 2^-52.
+        // Because f64 has 53 significand bits, every value from 0.5 * 2^-52 up to
+        // (2^52 - 0.5) * 2^-52 = 1.0 - 2^-53 is exactly representable and strictly in (0, 1).
+        let bits = self.next_u64() >> 12;
+        ((bits as f64) + 0.5) * (1.0 / ((1_u64 << 52) as f64))
     }
 
     /// Standard Normal `N(0, 1)` via Marsaglia polar method (exact, branch-light, cached pair).
@@ -153,6 +155,24 @@ impl Pcg64 {
         }
         self.next_uniform_open01() < p
     }
+}
+
+/// Independent deterministic provider-preference instrumental variable `N(0, sd^2)`.
+///
+/// Each clinical pathway passes a distinct `pathway_tag` so provider preferences across
+/// pathways (e.g. NSAID choice vs AFib anticoagulation vs T2DM second-line therapy) are
+/// mutually independent and satisfy the IV exclusion restriction.
+#[inline]
+pub fn provider_iv_normal(seed: u64, provider_id: i64, pathway_tag: u64, sd: f64) -> f64 {
+    let mut sm = SplitMix64::new(
+        seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (provider_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ pathway_tag.wrapping_mul(0x94D0_49BB_1331_11EB),
+    );
+    let init_state = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+    let init_seq = (u128::from(sm.next_u64()) << 64) | u128::from(sm.next_u64());
+    let mut rng = Pcg64::from_seed_and_seq(init_state, init_seq);
+    rng.next_standard_normal() * sd
 }
 
 /// Draw one standard normal per person `1..=n_persons` in deterministic Rayon chunks.
@@ -233,5 +253,31 @@ mod tests {
         assert!(mean_z.abs() < 0.02, "normal mean out of bounds: {mean_z}");
         assert!((var_z - 1.0).abs() < 0.03, "normal var out of bounds: {var_z}");
         assert!((mean_e - 1.0).abs() < 0.03, "exp mean out of bounds: {mean_e}");
+    }
+
+    #[test]
+    fn open01_extremes_strictly_inside_unit_interval() {
+        let lo = ((0_u64 >> 12) as f64 + 0.5) * (1.0 / ((1_u64 << 52) as f64));
+        let hi = ((u64::MAX >> 12) as f64 + 0.5) * (1.0 / ((1_u64 << 52) as f64));
+        assert!(lo > 0.0 && lo < 1.0);
+        assert!(hi > 0.0 && hi < 1.0);
+        assert!((-hi.ln()).is_finite() && -hi.ln() > 0.0);
+    }
+
+    #[test]
+    fn provider_ivs_are_pathway_independent() {
+        let n = 1_000_i64;
+        let mut s_xy = 0.0;
+        let mut s_x2 = 0.0;
+        let mut s_y2 = 0.0;
+        for pid in 1..=n {
+            let x = provider_iv_normal(42, pid, 1, 0.5);
+            let y = provider_iv_normal(42, pid, 2, 0.5);
+            s_xy += x * y;
+            s_x2 += x * x;
+            s_y2 += y * y;
+        }
+        let corr = s_xy / (s_x2 * s_y2).sqrt();
+        assert!(corr.abs() < 0.10, "cross-pathway provider IV correlation too high: {corr}");
     }
 }

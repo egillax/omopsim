@@ -177,24 +177,33 @@ def test_oracle_counterfactuals_and_negative_control_exact_null(tmp_path: Path) 
         "cohort_start_date": ["2017-01-01"] * 500,
     }
 
-    # Celecoxib vs non-selective NSAID on GI bleed: strictly protective CATE < 0, exact HR
+    # Celecoxib vs non-selective NSAID on GI bleed: strictly protective CATE < 0 for alive subjects,
+    # exact 0.0 for subjects already dead before index_date (2017-01-01), and exact structural HR
     cf_gi = oracle.counterfactuals(
         cohort, "gi_bleed", "celecoxib", "non_selective_nsaid", horizon_days=365
     )
     assert np.allclose(cf_gi["true_hr"].to_numpy(), np.exp(custom_log_hr), rtol=1e-12)
-    assert np.all(cf_gi["cate"].to_numpy() < 0.0)
+    op = oracle.person_table()
+    dead_dates = op["true_death_date"].to_pylist()
+    alive_mask = np.array([d is None or d > date(2017, 1, 1) for d in dead_dates], dtype=bool)
+    cate = cf_gi["cate"].to_numpy()
+    assert alive_mask.sum() > 450
+    assert np.all(cate[alive_mask] < 0.0)
+    assert np.all(cate[~alive_mask] == 0.0)
     assert np.isclose(
         oracle.true_hr("gi_bleed", "celecoxib", "non_selective_nsaid"),
         np.exp(custom_log_hr),
         rtol=1e-12,
     )
 
-    # Exact null on negative controls: HR === 1.0 and CATE === 0.0 to machine precision
+    # Exact cause-specific null on negative controls: HR === 1.0 to machine precision,
+    # and indirect competing-risk CATE (from prevented fatal GI bleeds) is negligible
     cf_nc = oracle.counterfactuals(
         cohort, "negative_control:3", "celecoxib", "non_selective_nsaid", horizon_days=365
     )
     assert np.allclose(cf_nc["true_hr"].to_numpy(), 1.0, atol=1e-15)
-    assert np.max(np.abs(cf_nc["cate"].to_numpy())) == 0.0
+    assert abs(float(cf_nc["cate"].to_numpy().mean())) < 1e-5
+    assert np.max(np.abs(cf_nc["cate"].to_numpy())) < 5e-4
 
 
 def test_longitudinal_ou_autocorrelation_and_zipf_background_cloud(tmp_path: Path) -> None:
@@ -263,30 +272,91 @@ def test_site_profile_signatures_ehr_mnar_claims_churn_gp_lag(tmp_path: Path) ->
         ).generate(d, oracle=True)
         dirs[prof] = d
 
-    # 1. EHR Agniel (2018) MNAR lab ordering intensity predicts true mortality (AUROC > 0.65)
+    # 1. Causal Agniel (2018) MNAR lab ordering rate & off-hours timing predict mortality
+    #    STRICTLY WITHOUT leaking future death dates (AUROC > 0.70 and <= Bayes-optimal oracle!)
     con_ehr = duckdb.connect(":memory:")
     try:
         m_path = str((dirs["ehr"] / "cdm" / "measurement.parquet").resolve()).replace("'", "''")
+        ob_path = str((dirs["ehr"] / "cdm" / "observation_period.parquet").resolve()).replace(
+            "'", "''"
+        )
         op_path = str((dirs["ehr"] / "oracle" / "oracle_person.parquet").resolve()).replace(
             "'", "''"
         )
         d_path = str((dirs["ehr"] / "cdm" / "death.parquet").resolve()).replace("'", "''")
         rows = con_ehr.execute(
             f"""
-            WITH lab_cnt AS (
-                SELECT person_id, COUNT(*) AS n_labs
+            WITH obs AS (
+                SELECT person_id,
+                       GREATEST(
+                           DATE_DIFF(
+                               'day',
+                               observation_period_start_date,
+                               observation_period_end_date
+                           ),
+                           1
+                       ) / 365.25 AS yrs,
+                       observation_period_start_date AS s0
+                FROM read_parquet('{ob_path}')
+            ),
+            lab_yr1 AS (
+                SELECT m.person_id, COUNT(*) AS n_yr1
+                FROM read_parquet('{m_path}') m
+                JOIN obs o ON o.person_id = m.person_id
+                WHERE m.measurement_date <= o.s0 + INTERVAL 365 DAY
+                GROUP BY m.person_id
+            ),
+            lab_all AS (
+                SELECT person_id,
+                       COUNT(*) AS n_labs,
+                       SUM(CASE
+                           WHEN CAST(SUBSTR(measurement_time, 1, 2) AS INT) < 7
+                             OR CAST(SUBSTR(measurement_time, 1, 2) AS INT) >= 19
+                           THEN 1 ELSE 0 END) AS n_off
                 FROM read_parquet('{m_path}')
                 GROUP BY person_id
             )
             SELECT
+                p.person_id,
+                (o.s0 + INTERVAL 365 DAY)::DATE AS idx_d,
                 CASE WHEN p.true_death_date IS NOT NULL THEN 1 ELSE 0 END AS died,
-                COALESCE(l.n_labs, 0) AS n_labs
+                COALESCE(la.n_labs, 0) / o.yrs AS lab_rate,
+                COALESCE(la.n_off, 0) / GREATEST(COALESCE(la.n_labs, 0), 1.0) AS off_frac,
+                COALESCE(l1.n_yr1, 0) AS labs_yr1,
+                CASE WHEN p.true_death_date IS NOT NULL
+                          AND p.true_death_date > o.s0 + INTERVAL 365 DAY
+                     THEN 1 ELSE 0 END AS died_after_yr1,
+                CASE WHEN p.true_death_date IS NULL
+                          OR p.true_death_date > o.s0 + INTERVAL 365 DAY
+                     THEN 1 ELSE 0 END AS alive_yr1
             FROM read_parquet('{op_path}') p
-            LEFT JOIN lab_cnt l ON l.person_id = p.person_id
+            JOIN obs o ON o.person_id = p.person_id
+            LEFT JOIN lab_all la ON la.person_id = p.person_id
+            LEFT JOIN lab_yr1 l1 ON l1.person_id = p.person_id
+            ORDER BY p.person_id
             """
         ).fetchnumpy()
-        auroc_mnar = _binary_auroc(rows["died"], rows["n_labs"])
-        assert auroc_mnar > 0.65, f"EHR Agniel MNAR lab-count AUROC too weak: {auroc_mnar:.3f}"
+        auroc_rate = _binary_auroc(rows["died"], rows["lab_rate"])
+        auroc_off = _binary_auroc(rows["died"], rows["off_frac"])
+        mask = rows["alive_yr1"] == 1
+        auroc_landmark = _binary_auroc(rows["died_after_yr1"][mask], rows["labs_yr1"][mask])
+        ehr_oracle = osim.OracleHandle.open(dirs["ehr"])
+        pred_o = ehr_oracle.predict_risk(
+            {
+                "person_id": rows["person_id"][mask],
+                "cohort_start_date": pa.array(rows["idx_d"][mask]).cast(pa.date32()),
+            },
+            "death",
+            horizon_days=365.25 * 8.0,
+        )
+        auroc_bayes = _binary_auroc(rows["died_after_yr1"][mask], pred_o["true_risk"].to_numpy())
+        assert auroc_rate > 0.70, f"EHR Agniel MNAR lab-rate AUROC too weak: {auroc_rate:.3f}"
+        assert auroc_off > 0.65, f"EHR off-hours lab AUROC too weak: {auroc_off:.3f}"
+        assert auroc_landmark > 0.65, f"EHR landmark yr-1 lab AUROC too weak: {auroc_landmark:.3f}"
+        assert auroc_landmark < auroc_bayes, (
+            f"EHR lab signal ({auroc_landmark:.4f}) exceeded Bayes-optimal oracle "
+            f"({auroc_bayes:.4f}) — potential future-death leakage!"
+        )
 
         # EHR captures only a fraction of all true deaths (silent out-of-hospital death)
         death_counts = con_ehr.execute(

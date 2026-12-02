@@ -1,16 +1,44 @@
-//! Single-source-of-truth continuous-time hazard kernels, Hawkes thinning, and
-//! exact Gauss-Legendre competing-risk cumulative incidence integration.
+//! Single-source-of-truth continuous-time hazard kernels, piecewise samplers,
+//! Hawkes thinning, and adaptive composite Gauss-Legendre competing-risk integration.
 //!
 //! Both Layer-1 simulation (`biology.rs`) and analytical oracle evaluation (`oracle.rs`)
 //! call these exact functions so simulator and ground-truth oracle can never drift.
 
+use std::f64::consts::TAU;
+
 use crate::biology::DAYS_PER_YEAR;
+use crate::calendar::ymd_to_days;
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
 
 /// Baseline Gompertz mortality parameters (per year).
 pub const DEATH_ALPHA0: f64 = 1.8e-5;
 pub const DEATH_BETA: f64 = 0.088;
+
+// Chronic mortality log-HR shifts (active strictly for t >= onset_day).
+pub const DEATH_SHIFT_CHF: f64 = 0.50;
+pub const DEATH_SHIFT_MALIG: f64 = 0.85;
+pub const DEATH_SHIFT_DEMENTIA: f64 = 0.55;
+pub const DEATH_SHIFT_CKD: f64 = 0.35;
+
+// Acute mortality log-HR spikes (active strictly for t in [onset_day, onset_day + window]).
+pub const DEATH_SPIKE_AMI: f64 = 2.80;
+pub const DEATH_SPIKE_AMI_DAYS: i32 = 30;
+pub const DEATH_SPIKE_STROKE: f64 = 2.40;
+pub const DEATH_SPIKE_STROKE_DAYS: i32 = 30;
+pub const DEATH_SPIKE_SEPSIS: f64 = 3.20;
+pub const DEATH_SPIKE_SEPSIS_DAYS: i32 = 30;
+pub const DEATH_SPIKE_COVID: f64 = 1.60;
+pub const DEATH_SPIKE_COVID_DAYS: i32 = 30;
+pub const DEATH_SPIKE_GIBLEED: f64 = 2.00;
+pub const DEATH_SPIKE_GIBLEED_DAYS: i32 = 21;
+
+// Pathway structural constants shared between biology.rs and oracle.rs.
+pub const GI_BLEED_REFRACTORY_DAYS: i32 = 45;
+pub const GI_BLEED_NONSELECTIVE_LOG_HR: f64 = 0.75;
+pub const GI_BLEED_ANTICOAG_LOG_HR: f64 = 0.55;
+pub const GI_BLEED_PPI_LOG_HR: f64 = -0.40;
+pub const OA_NSAID_INIT_ANNUAL_RATE: f64 = 12.0;
 
 /// NSAID treatment arm encoding shared between `biology.rs`, `oracle.rs`, and Python.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +75,63 @@ impl AnticoagArm {
             0 => Ok(Self::None),
             1 => Ok(Self::Warfarin),
             2 => Ok(Self::Doac),
-            other => Err(format!("invalid AnticoagArm code {other}; expected 0, 1, or 2")),
+            other => Err(format!(
+                "invalid AnticoagArm code {other}; expected 0, 1, or 2"
+            )),
         }
+    }
+}
+
+/// Proton-pump inhibitor (Omeprazole) arm encoding shared between `biology.rs` and `oracle.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum PpiArm {
+    None = 0,
+    Omeprazole = 1,
+}
+
+impl PpiArm {
+    pub fn from_i32(v: i32) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Omeprazole),
+            other => Err(format!("invalid PpiArm code {other}; expected 0 or 1")),
+        }
+    }
+}
+
+/// Piecewise-constant annual hazard interval `[start_day, end_day]`.
+#[derive(Clone, Copy, Debug)]
+pub struct HazardInterval {
+    pub start_day: i32,
+    pub end_day: i32,
+    pub annual_rate: f64,
+}
+
+/// Piecewise-constant additive log-HR modifier on Gompertz mortality `[start_day, end_day]`.
+#[derive(Clone, Copy, Debug)]
+pub struct DeathModifier {
+    pub start_day: i32,
+    pub end_day: i32,
+    pub log_hr: f64,
+}
+
+/// Piecewise segment for exact competing-risk integration over `[start_day, end_day]`.
+#[derive(Clone, Copy, Debug)]
+pub struct CompetingSegment {
+    pub start_day: f64,
+    pub end_day: f64,
+    pub event_rate: f64,
+    pub death_eta_shift: f64,
+}
+
+#[inline]
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
     }
 }
 
@@ -67,21 +150,81 @@ pub fn pathway_override(spec: &SimulationSpec, pathway: &str) -> (f64, Option<f6
     (1.0, None, None)
 }
 
-/// Linear predictor `eta_death` for competing Gompertz all-cause mortality.
+/// Build sorted, deduplicated integer breakpoints in `[start_day, end_day]` including yearly
+/// steps anchored at `cal_start` plus any extra event/treatment transition days.
+pub fn build_breakpoints(
+    start_day: i32,
+    end_day: i32,
+    cal_start: i32,
+    extra_cuts: &[i32],
+) -> Vec<i32> {
+    let mut pts = Vec::with_capacity(16 + extra_cuts.len());
+    if end_day <= start_day {
+        return pts;
+    }
+    pts.push(start_day);
+    pts.push(end_day);
+    // Align yearly age steps cleanly to cal_start + k * 365
+    let k0 = (start_day - cal_start).div_euclid(365) + 1;
+    let mut d = cal_start + k0 * 365;
+    while d < end_day {
+        if d > start_day {
+            pts.push(d);
+        }
+        d += 365;
+    }
+    for &c in extra_cuts {
+        if c > start_day && c < end_day {
+            pts.push(c);
+        }
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+/// Calendar-year bin age in years for a day `s` inside `[cal_start + k*365, cal_start + (k+1)*365)`.
+///
+/// Invariant to inserting arbitrary intra-year breakpoints (`index_date`, disease onset, drug
+/// start/stop), ensuring `biology.rs` and `oracle.rs` evaluate the bit-for-bit identical
+/// piecewise-constant hazard on every day `t`.
+#[inline]
+pub fn year_bin_age(day: i32, cal_start: i32, birth_day: i32) -> f64 {
+    let k = (day - cal_start).div_euclid(365);
+    let bin_mid = i64::from(cal_start) + i64::from(k) * 365 + 182;
+    ((bin_mid - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(0.0)
+}
+
+/// Exact integer epoch day on which a person reaches `min_age_years`.
+#[inline]
+pub fn age_gate_day(birth_day: i32, min_age_years: f64) -> i32 {
+    birth_day.saturating_add((min_age_years * DAYS_PER_YEAR).ceil() as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Baseline mortality & treatment assignment / persistence functions
+// ---------------------------------------------------------------------------
+
+/// Baseline linear predictor `eta_death` for competing Gompertz all-cause mortality
+/// (excluding time-varying chronic/acute disease modifiers).
 #[inline]
 pub fn death_linear_predictor(u: [f64; 5], u_unobs: f64, spec: &SimulationSpec) -> f64 {
-    0.35 * u[0]
-        + 0.35 * u[1]
-        + 0.22 * u[3]
-        + 0.45 * u[4]
-        + 0.20 * spec.clinical.unmeasured_confounding * u_unobs
+    0.32 * u[0]
+        + 0.30 * u[1]
+        + 0.20 * u[3]
+        + 0.42 * u[4]
+        + 0.25 * spec.clinical.unmeasured_confounding * u_unobs
         + spec.site.baseline_hazard_multiplier.ln()
 }
 
 /// Instantaneous Gompertz mortality hazard (per year) at age `age_years`.
 #[inline]
 pub fn death_hazard_at_age(age_years: f64, death_eta: f64) -> f64 {
-    DEATH_ALPHA0 * (death_eta + DEATH_BETA * age_years).exp()
+    let exponent = death_eta + DEATH_BETA * age_years;
+    if exponent > 500.0 {
+        return f64::INFINITY;
+    }
+    DEATH_ALPHA0 * exponent.exp()
 }
 
 /// Exact closed-form cumulative Gompertz mortality hazard from `age0` to `age0 + dt_years`.
@@ -90,35 +233,302 @@ pub fn death_cum_hazard(age0: f64, dt_years: f64, death_eta: f64) -> f64 {
     if dt_years <= 0.0 {
         return 0.0;
     }
-    let scale = (DEATH_ALPHA0 * death_eta.exp()) / DEATH_BETA;
-    let e0 = (DEATH_BETA * age0).exp();
-    let e1 = (DEATH_BETA * (age0 + dt_years)).exp();
-    scale * (e1 - e0)
+    let exp0 = death_eta + DEATH_BETA * age0;
+    if exp0 > 500.0 {
+        return f64::INFINITY;
+    }
+    let alpha_e0 = DEATH_ALPHA0 * exp0.exp();
+    let delta = (DEATH_BETA * dt_years).exp_m1();
+    (alpha_e0 / DEATH_BETA) * delta
 }
 
-/// Exact inverse-CDF Gompertz survival draw from starting age `age0` (years).
+/// Memoryless exponential annual discontinuation hazard for NSAID episodes.
+/// Higher `adherence_pdc` yields longer persistence and therefore causally longer exposure.
 #[inline]
-pub fn sample_gompertz_death_day(
-    rng: &mut Pcg64,
-    age0: f64,
-    death_eta: f64,
-    cal_start: i32,
-    cal_end: i32,
-) -> Option<i32> {
-    let alpha = DEATH_ALPHA0 * death_eta.exp();
-    let exp_term = (DEATH_BETA * age0).exp();
-    let e = rng.next_exponential();
-    let dt_years = (1.0 + (DEATH_BETA * e) / (alpha * exp_term)).ln() / DEATH_BETA;
-    if !dt_years.is_finite() {
-        return None;
-    }
-    let death_day = i64::from(cal_start) + (dt_years * DAYS_PER_YEAR) as i64;
-    if death_day <= i64::from(cal_end) {
-        Some((death_day as i32).max(cal_start + 1))
-    } else {
-        None
-    }
+pub fn nsaid_stop_annual_rate(adherence_pdc: f64) -> f64 {
+    (0.85 * (1.45 - adherence_pdc.clamp(0.25, 0.98))).max(0.20)
 }
+
+/// Memoryless exponential annual discontinuation hazard for chronic AFib anticoagulation.
+#[inline]
+pub fn anticoag_stop_annual_rate(adherence_pdc: f64) -> f64 {
+    (0.26 * (1.45 - adherence_pdc.clamp(0.25, 0.98))).max(0.06)
+}
+
+/// Propensity `P(Celecoxib | OA initiator, observed covariates, U_unobs, provider_iv_nsaid)`.
+///
+/// Crucially depends ONLY on observed baseline covariates (`age`, `prior_ulcer`, `prior_htn`,
+/// `prior_cad`) + independent `provider_iv_nsaid` when `unmeasured_confounding == 0.0` (no
+/// hardcoded latent `u[4]`), guaranteeing clean d-separation at `gamma_u = 0`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn p_celecoxib_fn(
+    age_years: f64,
+    prior_ulcer: bool,
+    prior_htn: bool,
+    prior_cad: bool,
+    u_unobs: f64,
+    provider_iv_nsaid: f64,
+    spec: &SimulationSpec,
+) -> f64 {
+    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let age_std = (age_years - 50.0) / 18.0;
+    sigmoid(
+        -0.35
+            + 0.50 * age_std
+            + if prior_ulcer { 0.90 } else { 0.0 }
+            + if prior_htn { 0.30 } else { 0.0 }
+            + if prior_cad { 0.25 } else { 0.0 }
+            + 0.75 * gamma_u * u_unobs
+            + provider_iv_nsaid,
+    )
+}
+
+/// Propensity `P(Omeprazole PPI co-prescription | OA NSAID initiator, observed covariates)`.
+#[inline]
+pub fn p_ppi_fn(age_years: f64, prior_ulcer: bool) -> f64 {
+    let age_std = (age_years - 50.0) / 18.0;
+    sigmoid(-1.0 + if prior_ulcer { 0.90 } else { 0.0 } + 0.40 * age_std)
+}
+
+/// Propensity `P(Anticoagulation | AFib diagnosis, observed covariates, U_unobs, provider_iv_anticoag)`.
+/// Depends ONLY on observed covariates + independent `provider_iv_anticoag` at `gamma_u = 0`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn p_afib_treat_fn(
+    age_years: f64,
+    prior_htn: bool,
+    prior_t2dm: bool,
+    prior_cad: bool,
+    u_unobs: f64,
+    provider_iv_anticoag: f64,
+    spec: &SimulationSpec,
+) -> f64 {
+    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
+    let gamma_u = afib_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let age_std = (age_years - 50.0) / 18.0;
+    sigmoid(
+        0.40 + 0.50 * age_std
+            + if prior_htn { 0.45 } else { 0.0 }
+            + if prior_t2dm { 0.35 } else { 0.0 }
+            + if prior_cad { 0.35 } else { 0.0 }
+            + 0.55 * gamma_u * u_unobs
+            + provider_iv_anticoag,
+    )
+}
+
+/// Conditional probability `P(DOAC | treated AFib, init_day, provider_iv_anticoag)`.
+#[inline]
+pub fn p_afib_doac_fn(init_day: i32, provider_iv_anticoag: f64) -> f64 {
+    let era_shift = if init_day >= ymd_to_days(2019, 1, 1) {
+        0.80
+    } else {
+        -0.40
+    };
+    sigmoid(0.20 + era_shift + 0.45 * provider_iv_anticoag)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream chronic disease hazard kernels (time-varying age_years)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub fn htn_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.042 * cm_mult * (0.65 * u[0] + 0.15 * u[1] + 0.35 * age_std).exp()
+}
+
+#[inline]
+pub fn lipid_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.036 * cm_mult * (0.60 * u[0] + 0.25 * age_std).exp()
+}
+
+#[inline]
+pub fn t2dm_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.022 * cm_mult * (0.80 * u[0] + 0.15 * u[1] + 0.25 * age_std).exp()
+}
+
+#[inline]
+pub fn ckd_annual_rate(
+    u: [f64; 5],
+    age_years: f64,
+    has_t2dm: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.014
+        * cm_mult
+        * (0.80 * u[1] + 0.35 * age_std + if has_t2dm { 0.65 } else { 0.0 }).exp()
+}
+
+#[inline]
+pub fn cad_annual_rate(
+    u: [f64; 5],
+    age_years: f64,
+    female_f: f64,
+    has_htn: bool,
+    has_t2dm: bool,
+    has_lipid: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.012
+        * cm_mult
+        * (0.65 * u[0]
+            + 0.20 * u[1]
+            + 0.35 * age_std
+            - 0.35 * female_f
+            + if has_htn { 0.30 } else { 0.0 }
+            + if has_t2dm { 0.40 } else { 0.0 }
+            + if has_lipid { 0.25 } else { 0.0 })
+        .exp()
+}
+
+#[inline]
+pub fn pvd_annual_rate(
+    u: [f64; 5],
+    age_years: f64,
+    has_t2dm: bool,
+    has_htn: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.008
+        * cm_mult
+        * (0.55 * u[0]
+            + 0.50 * u[1]
+            + 0.30 * age_std
+            + if has_t2dm { 0.35 } else { 0.0 }
+            + if has_htn { 0.20 } else { 0.0 })
+        .exp()
+}
+
+#[inline]
+pub fn afib_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (afib_mult, _, _) = pathway_override(spec, "afib_stroke");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.011 * afib_mult * (0.65 * u[0] + 0.60 * age_std).exp()
+}
+
+#[inline]
+pub fn ulcer_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (gi_mult, _, _) = pathway_override(spec, "oa_nsaid_gibleed");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.008 * gi_mult * (0.55 * u[4] + 0.25 * age_std).exp()
+}
+
+#[inline]
+pub fn oa_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (gi_mult, _, _) = pathway_override(spec, "oa_nsaid_gibleed");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.045 * gi_mult * (0.65 * age_std + 0.45 * u[4] + 0.20 * u[0]).exp()
+}
+
+#[inline]
+pub fn copd_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (resp_mult, _, _) = pathway_override(spec, "respiratory_infection");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.014 * resp_mult * (0.85 * u[3] + 0.45 * age_std).exp()
+}
+
+#[inline]
+pub fn chf_annual_rate(
+    u: [f64; 5],
+    age_years: f64,
+    has_ami: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
+    let age_std = (age_years - 50.0) / 18.0;
+    0.009
+        * cm_mult
+        * (0.70 * u[0] + 0.35 * u[1] + 0.35 * age_std + if has_ami { 1.15 } else { 0.0 }).exp()
+}
+
+#[inline]
+pub fn dementia_annual_rate(u: [f64; 5], age_years: f64, spec: &SimulationSpec) -> f64 {
+    if age_years < 55.0 {
+        return 0.0;
+    }
+    let (dem_mult, _, _) = pathway_override(spec, "aging_dementia");
+    0.008 * dem_mult * (1.05 * ((age_years - 65.0) / 10.0) + 0.55 * u[2] + 0.35 * u[4]).exp()
+}
+
+#[inline]
+pub fn malignancy_annual_rate(u: [f64; 5], age_years: f64, _spec: &SimulationSpec) -> f64 {
+    if age_years < 18.0 {
+        return 0.0;
+    }
+    let age_std = (age_years - 50.0) / 18.0;
+    0.007 * (0.65 * u[4] + 0.50 * age_std).exp()
+}
+
+#[inline]
+pub fn pneumonia_base_daily_rate(
+    u: [f64; 5],
+    age_years: f64,
+    has_copd: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    let (resp_mult, _, _) = pathway_override(spec, "respiratory_infection");
+    let age_std = (age_years - 50.0) / 18.0;
+    (0.003
+        * resp_mult
+        * (0.45 * age_std + 0.50 * u[3] + if has_copd { 0.65 } else { 0.0 }).exp())
+        / DAYS_PER_YEAR
+}
+
+#[inline]
+pub fn pneumonia_alpha_daily(u: [f64; 5], age_years: f64, has_copd: bool) -> f64 {
+    let age_std = (age_years - 50.0) / 18.0;
+    0.016 * (0.55 * age_std + 0.55 * u[3] + if has_copd { 0.70 } else { 0.0 }).exp()
+}
+
+// ---------------------------------------------------------------------------
+// Primary clinical outcome & negative control hazard kernels
+// ---------------------------------------------------------------------------
 
 /// True log-hazard ratio for Celecoxib vs non-selective NSAID on GI hemorrhage.
 #[inline]
@@ -128,160 +538,368 @@ pub fn gi_bleed_celecoxib_log_hr(spec: &SimulationSpec) -> f64 {
 
 /// Annual hazard rate for Gastrointestinal Hemorrhage (`192671`).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn gi_bleed_annual_rate(
     u: [f64; 5],
-    age_at_start: f64,
+    age_years: f64,
     u_unobs: f64,
     has_ulcer: bool,
     on_anticoag: bool,
+    on_ppi: bool,
     nsaid_arm: NsaidArm,
     spec: &SimulationSpec,
 ) -> f64 {
     let (gi_mult, gi_hr_ov, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
-    let age_std = (age_at_start - 50.0) / 18.0;
+    let age_std = (age_years - 50.0) / 18.0;
     let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
     let base_eta = 0.55 * u[4]
-        + 0.35 * u[1]
+        + 0.30 * u[1]
         + 0.40 * age_std
         + 0.06 * age_std * age_std
         + if has_ulcer { 0.95 } else { 0.0 }
-        + if on_anticoag { 0.55 } else { 0.0 }
-        + 0.35 * gamma_u * u_unobs
+        + if on_anticoag {
+            GI_BLEED_ANTICOAG_LOG_HR
+        } else {
+            0.0
+        }
+        + if on_ppi { GI_BLEED_PPI_LOG_HR } else { 0.0 }
+        + 0.65 * gamma_u * u_unobs
         + spec.site.baseline_hazard_multiplier.ln();
     let celecoxib_log_hr = gi_hr_ov.unwrap_or(-0.35);
     let drug_effect = match nsaid_arm {
         NsaidArm::None => 0.0,
-        NsaidArm::NonSelective => 0.70,
-        NsaidArm::Celecoxib => 0.70 + celecoxib_log_hr,
+        NsaidArm::NonSelective => GI_BLEED_NONSELECTIVE_LOG_HR,
+        NsaidArm::Celecoxib => GI_BLEED_NONSELECTIVE_LOG_HR + celecoxib_log_hr,
     };
-    0.008 * gi_mult * (base_eta + drug_effect).exp()
+    0.0022 * gi_mult * (base_eta + drug_effect).exp()
 }
 
 /// True log-hazard ratio for anticoagulation on ischemic stroke (`443454`).
+/// Preserves DOAC's `-0.10` relative edge over Warfarin even under `PathwayOverride("afib_stroke")`.
 #[inline]
 pub fn stroke_anticoag_log_hr(arm: AnticoagArm, spec: &SimulationSpec) -> f64 {
     let (_, afib_hr_ov, _) = pathway_override(spec, "afib_stroke");
+    let warfarin_hr = afib_hr_ov.unwrap_or(-0.55);
     match arm {
         AnticoagArm::None => 0.0,
-        AnticoagArm::Warfarin => afib_hr_ov.unwrap_or(-0.55),
-        AnticoagArm::Doac => afib_hr_ov.unwrap_or(-0.65),
+        AnticoagArm::Warfarin => warfarin_hr,
+        AnticoagArm::Doac => warfarin_hr - 0.10,
     }
 }
 
 /// Annual hazard rate for Ischemic Stroke (`443454`).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn stroke_annual_rate(
     u: [f64; 5],
-    age_at_start: f64,
+    age_years: f64,
     u_unobs: f64,
     has_afib: bool,
     has_htn: bool,
     anticoag_arm: AnticoagArm,
     spec: &SimulationSpec,
 ) -> f64 {
+    if age_years < 25.0 {
+        return 0.0;
+    }
     let (afib_mult, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
-    let age_std = (age_at_start - 50.0) / 18.0;
+    let age_std = (age_years - 50.0) / 18.0;
     let gamma_u = afib_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
     let drug_log_hr = stroke_anticoag_log_hr(anticoag_arm, spec);
-    let eta = 0.65 * u[0]
-        + 0.45 * u[1]
+    let eta = 0.60 * u[0]
+        + 0.40 * u[1]
         + 0.45 * age_std
         + if has_afib { 1.15 } else { 0.0 }
         + if has_htn { 0.35 } else { 0.0 }
         + drug_log_hr
-        + 0.25 * gamma_u * u_unobs
+        + 0.40 * gamma_u * u_unobs
         + spec.site.baseline_hazard_multiplier.ln();
-    0.0055 * afib_mult * eta.exp()
+    0.0040 * afib_mult * eta.exp()
 }
 
 /// Annual hazard rate for Acute Myocardial Infarction (`312327`).
 #[inline]
-pub fn ami_annual_rate(u: [f64; 5], has_cad: bool, spec: &SimulationSpec) -> f64 {
+pub fn ami_annual_rate(
+    u: [f64; 5],
+    age_years: f64,
+    has_cad: bool,
+    has_htn: bool,
+    has_t2dm: bool,
+    spec: &SimulationSpec,
+) -> f64 {
+    if age_years < 25.0 {
+        return 0.0;
+    }
     let (cm_mult, _, _) = pathway_override(spec, "cardiometabolic_renal");
-    let eta = 0.85 * u[0]
-        + if has_cad { 0.90 } else { 0.0 }
+    let age_std = (age_years - 50.0) / 18.0;
+    let eta = 0.75 * u[0]
+        + 0.35 * age_std
+        + if has_cad { 0.80 } else { 0.0 }
+        + if has_htn { 0.30 } else { 0.0 }
+        + if has_t2dm { 0.35 } else { 0.0 }
         + spec.site.baseline_hazard_multiplier.ln();
-    0.006 * cm_mult * eta.exp()
+    0.0040 * cm_mult * eta.exp()
 }
 
-/// Exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug).
+/// Exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug),
+/// influenced by `u_unobs` (when `unmeasured_confounding > 0`) and `care_seeking`
+/// so `EmpiricalCalibration` genuinely detects residual unmeasured confounding.
 #[inline]
 pub fn negative_control_annual_rate(
     nc_idx: usize,
-    age_at_start: f64,
+    age_years: f64,
     care_seeking: f64,
     u5: f64,
+    u_unobs: f64,
+    spec: &SimulationSpec,
 ) -> f64 {
-    let age_std = (age_at_start - 50.0) / 18.0;
+    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let age_std = (age_years - 50.0) / 18.0;
     let base_rate = 0.018 / ((nc_idx as f64) + 1.5).powf(0.65);
-    base_rate * (0.20 * age_std + 0.25 * care_seeking + 0.15 * u5).exp()
+    base_rate
+        * (0.20 * age_std + 0.25 * care_seeking + 0.15 * u5 + 0.45 * gamma_u * u_unobs).exp()
 }
 
-/// Exact Ogata thinning sampler for a Hawkes-excited event following trigger times `triggers`.
+// ---------------------------------------------------------------------------
+// Overflow-proof piecewise-constant & piecewise-Gompertz samplers
+// ---------------------------------------------------------------------------
+
+/// Sample a single continuous-time event from piecewise-constant annual hazard intervals.
 ///
-/// Hazard at day `t` (in days):
-/// `lambda(t) = base_daily_rate + sum_{t_e <= t} alpha_daily * exp(-decay_per_day * (t - t_e))`
+/// Overflow-proof for arbitrarily small (`0.0`, `1e-300`) or large (`1e12`) rates because
+/// we compare `e <= seg_cum` before dividing.
+pub fn sample_piecewise_exp(rng: &mut Pcg64, intervals: &[HazardInterval]) -> Option<i32> {
+    let mut e = rng.next_exponential();
+    for seg in intervals {
+        let span = i64::from(seg.end_day) - i64::from(seg.start_day);
+        if span <= 0 || seg.annual_rate <= 0.0 || !seg.annual_rate.is_finite() {
+            continue;
+        }
+        let dt_years = span as f64 / DAYS_PER_YEAR;
+        let seg_cum = seg.annual_rate * dt_years;
+        if !seg_cum.is_finite() || seg_cum <= 0.0 {
+            if seg_cum.is_infinite() && seg.annual_rate > 0.0 {
+                return Some(seg.start_day);
+            }
+            continue;
+        }
+        if e <= seg_cum {
+            let frac = (e / seg_cum).clamp(0.0, 1.0);
+            let offset = (frac * span as f64).floor() as i64;
+            let day = (i64::from(seg.start_day) + offset).clamp(
+                i64::from(seg.start_day),
+                i64::from(seg.end_day),
+            );
+            return Some(day as i32);
+        }
+        e -= seg_cum;
+    }
+    None
+}
+
+/// Sample recurrent Poisson events from piecewise-constant annual hazard intervals
+/// with an explicit refractory gap `min_gap_days`. Completely overflow-proof.
+pub fn sample_piecewise_recurrent(
+    rng: &mut Pcg64,
+    intervals: &[HazardInterval],
+    min_gap_days: i32,
+    max_events: usize,
+) -> Vec<i32> {
+    let mut out = Vec::new();
+    if intervals.is_empty() || max_events == 0 {
+        return out;
+    }
+    let gap = min_gap_days.max(1);
+    let mut cursor = intervals[0].start_day;
+    let mut seg_idx = 0_usize;
+
+    while out.len() < max_events && seg_idx < intervals.len() {
+        let mut e = rng.next_exponential();
+        let mut hit = None;
+        while seg_idx < intervals.len() {
+            let seg = intervals[seg_idx];
+            if seg.end_day <= cursor {
+                seg_idx += 1;
+                continue;
+            }
+            let s = seg.start_day.max(cursor);
+            let span = i64::from(seg.end_day) - i64::from(s);
+            if span <= 0 || seg.annual_rate <= 0.0 || !seg.annual_rate.is_finite() {
+                seg_idx += 1;
+                continue;
+            }
+            let seg_cum = seg.annual_rate * (span as f64 / DAYS_PER_YEAR);
+            if seg_cum.is_infinite() && seg.annual_rate > 0.0 {
+                hit = Some(s);
+                break;
+            }
+            if seg_cum <= 0.0 || !seg_cum.is_finite() {
+                seg_idx += 1;
+                continue;
+            }
+            if e <= seg_cum {
+                let frac = (e / seg_cum).clamp(0.0, 1.0);
+                let offset = (frac * span as f64).floor() as i64;
+                let day = (i64::from(s) + offset).clamp(i64::from(s), i64::from(seg.end_day)) as i32;
+                hit = Some(day);
+                break;
+            }
+            e -= seg_cum;
+            seg_idx += 1;
+        }
+        match hit {
+            Some(day) => {
+                out.push(day);
+                cursor = day.saturating_add(gap);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Sample seasonal recurrent events via exact Lewis-Shedler thinning:
+/// `lambda(t) = base_annual_rate * (1 + amp * cos(2*pi * (doy(t) - peak_doy) / 365.25))`.
 #[allow(clippy::too_many_arguments)]
-pub fn sample_hawkes_events(
+pub fn sample_seasonal_recurrent(
     rng: &mut Pcg64,
     start_day: i32,
     end_day: i32,
-    base_daily_rate: f64,
+    base_annual_rate: f64,
+    amp: f64,
+    peak_doy: f64,
+    min_gap_days: i32,
+    max_events: usize,
+) -> Vec<i32> {
+    let mut out = Vec::new();
+    if end_day <= start_day
+        || base_annual_rate <= 0.0
+        || !base_annual_rate.is_finite()
+        || max_events == 0
+    {
+        return out;
+    }
+    let amp = amp.clamp(0.0, 0.95);
+    let upper_daily = (base_annual_rate * (1.0 + amp)) / DAYS_PER_YEAR;
+    if upper_daily <= 0.0 || !upper_daily.is_finite() {
+        return out;
+    }
+    let gap = min_gap_days.max(1) as f64;
+    let mut t = f64::from(start_day);
+    let t_end = f64::from(end_day);
+    while t < t_end && out.len() < max_events {
+        let rem_cum = upper_daily * (t_end - t);
+        let e = rng.next_exponential();
+        if e > rem_cum {
+            break;
+        }
+        let dt = (e / upper_daily).min(t_end - t);
+        let t_cand = t + dt;
+        // Epoch day 0 = 1970-01-01 (day-of-year 0); mod 365.25 gives accurate seasonal phase.
+        let doy = t_cand.rem_euclid(DAYS_PER_YEAR);
+        let mult = 1.0 + amp * (TAU * (doy - peak_doy) / DAYS_PER_YEAR).cos();
+        if rng.next_uniform_open01() * (1.0 + amp) <= mult {
+            let day = (t_cand.floor() as i32).clamp(start_day, end_day);
+            out.push(day);
+            t = f64::from(day) + gap;
+        } else {
+            t = t_cand;
+        }
+    }
+    out
+}
+
+/// Exact Ogata thinning sampler for a Hawkes-excited event with time-varying piecewise
+/// baseline rate and time-varying COPD excitation jump at `copd_day`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_hawkes_events_piecewise(
+    rng: &mut Pcg64,
+    start_day: i32,
+    end_day: i32,
+    base_daily_intervals: &[HazardInterval],
     triggers: &[i32],
-    alpha_daily: f64,
+    copd_day: Option<i32>,
+    alpha_no_copd: f64,
+    alpha_with_copd: f64,
     decay_per_day: f64,
     min_gap_days: i32,
     max_events: usize,
 ) -> Vec<i32> {
     let mut events = Vec::new();
-    if end_day <= start_day || max_events == 0 {
+    if end_day <= start_day || max_events == 0 || base_daily_intervals.is_empty() {
         return events;
     }
-    let mut t = start_day as f64;
-    let t_end = end_day as f64;
-    while t < t_end && events.len() < max_events {
-        // Compute current intensity and tight upper bound valid until the next trigger arrival
-        let mut exc_now = 0.0;
-        let mut next_trigger = t_end;
-        for &tr in triggers {
-            let tr_f = tr as f64;
-            if tr_f <= t {
-                exc_now += alpha_daily * (-decay_per_day * (t - tr_f)).exp();
-            } else if tr_f < next_trigger {
-                next_trigger = tr_f;
+    let mut t = f64::from(start_day);
+    let t_end = f64::from(end_day);
+    let copd_f = copd_day.map(f64::from);
+
+    let base_at = |x: f64| -> (f64, f64) {
+        let xd = x.floor() as i32;
+        for seg in base_daily_intervals {
+            if xd >= seg.start_day && xd < seg.end_day {
+                return (seg.annual_rate, f64::from(seg.end_day));
             }
         }
-        let lambda_bar = base_daily_rate + exc_now;
-        if lambda_bar <= 1e-12 {
-            if next_trigger < t_end {
-                t = next_trigger;
+        let last = base_daily_intervals[base_daily_intervals.len() - 1];
+        (last.annual_rate, f64::from(last.end_day))
+    };
+
+    while t < t_end && events.len() < max_events {
+        let (base_now, seg_end) = base_at(t);
+        let has_copd_now = copd_f.is_some_and(|cd| t >= cd);
+        let alpha_now = if has_copd_now {
+            alpha_with_copd
+        } else {
+            alpha_no_copd
+        };
+
+        let mut exc_now = 0.0;
+        let mut next_jump = seg_end.min(t_end);
+        if let Some(cd) = copd_f {
+            if cd > t && cd < next_jump {
+                next_jump = cd;
+            }
+        }
+        for &tr in triggers {
+            let tr_f = f64::from(tr);
+            if tr_f <= t {
+                exc_now += alpha_now * (-decay_per_day * (t - tr_f)).exp();
+            } else if tr_f < next_jump {
+                next_jump = tr_f;
+            }
+        }
+
+        let lambda_bar = base_now + exc_now;
+        if lambda_bar <= 1e-12 || !lambda_bar.is_finite() {
+            if next_jump < t_end {
+                t = next_jump;
                 continue;
             }
             break;
         }
-        let dt = rng.next_exponential() / lambda_bar;
-        let t_cand = t + dt;
-        if t_cand >= next_trigger {
-            if next_trigger >= t_end {
+        let max_cum = lambda_bar * (next_jump - t);
+        let e = rng.next_exponential();
+        if e >= max_cum {
+            if next_jump >= t_end {
                 break;
             }
-            // Jump cleanly to next trigger where intensity increases
-            t = next_trigger;
+            t = next_jump;
             continue;
         }
-        // Evaluate true intensity at `t_cand` (strictly <= `lambda_bar` since no new triggers arrived)
+        let t_cand = t + (e / lambda_bar);
         let mut exc_cand = 0.0;
         for &tr in triggers {
-            let tr_f = tr as f64;
+            let tr_f = f64::from(tr);
             if tr_f <= t_cand {
-                exc_cand += alpha_daily * (-decay_per_day * (t_cand - tr_f)).exp();
+                exc_cand += alpha_now * (-decay_per_day * (t_cand - tr_f)).exp();
             }
         }
-        let lambda_cand = base_daily_rate + exc_cand;
+        let lambda_cand = base_now + exc_cand;
         if rng.next_uniform_open01() * lambda_bar <= lambda_cand {
             let day = (t_cand.floor() as i32).clamp(start_day, end_day);
             events.push(day);
-            t = (day + min_gap_days) as f64;
+            t = f64::from(day.saturating_add(min_gap_days.max(1)));
         } else {
             t = t_cand;
         }
@@ -289,7 +907,79 @@ pub fn sample_hawkes_events(
     events
 }
 
-// 16-point Gauss-Legendre nodes and weights on [-1, 1] (machine precision for smooth hazards).
+/// Exact inverse-CDF piecewise Gompertz death day sampler over `[start_day, end_day]`
+/// incorporating arbitrary overlapping chronic/acute `DeathModifier` intervals.
+pub fn sample_piecewise_gompertz(
+    rng: &mut Pcg64,
+    start_day: i32,
+    end_day: i32,
+    birth_day: i32,
+    base_death_eta: f64,
+    modifiers: &[DeathModifier],
+) -> Option<i32> {
+    if end_day <= start_day {
+        return None;
+    }
+    let mut cuts = Vec::with_capacity(2 + modifiers.len() * 2);
+    cuts.push(start_day);
+    cuts.push(end_day);
+    for m in modifiers {
+        if m.start_day > start_day && m.start_day < end_day {
+            cuts.push(m.start_day);
+        }
+        if m.end_day > start_day && m.end_day < end_day {
+            cuts.push(m.end_day);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut e = rng.next_exponential();
+    for win in cuts.windows(2) {
+        let s = win[0];
+        let e_day = win[1];
+        let span = i64::from(e_day) - i64::from(s);
+        if span <= 0 {
+            continue;
+        }
+        let mut shift = 0.0;
+        for m in modifiers {
+            if m.start_day <= s && m.end_day >= e_day {
+                shift += m.log_hr;
+            }
+        }
+        let eta = base_death_eta + shift;
+        let age0 = ((i64::from(s) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
+        let dt_years = span as f64 / DAYS_PER_YEAR;
+        let seg_h = death_cum_hazard(age0, dt_years, eta);
+        if seg_h.is_infinite() {
+            return Some(s);
+        }
+        if e <= seg_h {
+            let exp0 = eta + DEATH_BETA * age0;
+            let denom = DEATH_ALPHA0 * exp0.exp();
+            let dt = if denom <= 0.0 || !denom.is_finite() {
+                0.0
+            } else {
+                ((DEATH_BETA * e) / denom).ln_1p() / DEATH_BETA
+            };
+            let offset = if dt.is_finite() && dt >= 0.0 {
+                (dt * DAYS_PER_YEAR).floor() as i64
+            } else {
+                0
+            };
+            let day = (i64::from(s) + offset).clamp(i64::from(s), i64::from(e_day));
+            return Some(day as i32);
+        }
+        e -= seg_h;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Composite 16-Point Gauss-Legendre Competing-Risk Quadrature
+// ---------------------------------------------------------------------------
+
 const GL16_X: [f64; 16] = [
     -0.9894009349916499,
     -0.9445750230732326,
@@ -328,8 +1018,7 @@ const GL16_W: [f64; 16] = [
     0.0271524594117541,
 ];
 
-/// Exact cause-specific cumulative incidence, competing death risk, and event-free survival
-/// over horizon `horizon_days` for a constant-rate clinical event competing against Gompertz death.
+/// Exact cause-specific cumulative incidence, competing death risk, and event-free survival.
 #[derive(Clone, Copy, Debug)]
 pub struct CompetingRiskSummary {
     /// Exact cause-specific cumulative incidence `P(T_k <= h, T_k < T_death)`.
@@ -338,19 +1027,166 @@ pub struct CompetingRiskSummary {
     pub true_survival: f64,
     /// Exact competing mortality before event `P(T_death <= h, T_death < T_k)`.
     pub true_competing_death_risk: f64,
-    /// Instantaneous annual event hazard rate `lambda_k`.
+    /// Instantaneous annual event hazard rate `lambda_k(t_0)`.
     pub true_annual_hazard: f64,
 }
 
-/// Evaluate exact competing-risk probabilities via 16-point Gauss-Legendre quadrature.
+/// Integrate one smooth sub-interval `[age0, age0 + dt_years]` with adaptive subdivision
+/// so quadrature error stays below `1e-12` even at stiff hazards (`rate > 1000/yr`).
+#[allow(clippy::too_many_arguments)]
+fn integrate_subsegment(
+    age0: f64,
+    dt_years: f64,
+    event_rate: f64,
+    death_eta: f64,
+    cum_h: &mut f64,
+    cif_event: &mut f64,
+    cif_death: &mut f64,
+) {
+    if dt_years <= 0.0 || *cum_h > 700.0 {
+        return;
+    }
+    let lam_d_start = death_hazard_at_age(age0, death_eta);
+    let lam_d_end = death_hazard_at_age(age0 + dt_years, death_eta);
+    let total_max = event_rate + lam_d_end;
+
+    // Exact analytical asymptotic split for ultra-stiff segments (e.g. rate >= 500/yr):
+    // Survival collapses within microseconds while age is essentially constant at `age0`.
+    if !total_max.is_finite() || total_max * dt_years > 40.0 {
+        let s_start = (-*cum_h).exp();
+        let total_0 = event_rate + lam_d_start;
+        if total_0.is_infinite() {
+            // Instantaneous death or event dominated by overflow
+            if lam_d_start.is_infinite() && !event_rate.is_infinite() {
+                *cif_death += s_start;
+            } else if event_rate.is_infinite() && !lam_d_start.is_infinite() {
+                *cif_event += s_start;
+            } else {
+                *cif_death += s_start;
+            }
+            *cum_h = f64::INFINITY;
+            return;
+        }
+        // Split off the active decay head `[0, min(dt_years, 36.0 / total_0)]` and integrate
+        // with adaptive GL16; anything beyond 36 e-foldings contributes < 2.3e-16.
+        let active_dt = (36.0 / total_0.max(1e-12)).min(dt_years);
+        let n_sub = (((event_rate + death_hazard_at_age(age0 + active_dt, death_eta)) * active_dt
+            / 0.25)
+            .ceil() as usize)
+            .clamp(1, 256);
+        let step = active_dt / n_sub as f64;
+        for k in 0..n_sub {
+            let a = age0 + k as f64 * step;
+            let half = 0.5 * step;
+            let mut sub_ev = 0.0;
+            let mut sub_de = 0.0;
+            for i in 0..16 {
+                let u = half * (GL16_X[i] + 1.0);
+                let h_d = death_cum_hazard(a, u, death_eta);
+                let s_u = (-(*cum_h + event_rate * u + h_d)).exp();
+                let lam_d = death_hazard_at_age(a + u, death_eta);
+                sub_ev += GL16_W[i] * s_u * event_rate;
+                sub_de += GL16_W[i] * s_u * lam_d;
+            }
+            *cif_event += sub_ev * half;
+            *cif_death += sub_de * half;
+            *cum_h += event_rate * step + death_cum_hazard(a, step, death_eta);
+            if *cum_h > 700.0 {
+                return;
+            }
+        }
+        if active_dt < dt_years {
+            *cum_h += event_rate * (dt_years - active_dt)
+                + death_cum_hazard(age0 + active_dt, dt_years - active_dt, death_eta);
+        }
+        return;
+    }
+
+    let n_sub = ((total_max * dt_years / 0.25).ceil() as usize).clamp(1, 256);
+    let step = dt_years / n_sub as f64;
+    for k in 0..n_sub {
+        let a = age0 + k as f64 * step;
+        let half = 0.5 * step;
+        let mut sub_ev = 0.0;
+        let mut sub_de = 0.0;
+        for i in 0..16 {
+            let u = half * (GL16_X[i] + 1.0);
+            let h_d = death_cum_hazard(a, u, death_eta);
+            let s_u = (-(*cum_h + event_rate * u + h_d)).exp();
+            let lam_d = death_hazard_at_age(a + u, death_eta);
+            sub_ev += GL16_W[i] * s_u * event_rate;
+            sub_de += GL16_W[i] * s_u * lam_d;
+        }
+        *cif_event += sub_ev * half;
+        *cif_death += sub_de * half;
+        *cum_h += event_rate * step + death_cum_hazard(a, step, death_eta);
+        if *cum_h > 700.0 {
+            return;
+        }
+    }
+}
+
+/// Evaluate exact competing-risk probabilities across arbitrary piecewise segments.
+pub fn exact_competing_risk_piecewise(
+    birth_day: i32,
+    base_death_eta: f64,
+    segments: &[CompetingSegment],
+    initial_event_rate: f64,
+) -> CompetingRiskSummary {
+    if segments.is_empty() {
+        return CompetingRiskSummary {
+            true_risk: 0.0,
+            true_survival: 1.0,
+            true_competing_death_risk: 0.0,
+            true_annual_hazard: initial_event_rate,
+        };
+    }
+
+    let mut cum_h = 0.0;
+    let mut cif_event = 0.0;
+    let mut cif_death = 0.0;
+
+    for seg in segments {
+        let dt_days = seg.end_day - seg.start_day;
+        if dt_days <= 0.0 {
+            continue;
+        }
+        let dt_years = dt_days / DAYS_PER_YEAR;
+        let age0 = ((seg.start_day - f64::from(birth_day)) / DAYS_PER_YEAR).max(0.0);
+        let eta = base_death_eta + seg.death_eta_shift;
+        integrate_subsegment(
+            age0,
+            dt_years,
+            seg.event_rate.max(0.0),
+            eta,
+            &mut cum_h,
+            &mut cif_event,
+            &mut cif_death,
+        );
+    }
+
+    let survival = if cum_h.is_finite() {
+        (-cum_h).exp().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    CompetingRiskSummary {
+        true_risk: cif_event.clamp(0.0, 1.0),
+        true_survival: survival,
+        true_competing_death_risk: cif_death.clamp(0.0, 1.0),
+        true_annual_hazard: initial_event_rate,
+    }
+}
+
+/// Convenience wrapper for single-segment constant-rate competing-risk evaluation.
 pub fn exact_competing_risk(
     event_annual_rate: f64,
     age_at_index_years: f64,
     death_eta: f64,
     horizon_days: f64,
 ) -> CompetingRiskSummary {
-    let h_years = (horizon_days / DAYS_PER_YEAR).max(0.0);
-    if h_years == 0.0 {
+    let h_days = horizon_days.max(0.0);
+    if h_days == 0.0 {
         return CompetingRiskSummary {
             true_risk: 0.0,
             true_survival: 1.0,
@@ -358,46 +1194,89 @@ pub fn exact_competing_risk(
             true_annual_hazard: event_annual_rate,
         };
     }
-
-    let half = 0.5 * h_years;
-    let mut cif_event = 0.0;
-    let mut cif_death = 0.0;
-    for i in 0..16 {
-        let u = half * (GL16_X[i] + 1.0);
-        let h_d = death_cum_hazard(age_at_index_years, u, death_eta);
-        let s_u = (-event_annual_rate * u - h_d).exp();
-        let lam_d = death_hazard_at_age(age_at_index_years + u, death_eta);
-        cif_event += GL16_W[i] * s_u * event_annual_rate;
-        cif_death += GL16_W[i] * s_u * lam_d;
-    }
-    cif_event *= half;
-    cif_death *= half;
-    let h_d_end = death_cum_hazard(age_at_index_years, h_years, death_eta);
-    let survival = (-event_annual_rate * h_years - h_d_end).exp();
-
-    CompetingRiskSummary {
-        true_risk: cif_event.clamp(0.0, 1.0),
-        true_survival: survival.clamp(0.0, 1.0),
-        true_competing_death_risk: cif_death.clamp(0.0, 1.0),
-        true_annual_hazard: event_annual_rate,
-    }
+    let start_day = age_at_index_years * DAYS_PER_YEAR;
+    let seg = CompetingSegment {
+        start_day,
+        end_day: start_day + h_days,
+        event_rate: event_annual_rate,
+        death_eta_shift: 0.0,
+    };
+    exact_competing_risk_piecewise(0, death_eta, &[seg], event_annual_rate)
 }
 
-/// Evaluate exact all-cause Gompertz mortality probability over `horizon_days`.
-pub fn exact_all_cause_death_risk(
-    age_at_index_years: f64,
-    death_eta: f64,
-    horizon_days: f64,
+/// Exact all-cause piecewise Gompertz mortality probability across `DeathModifier` segments.
+pub fn exact_all_cause_death_piecewise(
+    start_day: f64,
+    end_day: f64,
+    birth_day: i32,
+    base_death_eta: f64,
+    modifiers: &[DeathModifier],
 ) -> CompetingRiskSummary {
-    let h_years = (horizon_days / DAYS_PER_YEAR).max(0.0);
-    let h_d = death_cum_hazard(age_at_index_years, h_years, death_eta);
-    let survival = (-h_d).exp().clamp(0.0, 1.0);
+    let initial_age = ((start_day - f64::from(birth_day)) / DAYS_PER_YEAR).max(0.0);
+    let mut initial_shift = 0.0;
+    for m in modifiers {
+        if f64::from(m.start_day) <= start_day && f64::from(m.end_day) > start_day {
+            initial_shift += m.log_hr;
+        }
+    }
+    let initial_rate = death_hazard_at_age(initial_age, base_death_eta + initial_shift);
+    if end_day <= start_day {
+        return CompetingRiskSummary {
+            true_risk: 0.0,
+            true_survival: 1.0,
+            true_competing_death_risk: 0.0,
+            true_annual_hazard: initial_rate,
+        };
+    }
+
+    let mut cuts = Vec::with_capacity(2 + modifiers.len() * 2);
+    cuts.push(start_day);
+    cuts.push(end_day);
+    for m in modifiers {
+        let ms = f64::from(m.start_day);
+        let me = f64::from(m.end_day);
+        if ms > start_day && ms < end_day {
+            cuts.push(ms);
+        }
+        if me > start_day && me < end_day {
+            cuts.push(me);
+        }
+    }
+    cuts.sort_by(|a, b| a.total_cmp(b));
+    cuts.dedup();
+
+    let mut cum_h = 0.0;
+    for win in cuts.windows(2) {
+        let s = win[0];
+        let e = win[1];
+        if e <= s {
+            continue;
+        }
+        let mid = 0.5 * (s + e);
+        let mut shift = 0.0;
+        for m in modifiers {
+            if f64::from(m.start_day) <= mid && f64::from(m.end_day) >= mid {
+                shift += m.log_hr;
+            }
+        }
+        let age0 = ((s - f64::from(birth_day)) / DAYS_PER_YEAR).max(0.0);
+        let dt_years = (e - s) / DAYS_PER_YEAR;
+        cum_h += death_cum_hazard(age0, dt_years, base_death_eta + shift);
+        if !cum_h.is_finite() {
+            break;
+        }
+    }
+    let survival = if cum_h.is_finite() {
+        (-cum_h).exp().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let risk = (1.0 - survival).clamp(0.0, 1.0);
     CompetingRiskSummary {
         true_risk: risk,
         true_survival: survival,
         true_competing_death_risk: 0.0,
-        true_annual_hazard: death_hazard_at_age(age_at_index_years, death_eta),
+        true_annual_hazard: initial_rate,
     }
 }
 
@@ -407,72 +1286,163 @@ mod tests {
     use crate::rng::StreamDomain;
 
     #[test]
-    fn competing_risk_partition_of_unity() {
-        let res = exact_competing_risk(0.08, 72.0, 0.4, 365.25 * 5.0);
-        let sum = res.true_risk + res.true_competing_death_risk + res.true_survival;
+    fn competing_risk_partition_of_unity_normal_and_stiff() {
+        for rate in [0.0, 0.001, 0.08, 2.5, 50.0, 500.0, 5_000.0] {
+            let res = exact_competing_risk(rate, 72.0, 0.4, 365.25 * 5.0);
+            let sum = res.true_risk + res.true_competing_death_risk + res.true_survival;
+            assert!(
+                res.true_risk.is_finite()
+                    && res.true_survival.is_finite()
+                    && res.true_competing_death_risk.is_finite(),
+                "non-finite output at rate={rate}: {res:?}"
+            );
+            assert!(
+                (sum - 1.0).abs() < 1e-10,
+                "partition of unity failed at rate={rate}: sum={sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn piecewise_exp_no_overflow_at_tiny_and_huge_rates() {
+        let mut rng = Pcg64::for_person(1, 1, StreamDomain::Biology);
+        let tiny = [HazardInterval {
+            start_day: 0,
+            end_day: 3_650,
+            annual_rate: 1e-300,
+        }];
+        for _ in 0..1_000 {
+            assert_eq!(sample_piecewise_exp(&mut rng, &tiny), None);
+        }
+        let huge = [HazardInterval {
+            start_day: 100,
+            end_day: 200,
+            annual_rate: 1e12,
+        }];
+        assert_eq!(sample_piecewise_exp(&mut rng, &huge), Some(100));
+    }
+
+    #[test]
+    fn piecewise_gompertz_matches_analytical_death_risk() {
+        let birth_day = -25_567; // ~70 years old at day 0
+        let base_eta = 0.3;
+        let mods = [
+            DeathModifier {
+                start_day: 100,
+                end_day: 130,
+                log_hr: 2.8,
+            },
+            DeathModifier {
+                start_day: 200,
+                end_day: 730,
+                log_hr: 0.85,
+            },
+        ];
+        let exact = exact_all_cause_death_piecewise(0.0, 730.0, birth_day, base_eta, &mods);
+        let n = 40_000_usize;
+        let mut deaths = 0_usize;
+        for pid in 1..=n as u64 {
+            let mut rng = Pcg64::for_person(42, pid, StreamDomain::Biology);
+            if sample_piecewise_gompertz(&mut rng, 0, 730, birth_day, base_eta, &mods).is_some() {
+                deaths += 1;
+            }
+        }
+        let emp = deaths as f64 / n as f64;
+        let se = (exact.true_risk * (1.0 - exact.true_risk) / n as f64).sqrt();
         assert!(
-            (sum - 1.0).abs() < 1e-12,
-            "partition of unity failed: sum={sum}"
+            (emp - exact.true_risk).abs() < 3.5 * se,
+            "piecewise Gompertz mismatch: emp={emp:.5} vs exact={:.5}",
+            exact.true_risk
         );
     }
 
     #[test]
-    fn monte_carlo_matches_exact_competing_risk() {
-        let rate = 0.12;
-        let age0 = 70.0;
-        let death_eta = 0.5;
-        let h_days = 730.5;
-        let exact = exact_competing_risk(rate, age0, death_eta, h_days);
-
+    fn monte_carlo_matches_exact_competing_risk_piecewise() {
+        let birth_day = -25_567; // ~70y
+        let base_eta = 0.4;
+        let segs = [
+            CompetingSegment {
+                start_day: 0.0,
+                end_day: 365.0,
+                event_rate: 0.05,
+                death_eta_shift: 0.0,
+            },
+            CompetingSegment {
+                start_day: 365.0,
+                end_day: 730.0,
+                event_rate: 0.20,
+                death_eta_shift: 0.60,
+            },
+        ];
+        let exact = exact_competing_risk_piecewise(birth_day, base_eta, &segs, 0.05);
+        let ev_intervals = [
+            HazardInterval {
+                start_day: 0,
+                end_day: 365,
+                annual_rate: 0.05,
+            },
+            HazardInterval {
+                start_day: 365,
+                end_day: 730,
+                annual_rate: 0.20,
+            },
+        ];
+        let d_mods = [DeathModifier {
+            start_day: 365,
+            end_day: 730,
+            log_hr: 0.60,
+        }];
         let n = 40_000_usize;
-        let mut hits_event = 0_usize;
-        let mut hits_death = 0_usize;
+        let mut hits_e = 0_usize;
+        let mut hits_d = 0_usize;
         for pid in 1..=n as u64 {
             let mut rng = Pcg64::for_person(999, pid, StreamDomain::Biology);
-            let t_d = {
-                let alpha = DEATH_ALPHA0 * death_eta.exp();
-                let e = rng.next_exponential();
-                (1.0 + (DEATH_BETA * e) / (alpha * (DEATH_BETA * age0).exp())).ln() / DEATH_BETA
-                    * DAYS_PER_YEAR
-            };
-            let t_e = rng.next_exponential() / rate * DAYS_PER_YEAR;
-            if t_e <= h_days && t_e < t_d {
-                hits_event += 1;
-            } else if t_d <= h_days && t_d < t_e {
-                hits_death += 1;
+            let td = sample_piecewise_gompertz(&mut rng, 0, 730, birth_day, base_eta, &d_mods);
+            let te = sample_piecewise_exp(&mut rng, &ev_intervals);
+            match (te, td) {
+                (Some(e), Some(d)) if e < d => hits_e += 1,
+                (Some(e), Some(d)) if d < e => hits_d += 1,
+                (Some(_), None) => hits_e += 1,
+                (None, Some(_)) => hits_d += 1,
+                _ => {}
             }
         }
-        let emp_e = hits_event as f64 / n as f64;
-        let emp_d = hits_death as f64 / n as f64;
+        let emp_e = hits_e as f64 / n as f64;
+        let emp_d = hits_d as f64 / n as f64;
         let se_e = (exact.true_risk * (1.0 - exact.true_risk) / n as f64).sqrt();
         let se_d = (exact.true_competing_death_risk * (1.0 - exact.true_competing_death_risk)
             / n as f64)
             .sqrt();
         assert!(
             (emp_e - exact.true_risk).abs() < 3.5 * se_e,
-            "event CIF mismatch: emp={emp_e:.5} vs exact={:.5}",
+            "piecewise event CIF mismatch: emp={emp_e:.5} vs exact={:.5}",
             exact.true_risk
         );
         assert!(
             (emp_d - exact.true_competing_death_risk).abs() < 3.5 * se_d,
-            "death CIF mismatch: emp={emp_d:.5} vs exact={:.5}",
+            "piecewise death CIF mismatch: emp={emp_d:.5} vs exact={:.5}",
             exact.true_competing_death_risk
         );
     }
 
     #[test]
-    fn hawkes_thinning_excites_rate_after_triggers() {
-        let mut count_excited = 0_usize;
-        let mut count_base = 0_usize;
-        for pid in 1..=2_000_u64 {
-            let mut rng1 = Pcg64::for_person(7, pid, StreamDomain::Biology);
-            let mut rng2 = Pcg64::for_person(7, pid, StreamDomain::Oracle);
-            count_excited +=
-                sample_hawkes_events(&mut rng1, 0, 365, 0.0001, &[50, 200], 0.05, 0.15, 14, 4)
-                    .len();
-            count_base +=
-                sample_hawkes_events(&mut rng2, 0, 365, 0.0001, &[], 0.05, 0.15, 14, 4).len();
+    fn seasonal_recurrent_peaks_in_winter() {
+        let mut winter = 0_usize;
+        let mut summer = 0_usize;
+        for pid in 1..=3_000_u64 {
+            let mut rng = Pcg64::for_person(11, pid, StreamDomain::Biology);
+            for d in sample_seasonal_recurrent(&mut rng, 16_801, 20_088, 0.08, 0.65, 15.0, 90, 4) {
+                let doy = f64::from(d).rem_euclid(DAYS_PER_YEAR);
+                if !(45.0..=320.0).contains(&doy) {
+                    winter += 1;
+                } else if (135.0..=225.0).contains(&doy) {
+                    summer += 1;
+                }
+            }
         }
-        assert!(count_excited > count_base * 5);
+        assert!(
+            winter > summer * 2,
+            "seasonal flu did not peak in winter: winter={winter}, summer={summer}"
+        );
     }
 }

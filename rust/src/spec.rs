@@ -1,8 +1,14 @@
 //! Canonical `SimulationSpec` schema shared between Python and Rust.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::parse_iso_date;
+
 pub const SPEC_SCHEMA_VERSION: u32 = 1;
+pub const MAX_POPULATION_N: usize = 100_000_000;
+pub const MAX_CHUNK_SIZE: usize = 10_000_000;
 
 fn default_cdm_version() -> String {
     "5.4".to_string()
@@ -108,68 +114,159 @@ impl SimulationSpec {
                 self.cdm_version
             ));
         }
-        if self.chunk_size == 0 {
-            return Err("chunk_size must be >= 1".to_string());
+        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
+            return Err(format!(
+                "chunk_size must be in 1..={MAX_CHUNK_SIZE}, got {}",
+                self.chunk_size
+            ));
         }
-        if self.population.n == 0 {
-            return Err("population.n must be >= 1".to_string());
+        if self.population.n == 0 || self.population.n > MAX_POPULATION_N {
+            return Err(format!(
+                "population.n must be in 1..={MAX_POPULATION_N}, got {}",
+                self.population.n
+            ));
         }
-        if self.population.calendar_start >= self.population.calendar_end {
+        let cal_start = parse_iso_date(&self.population.calendar_start)?;
+        let cal_end = parse_iso_date(&self.population.calendar_end)?;
+        if cal_start >= cal_end {
             return Err(format!(
                 "population.calendar_start ({}) must precede calendar_end ({})",
                 self.population.calendar_start, self.population.calendar_end
             ));
         }
-        if !(0.0..=1.0).contains(&self.population.female_fraction) {
-            return Err("population.female_fraction must be in [0.0, 1.0]".to_string());
+        if !matches!(
+            self.population.age_dist.as_str(),
+            "general_adult" | "us_adult" | "eu_gp" | "elderly_medicare" | "all_ages"
+        ) {
+            return Err(format!(
+                "unknown population.age_dist '{}'",
+                self.population.age_dist
+            ));
         }
-        if self.population.deprivation_std < 0.0 {
-            return Err("population.deprivation_std must be >= 0.0".to_string());
+        if !self.population.female_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.population.female_fraction)
+        {
+            return Err("population.female_fraction must be finite and in [0.0, 1.0]".to_string());
         }
-        if self.clinical.unmeasured_confounding < 0.0 {
-            return Err("clinical.unmeasured_confounding must be >= 0.0".to_string());
+        if !self.population.deprivation_std.is_finite() || self.population.deprivation_std < 0.0 {
+            return Err("population.deprivation_std must be finite and >= 0.0".to_string());
         }
+        if !self.population.age_shift_years.is_finite() {
+            return Err("population.age_shift_years must be finite".to_string());
+        }
+        if self.clinical.model != "general_population" {
+            return Err(format!(
+                "unknown clinical.model '{}'; expected 'general_population'",
+                self.clinical.model
+            ));
+        }
+        if !self.clinical.unmeasured_confounding.is_finite()
+            || self.clinical.unmeasured_confounding < 0.0
+        {
+            return Err("clinical.unmeasured_confounding must be finite and >= 0.0".to_string());
+        }
+        let mut seen_pathways: HashSet<&str> = HashSet::new();
         for ov in &self.clinical.overrides {
-            if ov.prevalence_multiplier <= 0.0 {
+            if !matches!(
+                ov.pathway.as_str(),
+                "cardiometabolic_renal"
+                    | "afib_stroke"
+                    | "oa_nsaid_gibleed"
+                    | "depression_mental_health"
+                    | "respiratory_infection"
+                    | "aging_dementia"
+            ) {
+                return Err(format!("unknown clinical override pathway '{}'", ov.pathway));
+            }
+            if !seen_pathways.insert(ov.pathway.as_str()) {
                 return Err(format!(
-                    "override '{}': prevalence_multiplier must be > 0.0",
+                    "duplicate clinical override for pathway '{}'",
                     ov.pathway
                 ));
             }
+            if !ov.prevalence_multiplier.is_finite() || ov.prevalence_multiplier <= 0.0 {
+                return Err(format!(
+                    "override '{}': prevalence_multiplier must be finite and > 0.0",
+                    ov.pathway
+                ));
+            }
+            if let Some(hr) = ov.true_log_hr {
+                if !hr.is_finite() {
+                    return Err(format!(
+                        "override '{}': true_log_hr must be finite",
+                        ov.pathway
+                    ));
+                }
+            }
+            if let Some(cs) = ov.confounding_strength {
+                if !cs.is_finite() || cs < 0.0 {
+                    return Err(format!(
+                        "override '{}': confounding_strength must be finite and >= 0.0",
+                        ov.pathway
+                    ));
+                }
+            }
+        }
+        if self.site.name.trim().is_empty() {
+            return Err("site.name must be non-empty".to_string());
         }
         if self.site.cdm_source_name.trim().is_empty() {
             return Err("site.cdm_source_name must be non-empty".to_string());
         }
-        if self.site.median_obs_years <= 0.0 {
-            return Err("site.median_obs_years must be > 0.0".to_string());
+        if !matches!(
+            self.site.observation_mode.as_str(),
+            "registration" | "enrollment" | "open_world_encounter" | "linked_registry"
+        ) {
+            return Err(format!(
+                "unknown site.observation_mode '{}'",
+                self.site.observation_mode
+            ));
         }
-        if !(0.0..=1.0).contains(&self.site.lab_value_completeness) {
-            return Err("site.lab_value_completeness must be in [0.0, 1.0]".to_string());
+        if !self.site.median_obs_years.is_finite() || self.site.median_obs_years <= 0.0 {
+            return Err("site.median_obs_years must be finite and > 0.0".to_string());
         }
-        if !(0.0..=1.0).contains(&self.site.inpatient_death_capture)
+        if !self.site.lab_value_completeness.is_finite()
+            || !(0.0..=1.0).contains(&self.site.lab_value_completeness)
+        {
+            return Err("site.lab_value_completeness must be finite and in [0.0, 1.0]".to_string());
+        }
+        if !self.site.inpatient_death_capture.is_finite()
+            || !self.site.outpatient_death_capture.is_finite()
+            || !(0.0..=1.0).contains(&self.site.inpatient_death_capture)
             || !(0.0..=1.0).contains(&self.site.outpatient_death_capture)
         {
-            return Err("site death capture probabilities must be in [0.0, 1.0]".to_string());
+            return Err("site death capture probabilities must be finite and in [0.0, 1.0]".to_string());
         }
-        if self.site.baseline_hazard_multiplier <= 0.0 {
-            return Err("site.baseline_hazard_multiplier must be > 0.0".to_string());
+        if !self.site.discharge_coding_lag_days.is_finite()
+            || self.site.discharge_coding_lag_days < 0.0
+        {
+            return Err("site.discharge_coding_lag_days must be finite and >= 0.0".to_string());
         }
-        if !(0.0..=1.0).contains(&self.site.quirks.day0_outcome_leakage_prob) {
-            return Err("site.quirks.day0_outcome_leakage_prob must be in [0.0, 1.0]".to_string());
+        if !self.site.ltfu_frailty_slope.is_finite() {
+            return Err("site.ltfu_frailty_slope must be finite".to_string());
+        }
+        if !self.site.baseline_hazard_multiplier.is_finite()
+            || self.site.baseline_hazard_multiplier <= 0.0
+        {
+            return Err("site.baseline_hazard_multiplier must be finite and > 0.0".to_string());
+        }
+        if !self.site.quirks.day0_outcome_leakage_prob.is_finite()
+            || !(0.0..=1.0).contains(&self.site.quirks.day0_outcome_leakage_prob)
+        {
+            return Err(
+                "site.quirks.day0_outcome_leakage_prob must be finite and in [0.0, 1.0]".to_string(),
+            );
         }
         match self.vocab.tier.as_str() {
             "core" => {}
-            "athena" | "eunomia" => {
+            "athena" => {
                 if self.vocab.path.as_deref().unwrap_or("").trim().is_empty() {
-                    return Err(format!(
-                        "vocab.tier '{}' requires a non-empty vocab.path",
-                        self.vocab.tier
-                    ));
+                    return Err("vocab.tier 'athena' requires a non-empty vocab.path".to_string());
                 }
             }
             other => {
                 return Err(format!(
-                    "unknown vocab.tier '{other}'; expected 'core', 'athena', or 'eunomia'"
+                    "unknown vocab.tier '{other}'; expected 'core' or 'athena'"
                 ));
             }
         }

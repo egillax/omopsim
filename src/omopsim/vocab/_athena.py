@@ -40,9 +40,9 @@ _OPTIONAL_ATHENA_TABLES: tuple[str, ...] = (
 PATHWAY_ANCHOR_CONDITIONS: tuple[int, ...] = (
     320128,  # Essential hypertension
     201826,  # Type 2 diabetes mellitus
-    200687,  # Diabetic nephropathy
-    443732,  # Diabetic retinopathy
-    443730,  # Diabetic neuropathy
+    443731,  # Renal disorder due to type 2 diabetes mellitus
+    4226121,  # Retinopathy due to type 2 diabetes mellitus
+    37016354,  # Neuropathy due to type 2 diabetes mellitus
     432867,  # Hyperlipidemia
     46271022,  # Chronic kidney disease
     317576,  # Coronary arteriosclerosis
@@ -57,6 +57,7 @@ PATHWAY_ANCHOR_CONDITIONS: tuple[int, ...] = (
     4152280,  # Major depressive disorder
     442077,  # Anxiety disorder
     436962,  # Insomnia
+    31967,  # Nausea
     255573,  # COPD
     317009,  # Asthma
     4266367,  # Influenza
@@ -70,31 +71,31 @@ PATHWAY_ANCHOR_CONDITIONS: tuple[int, ...] = (
 )
 
 _NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
-    139099,
-    133834,
-    374375,
-    28060,
-    81151,
-    377889,
-    140214,
-    257012,
-    134736,
-    380094,
-    194133,
-    260139,
-    40481087,
-    137829,
-    140673,
-    434613,
-    318800,
-    75860,
-    378253,
-    436676,
-    81902,
-    373478,
-    380731,
-    135333,
-    138384,
+    139099,  # Ingrowing nail
+    40568467,  # Seborrheic keratosis
+    374375,  # Impacted cerumen
+    81151,  # Sprain of ankle
+    373478,  # Presbyopia
+    134438,  # Contact dermatitis
+    257007,  # Allergic rhinitis
+    4002650,  # Plantar fasciitis
+    81878,  # Benign paroxysmal positional vertigo
+    194133,  # Low back pain
+    260139,  # Acute bronchitis
+    380094,  # Carpal tunnel syndrome
+    140673,  # Hypothyroidism
+    436070,  # Vitamin D deficiency
+    318800,  # Gastroesophageal reflux disease
+    75860,  # Constipation
+    376382,  # Tension-type headache
+    318736,  # Migraine
+    81902,  # Urinary tract infectious disease
+    379019,  # Conjunctivitis
+    372328,  # Otitis media
+    133141,  # Tinea pedis
+    139900,  # Urticaria
+    440358,  # Lipoma
+    195562,  # Hemorrhoids
 )
 
 LEAF_INDEX_FILENAME: str = "_omopsim_leaf_index.parquet"
@@ -121,9 +122,13 @@ def _find_athena_csvs(source_dir: Path) -> dict[str, Path]:
     """Locate Athena vocabulary CSV files case-insensitively inside ``source_dir``."""
     found: dict[str, Path] = {}
     all_names = set(_REQUIRED_ATHENA_TABLES) | set(_OPTIONAL_ATHENA_TABLES)
-    for item in source_dir.rglob("*.csv"):
+    for item in sorted(source_dir.rglob("*.csv")):
         stem = item.stem.lower()
-        if stem in all_names and stem not in found:
+        if stem in all_names:
+            if stem in found:
+                raise VocabularyError(
+                    f"Duplicate Athena CSV for table '{stem}': {found[stem]} and {item}"
+                )
             found[stem] = item
     missing = [t for t in _REQUIRED_ATHENA_TABLES if t not in found]
     if missing:
@@ -172,6 +177,12 @@ def compile_athena(
     Returns:
         ``CompiledAthenaSummary`` with row counts and output path.
     """
+    if max_leaves_per_anchor < 1:
+        raise VocabularyError(f"max_leaves_per_anchor must be >= 1, got {max_leaves_per_anchor}")
+    if max_background_concepts < 1:
+        raise VocabularyError(
+            f"max_background_concepts must be >= 1, got {max_background_concepts}"
+        )
     src_path = Path(source)
     dst_dir = Path(out_dir)
     if not src_path.exists():
@@ -188,12 +199,18 @@ def compile_athena(
             extract_dir = Path(tmp) / "extracted"
             extract_dir.mkdir(parents=True, exist_ok=True)
             needed = {f"{t}.csv" for t in (_REQUIRED_ATHENA_TABLES + _OPTIONAL_ATHENA_TABLES)}
+            seen_bases: set[str] = set()
             with zipfile.ZipFile(src_path) as zf:
                 for member in zf.infolist():
                     if member.is_dir():
                         continue
                     base = Path(member.filename).name.lower()
                     if base in needed:
+                        if base in seen_bases:
+                            raise VocabularyError(
+                                f"Duplicate Athena CSV '{base}' inside archive {src_path}"
+                            )
+                        seen_bases.add(base)
                         target_file = extract_dir / base
                         with zf.open(member) as src_f, target_file.open("wb") as dst_f:
                             while chunk := src_f.read(1 << 20):
@@ -497,8 +514,8 @@ def _compile_csvs_with_duckdb(
 
         # Build compact Rust scattering indices directly from the compiled Parquet tables
         anchors_sql = ", ".join(str(c) for c in PATHWAY_ANCHOR_CONDITIONS)
-        excluded_bg_sql = ", ".join(
-            str(c) for c in (*PATHWAY_ANCHOR_CONDITIONS, *_NEGATIVE_CONTROL_IDS, 441840)
+        excluded_roots_sql = ", ".join(
+            str(c) for c in (*PATHWAY_ANCHOR_CONDITIONS, *_NEGATIVE_CONTROL_IDS)
         )
         leaf_out = dst_dir / LEAF_INDEX_FILENAME
         con.execute(
@@ -570,6 +587,9 @@ def _compile_csvs_with_duckdb(
         )
 
         bg_out = dst_dir / BACKGROUND_CLOUD_FILENAME
+        # Exclude ALL descendants of pathway anchors & negative controls plus sex-/pregnancy-
+        # /neonatal-specific terms so random background codes never contaminate target outcomes,
+        # negative controls, or DQD plausibleGender checks.
         con.execute(
             f"""
             COPY (
@@ -585,6 +605,13 @@ def _compile_csvs_with_duckdb(
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD10CM'
                     GROUP BY cr.concept_id_2
+                ),
+                excluded_descendants AS (
+                    SELECT DISTINCT descendant_concept_id AS cid
+                    FROM read_parquet({_sql_path(ca_out)})
+                    WHERE ancestor_concept_id IN ({excluded_roots_sql})
+                    UNION
+                    SELECT UNNEST([{excluded_roots_sql}, 441840])::INTEGER AS cid
                 )
                 SELECT
                     c.concept_id::INTEGER AS concept_id,
@@ -592,11 +619,20 @@ def _compile_csvs_with_duckdb(
                     COALESCE(i10.icd10_code, '')::VARCHAR AS icd10_code
                 FROM read_parquet({_sql_path(c_out)}) c
                 LEFT JOIN src_icd10 i10 ON i10.target_id = c.concept_id
+                LEFT JOIN excluded_descendants ex ON ex.cid = c.concept_id
                 WHERE c.standard_concept = 'S'
                   AND c.domain_id = 'Condition'
                   AND c.vocabulary_id = 'SNOMED'
                   AND c.invalid_reason IS NULL
-                  AND c.concept_id NOT IN ({excluded_bg_sql})
+                  AND ex.cid IS NULL
+                  AND NOT regexp_matches(
+                      lower(c.concept_name),
+                      '(pregnan|obstetric|maternal|puerper|postpartum|antenatal|perinatal|'
+                      || 'neonat|fetal|fetus|placenta|uterus|uterine|ovary|ovarian|cervix|'
+                      || 'cervical|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|'
+                      || 'prostat|testis|testic|scrot|penis|penile|epididym|spermat|gyneco|'
+                      || 'ectopic|miscarriage|abortion|gestational|labor|delivery|cesarean)'
+                  )
                 ORDER BY c.concept_id
                 LIMIT {int(max_background_concepts)}
             ) TO {_sql_path(bg_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
