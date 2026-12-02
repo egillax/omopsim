@@ -50,6 +50,7 @@ pub const COND_GIBLEED: i32 = 192671;
 pub const COND_DEPRESSION: i32 = 4152280;
 pub const COND_ANXIETY: i32 = 442077;
 pub const COND_INSOMNIA: i32 = 436962;
+pub const COND_NAUSEA: i32 = 31967;
 pub const COND_COPD: i32 = 255573;
 pub const COND_ASTHMA: i32 = 317009;
 pub const COND_INFLUENZA: i32 = 4266367;
@@ -334,8 +335,8 @@ pub fn simulate_latent_person(
     let mut u = [0.0; 5];
     for i in 0..5 {
         let mut s = mu[i];
-        for j in 0..=i {
-            s += COPULA_CHOLESKY[i][j] * eps[j];
+        for (j, &e) in eps.iter().enumerate().take(i + 1) {
+            s += COPULA_CHOLESKY[i][j] * e;
         }
         u[i] = s;
     }
@@ -657,7 +658,8 @@ pub fn simulate_latent_person(
     // -----------------------------------------------------------------------
     let (dep_mult, _, _) = pathway_override(spec, "depression_mental_health");
     let dep_rate = 0.032 * dep_mult * (0.80 * u[2] + 0.25 * female_f).exp();
-    if let Some(d) = sample_exp_event(rng, dep_rate, lookback_start, bio_end) {
+    let dep_day = sample_exp_event(rng, dep_rate, lookback_start, bio_end);
+    if let Some(d) = dep_day {
         add_cond("depression_mental_health", COND_DEPRESSION, d, true, EventSeverity::ChronicOutpatient, false);
         let ad = match rng.next_u64() % 4 {
             0 => DRUG_SERTRALINE,
@@ -666,16 +668,22 @@ pub fn simulate_latent_person(
             _ => DRUG_VENLAFAXINE,
         };
         let dur = (90.0 + rng.next_exponential() * 365.0).min(1_825.0) as i32;
+        let ad_start = (d + 3).min(bio_end);
         treatments.push(LatentTreatment {
             pathway: "depression_mental_health",
             drug_concept_id: ad.0,
             ingredient_concept_id: ad.1,
-            start_day: (d + 3).min(bio_end),
-            stop_day: (d + 3 + dur).min(bio_end),
+            start_day: ad_start,
+            stop_day: (ad_start + dur).min(bio_end),
             days_supply: 30,
             true_propensity: 0.75,
             true_log_hr: 0.0,
         });
+        // Antidepressant-associated nausea (enables Reps 2021 3-year LTFU nausea study)
+        let nausea_rate = 0.085 * (0.25 * female_f + 0.25 * u[2] + 0.20 * u[4]).exp();
+        if let Some(nd) = sample_exp_event(rng, nausea_rate, ad_start + 1, bio_end) {
+            add_cond("depression_mental_health", COND_NAUSEA, nd, false, EventSeverity::AcuteOutpatient, false);
+        }
     }
     if let Some(d) = sample_exp_event(rng, 0.028 * dep_mult * (0.75 * u[2]).exp(), lookback_start, bio_end) {
         add_cond("depression_mental_health", COND_ANXIETY, d, true, EventSeverity::ChronicOutpatient, false);

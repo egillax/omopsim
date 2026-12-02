@@ -378,6 +378,13 @@ _CONDITIONS: tuple[_ConditionEntry, ...] = (
         (35207512, "G47.00", "Insomnia, unspecified"),
         (44821077, "780.52", "Insomnia, unspecified"),
     ),
+    _ConditionEntry(
+        31967,
+        "Nausea",
+        (),
+        (35209536, "R11.0", "Nausea"),
+        (44824584, "787.02", "Nausea alone"),
+    ),
     # Respiratory & infection
     _ConditionEntry(
         255573,
@@ -878,7 +885,7 @@ _UNITS: tuple[tuple[int, str, str], ...] = (
     (9531, "kg/m2", "kilogram per square meter"),
     (8876, "mm[Hg]", "millimeter mercury column"),
     (8554, "%", "percent"),
-    (9117, "mL/min/{1.73_m2}", "milliliter per minute per 1.73 square meter"),
+    (8795, "mL/min/{1.73_m2}", "milliliter per minute per 1.73 square meter"),
     (8840, "mg/dL", "milligram per deciliter"),
     (8713, "g/dL", "gram per deciliter"),
     (8751, "mg/L", "milligram per liter"),
@@ -895,7 +902,7 @@ _LABS: tuple[_LabEntry, ...] = (
     _LabEntry(3012888, "8462-4", "Diastolic blood pressure", 8876, 60.0, 80.0),
     _LabEntry(3004410, "4548-4", "Hemoglobin A1c/Hemoglobin.total in Blood", 8554, 4.0, 5.6),
     _LabEntry(
-        3049187, "62238-1", "Glomerular filtration rate/1.73 sq M.predicted", 9117, 60.0, 120.0
+        3049187, "62238-1", "Glomerular filtration rate/1.73 sq M.predicted", 8795, 60.0, 120.0
     ),
     _LabEntry(3016723, "2160-0", "Creatinine [Mass/volume] in Serum or Plasma", 8840, 0.6, 1.2),
     _LabEntry(
@@ -1030,7 +1037,7 @@ _STRUCTURAL_CONCEPTS: tuple[_ConceptRow, ...] = (
         "OMOP4976978",
     ),
     # CDM version & Language
-    _ConceptRow(756265, "OMOP CDM Version 5.4.0", "Metadata", "CDM", "CDM", None, "CDM v5.4.0"),
+    _ConceptRow(756265, "OMOP CDM Version 5.4.0", "Metadata", "CDM", "CDM", "S", "CDM v5.4.0"),
     _ConceptRow(
         4180186, "English language", "Language", "SNOMED", "Qualifier Value", "S", "CORE_LANG_EN"
     ),

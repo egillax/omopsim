@@ -57,6 +57,7 @@ class SimulationRun:
         *,
         cdm_schema: str = "main",
         oracle_schema: str = "oracle",
+        cohort_schema: str | None = "results",
         materialize: bool = True,
         overwrite: bool = True,
     ) -> duckdb.DuckDBPyConnection:
@@ -66,6 +67,7 @@ class SimulationRun:
             path,
             cdm_schema=cdm_schema,
             oracle_schema=oracle_schema,
+            cohort_schema=cohort_schema,
             materialize=materialize,
             overwrite=overwrite,
         )
