@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "omopsim"
 version = "0.1.0"
-description = "Fast, deterministic multi-modality synthetic OMOP CDM v5.4 generator with analytical oracle"
+description = "Fast, deterministic multi-modality synthetic OMOP CDM v5.4 / v5.5 generator with analytical oracle"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
@@ -57,6 +57,7 @@ manifest-path = "rust/Cargo.toml"
 python-source = "src"
 module-name = "omopsim._native"
 features = ["extension-module"]
+include = [{ path = "src/omopsim/vocab/_core/*.parquet", format = ["sdist", "wheel"] }]
 exclude = ["src/omopsim/_native*.so", "src/omopsim/_native*.pyd"]
 
 [tool.ty.environment]

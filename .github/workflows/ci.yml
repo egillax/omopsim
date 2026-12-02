@@ -14,18 +14,35 @@ concurrency:
 
 jobs:
   checks:
-    name: Lint, types, layers, Rust tests
+    name: Lint, types, layers, Rust clippy & tests, wheel check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --python 3.11
       - run: uv run --no-sync ruff check
       - run: uv run --no-sync ruff format --check
       - run: uv run --no-sync ty check --error-on-warning
       - run: uv run --no-sync lint-imports
+      - run: cargo clippy --manifest-path rust/Cargo.toml --lib -- -D warnings
       - run: cargo test --manifest-path rust/Cargo.toml --lib
+      - name: Verify wheel includes bundled Tier-0 vocabulary
+        run: |
+          uv run --no-sync maturin build --release --out dist_ci
+          uv run --no-sync python -c '
+          import glob, zipfile
+          wheels = glob.glob("dist_ci/*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              for tbl in ("concept", "vocabulary", "concept_ancestor", "pack_content"):
+                  assert f"omopsim/vocab/_core/{tbl}.parquet" in names, f"missing {tbl}"
+          print("Wheel vocab packaging verified:", wheels[0])
+          '
+          rm -rf dist_ci
 
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})

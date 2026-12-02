@@ -67,7 +67,7 @@ Verified directly against `prognos`, `FeatureExtraction`, `Circe`, `DQD v5.4`, a
 2. **`Concepts("condition", ancestors=True)`:**
    - `concept_ancestor` links clinical conditions under `ancestor_concept_id = 441840` (`Clinical finding`) with `min_levels_of_separation > 2`, and every referenced `concept_id` exists in `concept`.
 3. **`Concepts("drug", ancestors=True)`:**
-   - `concept_ancestor` links clinical drugs to both standard RxNorm `Ingredient` (`standard_concept = 'S' AND domain_id = 'Drug' AND concept_class_id = 'Ingredient'`) and `ATC` group rows (`vocabulary_id = 'ATC' AND LENGTH(concept_code) IN (1, 3, 4, 5)`).
+   - `concept_ancestor` links clinical drugs to standard RxNorm `Ingredient` (`standard_concept = 'S' AND domain_id = 'Drug' AND concept_class_id = 'Ingredient'`) in Tier-0 `Vocab.core()`, and additionally to WHO `ATC` classification ancestors when compiled via Tier-1 `Vocab.athena()`.
 4. **`RiskScore("dcsi")`:**
    - `concept_relationship` contains `relationship_id = 'Maps to'` from `source.vocabulary_id = 'ICD9CM'` (`concept_code LIKE pattern`) to `target.vocabulary_id = 'SNOMED'`.
 5. **`RiskScore("charlson" | "chads2" | "cha2ds2_vasc")` & `ConceptCounts`:**

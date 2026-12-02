@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
@@ -12,6 +14,22 @@ AgeDistribution = Literal["general_adult", "us_adult", "eu_gp", "elderly_medicar
 _VALID_AGE_DISTS: frozenset[str] = frozenset(
     {"general_adult", "us_adult", "eu_gp", "elderly_medicare", "all_ages"}
 )
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_POPULATION_N = 100_000_000
+
+
+def _parse_strict_iso_date(raw: str) -> date:
+    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
+        raise SpecificationError(f"Expected strict YYYY-MM-DD date string, got {raw!r}")
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise SpecificationError(f"Invalid calendar date {raw!r}: {exc}") from exc
+    if not (1900 <= parsed.year <= 2100):
+        raise SpecificationError(
+            f"Calendar date year must be in 1900..=2100, got {parsed.isoformat()}"
+        )
+    return parsed
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,17 +53,14 @@ class Population:
     age_shift_years: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.n < 1:
-            raise SpecificationError(f"Population.n must be >= 1, got {self.n}")
+        if isinstance(self.n, bool) or self.n < 1 or self.n > _MAX_POPULATION_N:
+            raise SpecificationError(
+                f"Population.n must be an integer in 1..={_MAX_POPULATION_N}, got {self.n!r}"
+            )
         if len(self.calendar) != 2:
             raise SpecificationError("Population.calendar must be a (start, end) pair")
-        try:
-            start = date.fromisoformat(self.calendar[0])
-            end = date.fromisoformat(self.calendar[1])
-        except ValueError as exc:
-            raise SpecificationError(
-                f"Population.calendar must use ISO YYYY-MM-DD dates, got {self.calendar!r}"
-            ) from exc
+        start = _parse_strict_iso_date(self.calendar[0])
+        end = _parse_strict_iso_date(self.calendar[1])
         if start >= end:
             raise SpecificationError(
                 f"Population.calendar start ({start}) must precede end ({end})"
@@ -54,13 +69,18 @@ class Population:
             raise SpecificationError(
                 f"Unknown age_dist {self.age_dist!r}; expected one of {sorted(_VALID_AGE_DISTS)}"
             )
-        if not 0.0 <= self.female_fraction <= 1.0:
+        if not math.isfinite(self.female_fraction) or not 0.0 <= self.female_fraction <= 1.0:
             raise SpecificationError(
-                f"Population.female_fraction must be in [0, 1], got {self.female_fraction}"
+                f"Population.female_fraction must be finite and in [0, 1], "
+                f"got {self.female_fraction}"
             )
-        if self.deprivation_std < 0.0:
+        if not math.isfinite(self.deprivation_std) or self.deprivation_std < 0.0:
             raise SpecificationError(
-                f"Population.deprivation_std must be >= 0, got {self.deprivation_std}"
+                f"Population.deprivation_std must be finite and >= 0, got {self.deprivation_std}"
+            )
+        if not math.isfinite(self.age_shift_years):
+            raise SpecificationError(
+                f"Population.age_shift_years must be finite, got {self.age_shift_years}"
             )
 
     def to_spec_dict(self) -> dict[str, Any]:

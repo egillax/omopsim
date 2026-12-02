@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -40,13 +41,17 @@ class PathwayOverride:
             raise SpecificationError(
                 f"Unknown pathway {self.pathway!r}; expected one of {sorted(KNOWN_PATHWAYS)}"
             )
-        if self.prevalence_multiplier <= 0.0:
+        if not math.isfinite(self.prevalence_multiplier) or self.prevalence_multiplier <= 0.0:
             raise SpecificationError(
-                f"prevalence_multiplier must be > 0, got {self.prevalence_multiplier}"
+                f"prevalence_multiplier must be finite and > 0, got {self.prevalence_multiplier}"
             )
-        if self.confounding_strength is not None and self.confounding_strength < 0.0:
+        if self.true_log_hr is not None and not math.isfinite(self.true_log_hr):
+            raise SpecificationError(f"true_log_hr must be finite, got {self.true_log_hr}")
+        if self.confounding_strength is not None and (
+            not math.isfinite(self.confounding_strength) or self.confounding_strength < 0.0
+        ):
             raise SpecificationError(
-                f"confounding_strength must be >= 0, got {self.confounding_strength}"
+                f"confounding_strength must be finite and >= 0, got {self.confounding_strength}"
             )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -85,18 +90,27 @@ class ClinicalModel:
     overrides: tuple[PathwayOverride, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.unmeasured_confounding < 0.0:
+        if self.model != "general_population":
             raise SpecificationError(
-                f"unmeasured_confounding must be >= 0, got {self.unmeasured_confounding}"
+                f"Unknown clinical model {self.model!r}; expected 'general_population'"
             )
-        if self.negative_control_count < 0:
+        if not math.isfinite(self.unmeasured_confounding) or self.unmeasured_confounding < 0.0:
+            raise SpecificationError(
+                f"unmeasured_confounding must be finite and >= 0, got {self.unmeasured_confounding}"
+            )
+        if isinstance(self.negative_control_count, bool) or self.negative_control_count < 0:
             raise SpecificationError(
                 f"negative_control_count must be >= 0, got {self.negative_control_count}"
             )
-        if self.background_cloud_size < 0:
+        if isinstance(self.background_cloud_size, bool) or self.background_cloud_size < 0:
             raise SpecificationError(
                 f"background_cloud_size must be >= 0, got {self.background_cloud_size}"
             )
+        seen: set[str] = set()
+        for ov in self.overrides:
+            if ov.pathway in seen:
+                raise SpecificationError(f"Duplicate PathwayOverride for pathway {ov.pathway!r}")
+            seen.add(ov.pathway)
 
     @classmethod
     def general_population(

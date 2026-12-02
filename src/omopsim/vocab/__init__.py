@@ -1,4 +1,4 @@
-"""3-tier OMOP vocabulary descriptors and compilers (core / Athena / Eunomia)."""
+"""Two-tier OMOP vocabulary descriptors and compilers (bundled core / compiled Athena)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from omopsim.vocab._athena import CompiledAthenaSummary, compile_athena
 
 __all__ = ["CompiledAthenaSummary", "Vocab", "VocabTier", "compile_athena", "core_vocab_dir"]
 
-VocabTier = Literal["core", "athena", "eunomia"]
+VocabTier = Literal["core", "athena"]
 
 _CORE_VOCAB_DIR: Path = Path(__file__).resolve().parent / "_core"
 
@@ -31,8 +31,8 @@ class Vocab:
     """Vocabulary source descriptor for an ``omopsim`` simulation.
 
     Attributes:
-        tier: Vocabulary tier (``"core"``, ``"athena"``, or ``"eunomia"``).
-        path: Local directory or archive path for ``"athena"`` / ``"eunomia"`` tiers.
+        tier: Vocabulary tier (``"core"`` or ``"athena"``).
+        path: Local compiled Parquet cache directory for ``"athena"``.
     """
 
     tier: VocabTier = "core"
@@ -42,12 +42,12 @@ class Vocab:
         if self.tier == "core":
             if self.path is not None:
                 raise SpecificationError("Vocab(tier='core') does not take a custom path")
-        elif self.tier in ("athena", "eunomia"):
+        elif self.tier == "athena":
             if self.path is None or not str(self.path).strip():
-                raise SpecificationError(f"Vocab(tier={self.tier!r}) requires a path")
+                raise SpecificationError("Vocab(tier='athena') requires a path")
         else:
             raise SpecificationError(
-                f"Unknown Vocab tier {self.tier!r}; expected 'core', 'athena', or 'eunomia'"
+                f"Unknown Vocab tier {self.tier!r}; expected 'core' or 'athena'"
             )
 
     @classmethod
@@ -61,13 +61,6 @@ class Vocab:
         if isinstance(path, str) and not path.strip():
             raise SpecificationError("Vocab.athena() requires a non-empty path")
         return cls(tier="athena", path=Path(path))
-
-    @classmethod
-    def eunomia(cls, path: str | Path) -> Vocab:
-        """Use a local ``EUNOMIA_DATA_FOLDER`` directory (compatibility mode)."""
-        if isinstance(path, str) and not path.strip():
-            raise SpecificationError("Vocab.eunomia() requires a non-empty path")
-        return cls(tier="eunomia", path=Path(path))
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``VocabSpec`` dictionary."""

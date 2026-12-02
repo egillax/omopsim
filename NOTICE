@@ -5,7 +5,7 @@ Licensed under the Apache License, Version 2.0.
 
 Third-party terminology and specification notices:
 
-- OMOP Common Data Model v5.4 and OHDSI Structural Vocabularies
+- OMOP Common Data Model v5.4 / v5.5 and OHDSI Structural Vocabularies
   Observational Health Data Sciences and Informatics (https://www.ohdsi.org/),
   licensed under the Apache License, Version 2.0.
 
@@ -20,11 +20,12 @@ Third-party terminology and specification notices:
   Copyright © 1999-2026, Regenstrief Institute, Inc. All rights reserved.
   Available at https://ucum.org/ under the UCUM open license.
 
-- NLM RxNorm Current Prescribable Content, ICD-10-CM, ICD-9-CM, and CVX
+- NLM RxNorm Current Prescribable Content, ICD-10-CM, and ICD-9-CM
   Public domain content sourced from the U.S. National Library of Medicine (NLM),
   National Center for Health Statistics (NCHS), and Centers for Disease Control
   and Prevention (CDC).
 
 omopsim does NOT redistribute copyrighted SNOMED CT, WHO ATC, CPT-4, or MedDRA
-source files. Users who require full Athena vocabularies may supply their own
-legitimately licensed Athena download via `omopsim vocab compile`.
+source files or terminology strings. Users who require full Athena vocabularies
+may supply their own legitimately licensed Athena download via
+`omopsim vocab compile`.

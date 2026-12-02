@@ -17,6 +17,7 @@ use crate::rng::Pcg64;
 
 const LEAF_INDEX_FILE: &str = "_omopsim_leaf_index.parquet";
 const BG_CLOUD_FILE: &str = "_omopsim_background_cloud.parquet";
+const VOCABULARY_FILE: &str = "vocabulary.parquet";
 
 #[derive(Clone, Debug)]
 pub struct LeafTarget {
@@ -38,6 +39,8 @@ pub struct BgTarget {
 /// In-memory scattering index shared read-only across all Rayon worker threads.
 #[derive(Clone, Debug, Default)]
 pub struct VocabIndex {
+    is_external_vocab: bool,
+    vocabulary_version: Option<String>,
     leaves_by_anchor: FxHashMap<i32, Vec<LeafTarget>>,
     background_cloud: Vec<BgTarget>,
 }
@@ -47,22 +50,72 @@ impl VocabIndex {
         Self::default()
     }
 
-    /// Load Tier-1 Athena scattering indices if present in `vocab_dir`.
+    /// Load Tier-1 Athena scattering indices when `vocab_dir` is provided.
+    ///
+    /// Fails explicitly if an external vocabulary directory is missing the required
+    /// compiled index files rather than silently falling back to Tier-0 custom IDs.
     pub fn load_optional(vocab_dir: Option<&Path>) -> Result<Self, String> {
         let Some(dir) = vocab_dir else {
             return Ok(Self::empty());
         };
-        let mut idx = Self::empty();
+        let mut idx = Self {
+            is_external_vocab: true,
+            ..Self::empty()
+        };
 
         let leaf_path = dir.join(LEAF_INDEX_FILE);
-        if leaf_path.is_file() {
-            idx.load_leaves(&leaf_path)?;
+        if !leaf_path.is_file() {
+            return Err(format!(
+                "Missing compiled Athena leaf index {}; run `omopsim vocab compile` first.",
+                leaf_path.display()
+            ));
         }
+        idx.load_leaves(&leaf_path)?;
+
         let bg_path = dir.join(BG_CLOUD_FILE);
-        if bg_path.is_file() {
-            idx.load_background(&bg_path)?;
+        if !bg_path.is_file() {
+            return Err(format!(
+                "Missing compiled Athena background cloud {}; run `omopsim vocab compile` first.",
+                bg_path.display()
+            ));
+        }
+        idx.load_background(&bg_path)?;
+
+        let vocab_path = dir.join(VOCABULARY_FILE);
+        if vocab_path.is_file() {
+            idx.vocabulary_version = Self::read_vocab_version(&vocab_path).ok().flatten();
         }
         Ok(idx)
+    }
+
+    fn read_vocab_version(path: &Path) -> Result<Option<String>, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())?;
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| e.to_string())?;
+            let vids = batch
+                .column_by_name("vocabulary_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let vvers = batch
+                .column_by_name("vocabulary_version")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            if let (Some(vids), Some(vvers)) = (vids, vvers) {
+                for i in 0..batch.num_rows() {
+                    if !vids.is_null(i)
+                        && vids.value(i) == "None"
+                        && !vvers.is_null(i)
+                        && !vvers.value(i).trim().is_empty()
+                    {
+                        let trimmed: String = vvers.value(i).trim().chars().take(20).collect();
+                        return Ok(Some(trimmed));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn load_leaves(&mut self, path: &Path) -> Result<(), String> {
@@ -105,19 +158,29 @@ impl VocabIndex {
                 .ok_or("missing Float64 column weight in leaf index")?;
 
             for i in 0..batch.num_rows() {
-                let w = weights.value(i).max(1e-6);
+                if anchors.is_null(i) || leaves.is_null(i) {
+                    continue;
+                }
+                let raw_w = if weights.is_null(i) { 1.0 } else { weights.value(i) };
+                if !raw_w.is_finite() || raw_w <= 0.0 {
+                    return Err(format!(
+                        "invalid non-finite/non-positive weight {raw_w} in {}",
+                        path.display()
+                    ));
+                }
+                let w = raw_w.max(1e-6);
                 self.leaves_by_anchor
                     .entry(anchors.value(i))
                     .or_default()
                     .push(LeafTarget {
                         concept_id: leaves.value(i),
-                        icd10_id: icd10_ids.value(i),
+                        icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
                         icd10_code: if icd10_codes.is_null(i) {
                             String::new()
                         } else {
                             icd10_codes.value(i).to_string()
                         },
-                        icd9_id: icd9_ids.value(i),
+                        icd9_id: if icd9_ids.is_null(i) { 0 } else { icd9_ids.value(i) },
                         icd9_code: if icd9_codes.is_null(i) {
                             String::new()
                         } else {
@@ -167,9 +230,12 @@ impl VocabIndex {
                 .ok_or("missing Utf8 column icd10_code in background cloud")?;
 
             for i in 0..batch.num_rows() {
+                if cids.is_null(i) {
+                    continue;
+                }
                 self.background_cloud.push(BgTarget {
                     concept_id: cids.value(i),
-                    icd10_id: icd10_ids.value(i),
+                    icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
                     icd10_code: if icd10_codes.is_null(i) {
                         String::new()
                     } else {
@@ -181,19 +247,38 @@ impl VocabIndex {
         Ok(())
     }
 
+    /// Whether an external Tier-1 vocabulary was loaded (disables Tier-0 custom fallback IDs).
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        self.is_external_vocab
+    }
+
+    /// Optional vocabulary version extracted from `vocabulary.parquet` (`<= 20` chars).
+    #[inline]
+    pub fn vocabulary_version(&self) -> Option<&str> {
+        self.vocabulary_version.as_deref()
+    }
+
     /// Number of real Athena background concepts available (0 in Tier-0 core).
     #[inline]
     pub fn background_len(&self) -> usize {
         self.background_cloud.len()
     }
 
+    /// Effective Zipf cloud support size for the active vocabulary.
+    #[inline]
+    pub fn effective_cloud_size(&self, requested: usize, core_max: usize) -> usize {
+        if self.is_external_vocab {
+            requested.min(self.background_cloud.len())
+        } else {
+            requested.min(core_max)
+        }
+    }
+
     /// Resolve a Zipf background slot into a real Athena SNOMED concept + ICD-10-CM mapping.
     #[inline]
     pub fn resolve_background(&self, slot: usize) -> Option<(i32, i32, &str)> {
-        if self.background_cloud.is_empty() {
-            return None;
-        }
-        let target = &self.background_cloud[slot % self.background_cloud.len()];
+        let target = self.background_cloud.get(slot)?;
         let code = if target.icd10_code.is_empty() {
             "ATHENA_BG"
         } else {

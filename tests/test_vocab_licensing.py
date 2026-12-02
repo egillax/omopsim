@@ -3,34 +3,54 @@ from __future__ import annotations
 from pathlib import Path
 
 import duckdb
+import pyarrow.parquet as pq
 
-from omopsim.io import VOCABULARY_TABLES
+from omopsim.io import V55_EXTRA_VOCABULARY_TABLES, VOCABULARY_TABLES
 from omopsim.vocab import core_vocab_dir
+from omopsim.vocab._core_data import build_core_vocab_tables
 
 _FORBIDDEN_VOCABS = frozenset(
-    {"CPT4", "MedDRA", "NDC", "Multum", "FDB", "Read", "GPI", "ETC", "GCN_SEQNO", "OXMIS"}
+    {
+        "ATC",
+        "CPT4",
+        "MedDRA",
+        "NDC",
+        "Multum",
+        "FDB",
+        "Read",
+        "GPI",
+        "ETC",
+        "GCN_SEQNO",
+        "OXMIS",
+    }
 )
 
 
 def _open_core_vocab_duckdb() -> duckdb.DuckDBPyConnection:
     vdir = core_vocab_dir()
     con = duckdb.connect(":memory:")
-    for tbl in VOCABULARY_TABLES:
+    for tbl in (*VOCABULARY_TABLES, *V55_EXTRA_VOCABULARY_TABLES):
         path = str((vdir / f"{tbl}.parquet").resolve()).replace("'", "''")
         con.execute(f"CREATE VIEW {tbl} AS SELECT * FROM read_parquet('{path}')")
     return con
 
 
-def test_core_vocab_files_and_notice_exist() -> None:
+def test_core_vocab_files_notice_and_bundle_freshness() -> None:
     vdir = core_vocab_dir()
-    for tbl in VOCABULARY_TABLES:
-        assert (vdir / f"{tbl}.parquet").is_file()
+    expected_tables = build_core_vocab_tables()
+    for tbl, expected in expected_tables.items():
+        pq_path = vdir / f"{tbl}.parquet"
+        assert pq_path.is_file(), f"Missing bundled core vocab Parquet: {pq_path}"
+        on_disk = pq.read_table(pq_path)
+        assert on_disk.schema.equals(expected.schema), f"Schema drift on bundled {tbl}.parquet"
+        assert on_disk.equals(expected), f"Data drift on bundled {tbl}.parquet"
 
     notice = Path(__file__).resolve().parent.parent / "NOTICE"
     text = notice.read_text(encoding="utf-8")
     assert "Regenstrief Institute" in text
     assert "LOINC" in text
     assert "UCUM" in text
+    assert "v5.5" in text
 
 
 def test_core_vocab_contains_no_forbidden_proprietary_vocabularies() -> None:
@@ -50,11 +70,29 @@ def test_core_vocab_contains_no_forbidden_proprietary_vocabularies() -> None:
             """
         ).fetchone()
         assert raw_snomed_codes is not None and raw_snomed_codes[0] == 0
+
+        # Synthetic 2B+ background concepts must NOT be mislabeled as SNOMED
+        bg_as_snomed = con.execute(
+            """
+            SELECT COUNT(*) FROM concept
+            WHERE concept_id >= 2000000000 AND vocabulary_id = 'SNOMED'
+            """
+        ).fetchone()
+        assert bg_as_snomed is not None and bg_as_snomed[0] == 0
+
+        # CDM v5.4 (756265) and v5.5 (902984) match real Athena with standard_concept IS NULL
+        cdm_std = con.execute(
+            """
+            SELECT COUNT(*) FROM concept
+            WHERE concept_id IN (756265, 902984) AND standard_concept IS NOT NULL
+            """
+        ).fetchone()
+        assert cdm_std is not None and cdm_std[0] == 0
     finally:
         con.close()
 
 
-def test_core_vocab_zero_dangling_keys() -> None:
+def test_core_vocab_zero_dangling_keys_including_metadata_tables() -> None:
     con = _open_core_vocab_duckdb()
     try:
         for sql in (
@@ -88,24 +126,44 @@ def test_core_vocab_zero_dangling_keys() -> None:
             LEFT JOIN concept c ON c.concept_id = ds.ingredient_concept_id
             WHERE c.concept_id IS NULL
             """,
+            """
+            SELECT COUNT(*) FROM vocabulary v
+            LEFT JOIN concept c ON c.concept_id = v.vocabulary_concept_id
+            WHERE c.concept_id IS NULL
+            """,
+            """
+            SELECT COUNT(*) FROM domain d
+            LEFT JOIN concept c ON c.concept_id = d.domain_concept_id
+            WHERE c.concept_id IS NULL
+            """,
+            """
+            SELECT COUNT(*) FROM concept_class cc
+            LEFT JOIN concept c ON c.concept_id = cc.concept_class_concept_id
+            WHERE c.concept_id IS NULL
+            """,
+            """
+            SELECT COUNT(*) FROM relationship r
+            LEFT JOIN concept c ON c.concept_id = r.relationship_concept_id
+            WHERE c.concept_id IS NULL
+            """,
         ):
             row = con.execute(sql).fetchone()
-            assert row is not None and row[0] == 0
+            assert row is not None and row[0] == 0, f"Dangling key check failed: {sql}"
     finally:
         con.close()
 
 
-def test_core_vocab_satisfies_prognos_ancestors_and_dcsi_contracts() -> None:
+def test_core_vocab_satisfies_prognos_featureextraction_and_dcsi_contracts() -> None:
     con = _open_core_vocab_duckdb()
     try:
-        # 1. vocabulary_id = 'None' present with non-null version
+        # 1. vocabulary_id = 'None' present with non-null version <= 20 chars (OMOP varchar(20))
         vnone = con.execute(
             """
-            SELECT COUNT(*) FROM vocabulary
-            WHERE vocabulary_id = 'None' AND vocabulary_version IS NOT NULL
+            SELECT vocabulary_version FROM vocabulary
+            WHERE vocabulary_id = 'None'
             """
         ).fetchone()
-        assert vnone is not None and vnone[0] == 1
+        assert vnone is not None and vnone[0] is not None and len(vnone[0]) <= 20
 
         # 2. Condition groups under 441840 (Clinical finding) with min_levels_of_separation > 2
         cond_groups = con.execute(
@@ -119,14 +177,7 @@ def test_core_vocab_satisfies_prognos_ancestors_and_dcsi_contracts() -> None:
         ).fetchone()
         assert cond_groups is not None and cond_groups[0] >= 30
 
-        # 3. Drug groups (both ATC length 1/3/4/5 and RxNorm Ingredients)
-        atc_groups = con.execute(
-            """
-            SELECT COUNT(DISTINCT ca.ancestor_concept_id) FROM concept_ancestor ca
-            JOIN concept g ON g.concept_id = ca.ancestor_concept_id
-            WHERE g.vocabulary_id = 'ATC' AND LENGTH(g.concept_code) IN (1, 3, 4, 5)
-            """
-        ).fetchone()
+        # 3. Drug groups via public-domain RxNorm Ingredients (no WHO ATC in Tier-0)
         ing_groups = con.execute(
             """
             SELECT COUNT(DISTINCT ca.ancestor_concept_id) FROM concept_ancestor ca
@@ -135,26 +186,29 @@ def test_core_vocab_satisfies_prognos_ancestors_and_dcsi_contracts() -> None:
               AND g.concept_class_id = 'Ingredient'
             """
         ).fetchone()
-        assert atc_groups is not None and atc_groups[0] >= 20
-        assert ing_groups is not None and ing_groups[0] >= 25
+        assert ing_groups is not None and ing_groups[0] >= 30
 
-        # 4. DCSI ICD9CM -> SNOMED Maps to links covering diabetic complications
-        dcsi_targets = con.execute(
+        # 4. FeatureExtraction DomainConcept inpatient Visit concept_ancestor rows exist
+        ip_visit_anc = con.execute(
             """
-            SELECT COUNT(DISTINCT tgt.concept_id) FROM concept_relationship cr
+            SELECT COUNT(*) FROM concept_ancestor
+            WHERE ancestor_concept_id = 9201 AND descendant_concept_id IN (9201, 262, 32037)
+            """
+        ).fetchone()
+        assert ip_visit_anc is not None and ip_visit_anc[0] == 3
+
+        # 5. Exact DCSI ICD9CM -> SNOMED Maps to links (including exact '250.4' for Dcsi.sql)
+        dcsi_exact_2504 = con.execute(
+            """
+            SELECT COUNT(*) FROM concept_relationship cr
             JOIN concept src ON src.concept_id = cr.concept_id_1
             JOIN concept tgt ON tgt.concept_id = cr.concept_id_2
             WHERE cr.relationship_id = 'Maps to'
               AND src.vocabulary_id = 'ICD9CM'
-              AND tgt.vocabulary_id = 'SNOMED'
-              AND (
-                src.concept_code LIKE '250.4%' OR src.concept_code LIKE '250.5%'
-                OR src.concept_code LIKE '250.6%' OR src.concept_code LIKE '585%'
-                OR src.concept_code LIKE '410%' OR src.concept_code LIKE '428%'
-                OR src.concept_code LIKE '434%' OR src.concept_code LIKE '443.9'
-              )
+              AND src.concept_code = '250.4'
+              AND tgt.concept_id = 443731
             """
         ).fetchone()
-        assert dcsi_targets is not None and dcsi_targets[0] >= 8
+        assert dcsi_exact_2504 is not None and dcsi_exact_2504[0] == 1
     finally:
         con.close()

@@ -29,7 +29,7 @@
 - **Rationale:** Mirrors real OHDSI databases and avoids the Synthea trap of brittle per-disease toy modules.
 
 ### ADR-004: Zero-Friction 3-Tier BYOV Vocabulary Architecture
-- **Decision:** Default `Vocab.core()` is bundled inside the wheel (~2–5 MB Parquet) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM/CVX), and clean-room labels + minimal grouping DAG for SNOMED/ATC ancestors. Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
+- **Decision:** Default `Vocab.core()` is bundled inside the wheel (<1 MB Parquet) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM), and clean-room labels + minimal grouping DAG for SNOMED condition/visit ancestors (zero WHO ATC, SNOMED CT, CPT-4, or MedDRA redistribution). Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
 - **Rationale:** Zero network/registration friction out of the box, 100% Apache-2.0 clean, and full compatibility with `prognos`, `FeatureExtraction`, `RiskScore`, `Circe`, `DQD`, and `Achilles`.
 
 ### ADR-005: Deterministic Parallelism & `int32`-Safe Sequential Primary Keys

@@ -171,6 +171,8 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                                STRFTIME(valid_end_date, '%Y%m%d'),
                                COALESCE(invalid_reason, '')
                         FROM read_parquet('{pq_path}')
+                        WHERE concept_id_1 < 2000000000
+                          AND concept_id_2 < 2000000000
                         """
                     ).fetchall()
                     extra_rel = [
@@ -351,12 +353,12 @@ def test_postgresql_ddl_and_streaming_adbc_loader(tmp_path: Path) -> None:
         ]
     )
     ddl = create_table_ddl(schema, "cdm.sample")
-    assert "person_id BIGINT NOT NULL" in ddl
-    assert "gender_concept_id INTEGER NOT NULL" in ddl
-    assert "value_as_number DOUBLE PRECISION" in ddl
-    assert "event_date DATE NOT NULL" in ddl
-    assert "event_datetime TIMESTAMP" in ddl
-    assert "source_value TEXT" in ddl
+    assert '"person_id" BIGINT NOT NULL' in ddl
+    assert '"gender_concept_id" INTEGER NOT NULL' in ddl
+    assert '"value_as_number" DOUBLE PRECISION' in ddl
+    assert '"event_date" DATE NOT NULL' in ddl
+    assert '"event_datetime" TIMESTAMP' in ddl
+    assert '"source_value" TEXT' in ddl
     assert len(index_ddl_statements("cdm", include_vocab=True)) >= 10
 
     # 2. Full streaming ingest through fake ADBC driver
@@ -385,12 +387,16 @@ def test_postgresql_ddl_and_streaming_adbc_loader(tmp_path: Path) -> None:
     assert counts["oracle.oracle_person"] == 80
     assert counts["results.cohort"] == 0
     assert counts["cdm.concept"] > 1_000
-    assert any("CREATE SCHEMA IF NOT EXISTS cdm" in s for s in fake_conn.cursor_obj.statements)
-    assert any("CREATE SCHEMA IF NOT EXISTS results" in s for s in fake_conn.cursor_obj.statements)
-    assert any("CREATE SCHEMA IF NOT EXISTS oracle" in s for s in fake_conn.cursor_obj.statements)
+    assert any('CREATE SCHEMA IF NOT EXISTS "cdm"' in s for s in fake_conn.cursor_obj.statements)
     assert any(
-        "CREATE INDEX IF NOT EXISTS idx_person_id" in s for s in fake_conn.cursor_obj.statements
+        'CREATE SCHEMA IF NOT EXISTS "results"' in s for s in fake_conn.cursor_obj.statements
     )
+    assert any('CREATE SCHEMA IF NOT EXISTS "oracle"' in s for s in fake_conn.cursor_obj.statements)
+    assert any(
+        'CREATE INDEX IF NOT EXISTS "idx_person_id"' in s for s in fake_conn.cursor_obj.statements
+    )
+    # Reserved SQL keyword `offset` in `note_nlp` must be strictly double-quoted
+    assert any('"offset" TEXT' in s for s in fake_conn.cursor_obj.statements)
 
     # 3. Schema collision guard
     with pytest.raises(osim.SpecificationError):
