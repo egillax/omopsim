@@ -62,39 +62,58 @@ def main() -> None:
                 FROM main.death
                 """
             )
-            # Genuine person-level time-at-risk cohort summaries across 6 clinical pathways
+            # Genuine person-level incident time-at-risk cohort summaries (excluding prior
+            # prevalent outcome <= index_date so repeated chronic visit codes are never counted).
             tar_queries = {
                 "T2DM -> Diabetic complications (3y)": """
                     WITH t AS (
                         SELECT person_id, MIN(condition_start_date) AS idx
                         FROM condition_occurrence WHERE condition_concept_id = 201826
                         GROUP BY person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id IN (443731, 4226121, 37016354)
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id IN (443731, 4226121, 37016354)
-                                 AND o.condition_start_date > t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 1095 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 1095 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
                 "AFib -> Ischemic Stroke (2y)": """
                     WITH t AS (
                         SELECT person_id, MIN(condition_start_date) AS idx
                         FROM condition_occurrence WHERE condition_concept_id = 313217
                         GROUP BY person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id = 443454
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id = 443454
-                                 AND o.condition_start_date > t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 730 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 730 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
                 "OA/NSAID -> GI Hemorrhage (1y)": """
                     WITH t AS (
@@ -102,16 +121,25 @@ def main() -> None:
                         FROM drug_era
                         WHERE drug_concept_id IN (1118084, 1124300, 1115008, 1177480)
                         GROUP BY person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id = 192671
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id = 192671
-                                 AND o.condition_start_date > t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 365 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 365 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
                 "Depression/SSRI -> Nausea (1y)": """
                     WITH t AS (
@@ -119,16 +147,25 @@ def main() -> None:
                         FROM drug_era
                         WHERE drug_concept_id IN (739138, 755695, 797617, 743670)
                         GROUP BY person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id = 31967
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id = 31967
-                                 AND o.condition_start_date > t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 365 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 365 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
                 "COVID-19 -> Pneumonia (30d)": """
                     WITH t AS (
@@ -153,16 +190,25 @@ def main() -> None:
                         JOIN observation_period op ON op.person_id = p.person_id
                         WHERE 2016 - p.year_of_birth >= 65
                         GROUP BY p.person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id = 4182210
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id = 4182210
-                                 AND o.condition_start_date > t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 1825 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 1825 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
             }
             for study, sql in tar_queries.items():

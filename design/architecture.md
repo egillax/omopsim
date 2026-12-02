@@ -7,7 +7,7 @@
 - **Zero real patient data** (no PHI, no DUA, no GPU training, zero memorization/privacy risk).
 - **One unified general-population database** queried by standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `CohortGenerator`, `prognos`, HADES) rather than one-off per-task toy tables.
 - **Two-Layer DGP** separating latent clinical biology ($\mathcal{B}$) from healthcare-system observation filters ($\mathcal{O}_s$: `claims`, `gp`, `ehr`, `linked`).
-- **Exact analytical ground-truth oracle (`oracle.*`)** kept strictly outside `cdm.*`.
+- **Rao-Blackwellized forward-conditioned ground-truth oracle (`oracle.*`)** kept strictly outside `cdm.*`.
 - **Zero-friction Tier-0 standard vocabulary (`vocab="core"`)** bundled in the wheel, plus an optional **Tier-1 Athena Parquet compiler (`Vocab.athena()`)**.
 
 > **Scope disclaimer:** `omopsim` is a methods benchmark, software/pipeline verification, tutorial, and oracle evaluation tool—never clinical evidence.
@@ -21,7 +21,7 @@
 - **Rationale:** Self-documenting, PyPI-available, clear searchability in OHDSI/Python ecosystems.
 
 ### ADR-002: Rust-from-Day-One Core Engine (Mirroring `prognos`)
-- **Decision:** Implement the simulation, RNG, inline era builder, forward-conditioned oracle hazard kernels, and Parquet streaming writer in Rust (`rust/`, PyO3 0.25 with `abi3-py311`, `parquet 55`, `rayon`, `maturin`). Keep Python strictly for declarative configuration specs, presets, DuckDB-backed Athena vocabulary compilation (`vocab/_athena.py`), DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
+- **Decision:** Implement the simulation, RNG, inline era builder, forward-conditioned oracle hazard kernels, and Parquet streaming writer in Rust (`rust/`, PyO3 0.30 with `abi3-py311`, `parquet 55`, `rayon`, `maturin`). Keep Python strictly for declarative configuration specs, presets, DuckDB-backed Athena vocabulary compilation (`vocab/_athena.py`), DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
 - **Rationale:** Reuses the proven `prognos` build/packaging toolchain, hits the 1M-patient `<30s` / `<2 GB RSS` target without a rewrite, and guarantees **single-source-of-truth hazard math** between event generation and oracle evaluation.
 
 ### ADR-003: Unified General-Population Database + Optional Pathway Overrides
@@ -92,6 +92,6 @@ Assuming ~150 total clinical rows per patient:
 |---|---|---|---|
 | `10,000` patients | ~1.5M | `< 0.5 s` | `< 150 MB` |
 | `100,000` patients | ~15M | `1.5–4 s` | `< 500 MB` |
-| `1,000,000` patients | ~150M | `< 30 s` laptop (`5–12 s` 32-core) | `< 2.0 GB` |
+| `1,000,000` patients | ~170M clinical | `~30–40 s` laptop (`5–12 s` 32-core) | `< 2.0 GB` (Parquet streaming) |
 
 Peak RSS stays bounded by `O(num_threads × chunk_size × rows_per_person)` rather than `O(N)` because each completed chunk is flushed to Parquet row groups and its buffers are reused.

@@ -14,7 +14,7 @@ Generated patients **always** carry **real OMOP Standard Concept IDs** (`standar
 | **NLM RxNorm Current Prescribable Content** (`RxNorm` clinical drugs, ingredients + `drug_strength`) | US Public Domain / NLM open (excludes proprietary FDB/Multum/SNOMED sub-sources) | **Yes — verbatim subset** |
 | **LOINC & UCUM** | Regenstrief open license (free redistribution with copyright notice in `NOTICE`) | **Yes — verbatim lab/unit subset** |
 | **ICD-10-CM, ICD-9-CM, CVX** | US Government Public Domain (NCHS / CDC) | **Yes — verbatim subset** |
-| **SNOMED CT** | SNOMED International Affiliate License (bulk redistribution prohibited; GPS is `CC BY-ND 4.0`, incompatible with Apache-2.0) | **No proprietary text/code/hierarchy** — clean-room surrogate layer only |
+| **SNOMED CT** | SNOMED International Affiliate License (bulk redistribution prohibited; GPS is `CC BY-ND 4.0`, incompatible with Apache-2.0) | **Clean-room anchor layer only** (zero SNOMED source files/codes/labels; minimal ~100-edge anchor grouping) |
 | **WHO ATC** | WHO CC redistribution restrictions on full ATC/DDD index | **Never bundled** (supported via Tier-1 Athena) |
 | **CPT-4, MedDRA, Read, Multum, FDB** | Proprietary | **Never bundled** (supported via Tier-1 Athena) |
 
@@ -32,8 +32,8 @@ Shipped directly inside the wheel at `omopsim/vocab/_core/*.parquet` (~0.3 MB to
 
 2. **Clean-room standard condition & background layer:**
    - Emits **exact real OHDSI Apache-2.0 surrogate `concept_id` integers** with `standard_concept = 'S'`, `domain_id`, and `vocabulary_id` (`'SNOMED'` for verified clinical anchor conditions/procedures/observations, `'omopsim_bg'` for custom synthetic `2_000_001_000+` background cloud concepts). Zero WHO ATC rows are bundled in Tier-0.
-   - Uses **original clean-room synthetic display names (`Synthetic ...`)** (zero verbatim SNOMED CT FSNs or Preferred Terms, zero WHO ATC strings) and non-proprietary `CORE_*` placeholder `concept_code` values on SNOMED rows (verified in `prognos` and HADES: **no** OHDSI SQL matches on SNOMED `concept_code`; only `ICD9CM` `concept_code` patterns are inspected).
-   - Provides a **minimal anchor grouping DAG** in `concept_ancestor` and `concept_relationship` verified to match Athena 2026-10b edges with 0 discrepancies across all non-custom concepts:
+   - Uses **original clean-room synthetic display names (`Synthetic ...`)** on all `vocabulary_id = 'SNOMED'` rows (zero verbatim SNOMED CT FSNs/Preferred Terms on SNOMED rows, zero WHO ATC strings) and non-proprietary `CORE_*` placeholder `concept_code` values (verified in `prognos` and HADES: **no** OHDSI SQL matches on SNOMED `concept_code`; only `ICD9CM` `concept_code` patterns are inspected). Validity dates use uniform placeholder bounds (`1970-01-01`–`2099-12-31`).
+   - Provides a **minimal anchor grouping DAG** in `concept_ancestor` and `concept_relationship` whose induced closure over all 393 shipped non-custom concept IDs matches Athena 2026-10b on active `Maps to`, `concept_ancestor` pairs & separation levels, `drug_strength`, and `relationship` flags (0 missing/extra/mismatched edges across shipped IDs):
      - `441840` (`Clinical finding`) ancestor root with `min_levels_of_separation > 2` for `Concepts("condition", ancestors=True)`.
      - Standard RxNorm `Ingredient` ancestors for `Concepts("drug", ancestors=True)` (with full WHO ATC classification available via Tier-1 `Vocab.athena()`).
      - Visit hierarchy (`9201` Inpatient → `32037` ICU, plus self-rows matching Athena 2026-10b).

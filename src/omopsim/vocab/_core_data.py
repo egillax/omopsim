@@ -846,6 +846,11 @@ _EXTRA_ICD_MAPS: tuple[_ExtraIcdMap, ...] = (
 # non-custom SNOMED and Visit concepts (100% transitive, 0 discrepancies vs Athena).
 _ATHENA_NON_CUSTOM_ANCESTORS: tuple[tuple[int, int, int, int], ...] = (
     (9201, 32037, 2, 2),
+    (32810, 32869, 1, 1),
+    (32817, 32818, 1, 1),
+    (32817, 32827, 1, 1),
+    (32817, 32838, 1, 1),
+    (32817, 32840, 1, 1),
     (192279, 443731, 1, 1),
     (201820, 201826, 1, 1),
     (201820, 4024659, 2, 2),
@@ -1716,7 +1721,7 @@ _CONCEPT_CLASS_DEFS: tuple[tuple[str, str, int], ...] = (
 _RELATIONSHIP_DEFS: tuple[tuple[str, str, str, str, str, int], ...] = (
     ("Maps to", "Non-standard to Standard map (OMOP)", "0", "0", "Mapped from", 44818977),
     ("Mapped from", "Standard to Non-standard map (OMOP)", "0", "0", "Maps to", 44818976),
-    ("Is a", "Is a", "1", "0", "Subsumes", 44818821),
+    ("Is a", "Is a", "0", "0", "Subsumes", 44818821),
     ("Subsumes", "Subsumes", "1", "1", "Is a", 44818723),
     ("RxNorm has ing", "Has ingredient (RxNorm)", "1", "0", "RxNorm ing of", 44818719),
     ("RxNorm ing of", "Ingredient of (RxNorm)", "1", "1", "RxNorm has ing", 44818817),
@@ -1899,9 +1904,16 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
         for target_id in extra.target_ids:
             rel_rows.add((extra.icd.concept_id, target_id, "Maps to"))
             rel_rows.add((target_id, extra.icd.concept_id, "Mapped from"))
+    # Exact Athena multi-target Maps-to: ICD10CM E11.21 (45591027) -> both 443731 & 201826
+    rel_rows.add((45591027, 201826, "Maps to"))
+    rel_rows.add((201826, 45591027, "Mapped from"))
 
-    # Exact Athena 2026-10b non-self CONCEPT_ANCESTOR closure across all Tier-0 SNOMED & Visit IDs
-    for anc_id, desc_id, min_sep, max_sep in _ATHENA_NON_CUSTOM_ANCESTORS:
+    # Exact Athena 2026-10b non-self CONCEPT_ANCESTOR closure across all Tier-0 non-custom concepts
+    for anc_id, desc_id, min_sep, max_sep in (
+        *_ATHENA_NON_CUSTOM_ANCESTORS,
+        (902984, 756265, 4, 4),
+        (38004456, 38004451, 2, 2),
+    ):
         add_anc(anc_id, desc_id, min_sep, max_sep)
         if min_sep == 1:
             rel_rows.add((desc_id, anc_id, "Is a"))
@@ -1931,11 +1943,8 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
                 d.drug_rxcui,
             )
         )
-        add_anc(d.ingredient_id, d.ingredient_id, 0, 0)
-        add_anc(d.drug_id, d.drug_id, 0, 0)
-        add_anc(d.ingredient_id, d.drug_id, 1, 1)
-        rel_rows.add((d.drug_id, d.ingredient_id, "RxNorm has ing"))
-        rel_rows.add((d.ingredient_id, d.drug_id, "RxNorm ing of"))
+        # Exact Athena 2026-10b Ingredient -> Clinical Drug ancestor levels (2, 3)
+        add_anc(d.ingredient_id, d.drug_id, 2, 3)
         if d.drug_id == 42903088:
             # Exact Athena DRUG_STRENGTH for albuterol 0.09 MG/ACTUAT Metered Dose Inhaler
             strength_rows.append(
@@ -1946,16 +1955,12 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
                 (d.drug_id, d.ingredient_id, d.amount_mg, 8576, None, None, None, None)
             )
 
-    # 6. Visit, Procedure, Measurement, Observation self-rows in concept_ancestor
-    # (Visit hierarchy (9201 -> 32037) is already in _ATHENA_NON_CUSTOM_ANCESTORS)
-    for vid in (9201, 9202, 9203, 262, 32037):
-        add_anc(vid, vid, 0, 0)
-    for pid in (4036803, 4163951, 4294382):
-        add_anc(pid, pid, 0, 0)
-    for lab in _LABS:
-        add_anc(lab.concept_id, lab.concept_id, 0, 0)
-    for oid in (43054909, 648994):
-        add_anc(oid, oid, 0, 0)
+    # 6. Complete Athena self-ancestor (0, 0) & self Maps-to/Mapped-from for all standard concepts
+    for cid, crow in concepts.items():
+        if 0 < cid < 2_000_000_000 and crow.standard_concept == "S":
+            add_anc(cid, cid, 0, 0)
+            rel_rows.add((cid, cid, "Maps to"))
+            rel_rows.add((cid, cid, "Mapped from"))
 
     # 7. 1,200 Tier-0 local Zipf background conditions under dedicated `omopsim_bg` vocabulary
     for g_idx, organ in enumerate(_BG_ORGAN_SYSTEMS):

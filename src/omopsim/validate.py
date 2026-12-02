@@ -16,7 +16,7 @@ from omopsim.io import (
     load_parquet_into_duckdb,
 )
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 _V55_REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("cdm_source", "cdm_release_identifier"),
@@ -150,10 +150,22 @@ def validate_duckdb(
             )
         )
 
-    # 2. Valid gender_concept_id
+    # 2. Non-empty population & valid non-null gender_concept_id
+    person_count = _scalar_int(con, f"SELECT COUNT(*) FROM {s}.person")
+    checks.append(
+        ValidationCheck(
+            name="non_empty_population",
+            passed=(person_count > 0),
+            violations=int(person_count == 0),
+            detail=f"person_count={person_count}",
+        )
+    )
     bad_gender = _scalar_int(
         con,
-        f"SELECT COUNT(*) FROM {s}.person WHERE gender_concept_id NOT IN (8507, 8532)",
+        f"""
+        SELECT COUNT(*) FROM {s}.person
+        WHERE gender_concept_id IS NULL OR gender_concept_id NOT IN (8507, 8532)
+        """,
     )
     checks.append(
         ValidationCheck(
@@ -298,6 +310,7 @@ def validate_duckdb(
         LEFT JOIN {s}.visit_detail vd
           ON vd.visit_detail_id = c.visit_detail_id
          AND vd.person_id = c.person_id
+         AND vd.visit_occurrence_id = c.visit_occurrence_id
         WHERE c.visit_detail_id IS NOT NULL AND vd.visit_detail_id IS NULL
         """,
     )
@@ -343,7 +356,7 @@ def validate_duckdb(
     )
 
     # 5b. Chronological preceding_visit_occurrence_id & preceding_visit_detail_id
-    #     (LEFT JOIN catches both dangling predecessor IDs and backward/cross-person links)
+    #     (LEFT JOIN catches dangling predecessors, self-loops, cross-person & backward links)
     backward_vo = _scalar_int(
         con,
         f"""
@@ -352,7 +365,8 @@ def validate_duckdb(
           ON p.visit_occurrence_id = v.preceding_visit_occurrence_id
         WHERE v.preceding_visit_occurrence_id IS NOT NULL
           AND (
-              p.visit_occurrence_id IS NULL
+              v.preceding_visit_occurrence_id = v.visit_occurrence_id
+              OR p.visit_occurrence_id IS NULL
               OR p.person_id <> v.person_id
               OR p.visit_start_date > v.visit_start_date
           )
@@ -366,7 +380,8 @@ def validate_duckdb(
           ON p.visit_detail_id = vd.preceding_visit_detail_id
         WHERE vd.preceding_visit_detail_id IS NOT NULL
           AND (
-              p.visit_detail_id IS NULL
+              vd.preceding_visit_detail_id = vd.visit_detail_id
+              OR p.visit_detail_id IS NULL
               OR p.person_id <> vd.person_id
               OR p.visit_detail_start_date > vd.visit_detail_start_date
           )
@@ -381,7 +396,7 @@ def validate_duckdb(
         )
     )
 
-    # 5c. Encounter-level timestamp & date containment for visit-linked clinical events
+    # 5c. Encounter-level date AND timestamp containment for ALL visit-linked clinical events
     out_of_visit_meas = _scalar_int(
         con,
         f"""
@@ -401,11 +416,35 @@ def validate_duckdb(
         """,
     )
     out_of_visit_events = 0
-    for tbl, scol, ecol in (
-        ("condition_occurrence", "condition_start_date", "condition_end_date"),
-        ("drug_exposure", "drug_exposure_start_date", "drug_exposure_start_date"),
-        ("observation", "observation_date", "observation_date"),
-        ("procedure_occurrence", "procedure_date", "procedure_end_date"),
+    for tbl, scol, ecol, sdt_col, edt_col in (
+        (
+            "condition_occurrence",
+            "condition_start_date",
+            "condition_end_date",
+            "condition_start_datetime",
+            "condition_end_datetime",
+        ),
+        (
+            "drug_exposure",
+            "drug_exposure_start_date",
+            "drug_exposure_start_date",
+            "drug_exposure_start_datetime",
+            "drug_exposure_start_datetime",
+        ),
+        (
+            "observation",
+            "observation_date",
+            "observation_date",
+            "observation_datetime",
+            "observation_datetime",
+        ),
+        (
+            "procedure_occurrence",
+            "procedure_date",
+            "procedure_end_date",
+            "procedure_datetime",
+            "procedure_end_datetime",
+        ),
     ):
         out_of_visit_events += _scalar_int(
             con,
@@ -414,6 +453,20 @@ def validate_duckdb(
             JOIN {s}.visit_occurrence v ON v.visit_occurrence_id = t.visit_occurrence_id
             WHERE t.{scol} < v.visit_start_date
                OR COALESCE(t.{ecol}, t.{scol}) > v.visit_end_date
+               OR (
+                   t.{sdt_col} IS NOT NULL
+                   AND v.visit_start_datetime IS NOT NULL
+                   AND v.visit_end_datetime IS NOT NULL
+                   AND (
+                       t.{sdt_col} < v.visit_start_datetime
+                       OR t.{sdt_col} > v.visit_end_datetime
+                   )
+               )
+               OR (
+                   t.{edt_col} IS NOT NULL
+                   AND v.visit_end_datetime IS NOT NULL
+                   AND t.{edt_col} > v.visit_end_datetime
+               )
             """,
         )
     checks.append(

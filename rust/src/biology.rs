@@ -753,7 +753,7 @@ pub fn simulate_latent_person(
             } else {
                 DRUG_WARFARIN
             };
-            let stop_day = sample_piecewise_exp(
+            let stop_day_excl = sample_piecewise_exp(
                 rng,
                 &[HazardInterval {
                     start_day: init_day.saturating_add(1),
@@ -761,14 +761,15 @@ pub fn simulate_latent_person(
                     annual_rate: anticoag_stop_annual_rate(adherence_pdc),
                 }],
             )
-            .unwrap_or(cal_end)
-            .max(init_day);
+            .unwrap_or(cal_end_excl)
+            .max(init_day.saturating_add(1));
+            let stop_day = stop_day_excl.min(cal_end).max(init_day);
             anticoag_arm = if is_doac {
                 AnticoagArm::Doac
             } else {
                 AnticoagArm::Warfarin
             };
-            anticoag_window = Some((init_day, stop_day));
+            anticoag_window = Some((init_day, stop_day_excl));
             treatments.push(LatentTreatment {
                 pathway: "afib_stroke",
                 drug_concept_id: drug.0,
@@ -827,7 +828,7 @@ pub fn simulate_latent_person(
                     DRUG_IBUPROFEN
                 }
             };
-            let stop_day = sample_piecewise_exp(
+            let stop_day_excl = sample_piecewise_exp(
                 rng,
                 &[HazardInterval {
                     start_day: init_day.saturating_add(1),
@@ -835,15 +836,16 @@ pub fn simulate_latent_person(
                     annual_rate: nsaid_stop_annual_rate(adherence_pdc),
                 }],
             )
-            .unwrap_or(cal_end)
-            .max(init_day);
+            .unwrap_or(cal_end_excl)
+            .max(init_day.saturating_add(1));
+            let stop_day = stop_day_excl.min(cal_end).max(init_day);
             let celecoxib_log_hr = gi_bleed_celecoxib_log_hr(spec);
             nsaid_arm = if is_celecoxib {
                 NsaidArm::Celecoxib
             } else {
                 NsaidArm::NonSelective
             };
-            nsaid_window = Some((init_day, stop_day));
+            nsaid_window = Some((init_day, stop_day_excl));
             treatments.push(LatentTreatment {
                 pathway: "oa_nsaid_gibleed",
                 drug_concept_id: drug.0,
@@ -862,7 +864,7 @@ pub fn simulate_latent_person(
 
             let p_ppi = p_ppi_fn(age_init, prior_ulcer);
             if rng.next_bernoulli(p_ppi) {
-                ppi_window = Some((init_day, stop_day));
+                ppi_window = Some((init_day, stop_day_excl));
                 treatments.push(LatentTreatment {
                     pathway: "oa_nsaid_gibleed",
                     drug_concept_id: DRUG_OMEPRAZOLE.0,

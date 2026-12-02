@@ -101,6 +101,7 @@ def test_oracle_monte_carlo_convergence_and_discrimination(tmp_path: Path) -> No
                     SELECT person_id, MIN(true_onset_date) AS onset
                     FROM oracle.oracle_disease_onset
                     WHERE condition_concept_id = 192671
+                      AND true_onset_date > DATE '2016-01-01'
                     GROUP BY person_id
                 )
                 SELECT CASE
@@ -134,6 +135,7 @@ def test_oracle_monte_carlo_convergence_and_discrimination(tmp_path: Path) -> No
                     SELECT person_id, MIN(true_onset_date) AS onset
                     FROM oracle.oracle_disease_onset
                     WHERE condition_concept_id = 139099
+                      AND true_onset_date > DATE '2016-01-01'
                     GROUP BY person_id
                 )
                 SELECT CASE

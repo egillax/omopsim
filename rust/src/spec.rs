@@ -164,6 +164,12 @@ impl SimulationSpec {
                 self.clinical.model
             ));
         }
+        if self.clinical.negative_control_count > 25 {
+            return Err(format!(
+                "clinical.negative_control_count must be in 0..=25, got {}",
+                self.clinical.negative_control_count
+            ));
+        }
         if !self.clinical.unmeasured_confounding.is_finite()
             || !(0.0..=15.0).contains(&self.clinical.unmeasured_confounding)
         {

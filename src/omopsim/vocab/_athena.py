@@ -519,49 +519,89 @@ def _compile_csvs_with_duckdb(
         excluded_roots_sql = ", ".join(
             str(c) for c in (*PATHWAY_ANCHOR_CONDITIONS, *_NEGATIVE_CONTROL_IDS)
         )
+        # SNOMED obstetric/pregnancy, sex-specific genital/breast, and congenital subtree roots
+        restricted_roots_sql = (
+            "4088927, 435875, 444094, 4104157, 4095793, 200452, "
+            "4180154, 196738, 4022933, 77030, 440508, 4079975"
+        )
         sex_pregnancy_regex = (
-            "'(pregnan|obstetric|maternal|puerper|postpartum|antenatal|perinatal|"
-            "neonat|fetal|fetus|placenta|uterus|uterine|ovary|ovarian|cervix|"
-            "cervical|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|"
-            "prostat|testis|testic|scrot|penis|penile|epididym|spermat|gyneco|"
-            "ectopic|miscarriage|abortion|gestational|labor|delivery|cesarean)'"
+            "'(pregnan|childbirth|obstetric|mother|maternal|puerper|postpartum|antenatal|"
+            "perinatal|neonat|fetal|foetal|fetus|placenta|uterus|uterine|ovary|ovarian|"
+            "cervix|cervicitis|uterine cervix|endocervic|vagina|vaginal|vulva|vulvar|"
+            "endometri|menstrua|menopaus|lactat|galactorrhea|breast|fallopian|hymen|"
+            "salping|oophor|prostat|testis|testic|scrot|penis|penile|epididym|spermat|"
+            "hydrocele|varicocele|balanit|phimosis|erectile|cryptorchid|genital|gyneco|"
+            "female|male|ectopic|miscarriage|abortion|gestational|cesarean|"
+            "congenital|childhood|infant|newborn|(^|[^a-z])labou?r([^a-z]|$)|"
+            "(^|[^a-z])delivery([^a-z]|$))'"
         )
         leaf_out = dst_dir / LEAF_INDEX_FILENAME
-        # Prevent cross-contamination in leaf scattering:
-        # 1. Exclude ALL descendants of any Negative Control anchor (so pathway leaves never
-        #    roll up into any NC phenotype).
-        # 2. For each anchor `a`, exclude descendants of any *other* pathway anchor `a2`
-        #    (so e.g. T2DM never scatters into diabetic nephropathy/retinopathy/neuropathy).
-        # 3. Exclude sex-/pregnancy-/neonatal-restricted descendants (`sep > 0`) so DQD
-        #    plausibleGender / age checks stay clean across all patients.
+        # Prevent cross-contamination & implausible coding in leaf scattering:
+        # 1. Exclude ALL descendants of any Negative Control anchor.
+        # 2. For each anchor `a`, exclude descendants of any *other* pathway anchor `a2`.
+        # 3. Exclude obstetric/sex-specific/congenital subtrees + lexical matches (`sep > 0`).
+        # 4. Prefer active, single-target (1:1), unspecified/general ICD source codes over
+        #    arbitrary MIN(concept_id) (which could pick severe complication codes like E11.1).
         con.execute(
             f"""
             COPY (
-                WITH src_icd10 AS (
+                WITH icd10_scored AS (
                     SELECT
                         cr.concept_id_2 AS target_id,
-                        MIN(src.concept_id) AS icd10_id,
-                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd10_code
+                        src.concept_id AS icd_id,
+                        src.concept_code AS icd_code,
+                        COUNT(*) OVER (PARTITION BY cr.concept_id_1) AS target_cnt,
+                        CASE
+                            WHEN lower(src.concept_name) LIKE '%without complication%'
+                              OR lower(src.concept_name) LIKE '%unspecified%'
+                            THEN 0 ELSE 1
+                        END AS pref_rank,
+                        length(src.concept_code) AS code_len
                     FROM read_parquet({_sql_path(cr_out)}) cr
                     JOIN read_parquet({_sql_path(c_out)}) src
                       ON src.concept_id = cr.concept_id_1
                     WHERE cr.relationship_id = 'Maps to'
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD10CM'
-                    GROUP BY cr.concept_id_2
+                      AND src.invalid_reason IS NULL
                 ),
-                src_icd9 AS (
+                src_icd10 AS (
+                    SELECT
+                        target_id,
+                        FIRST(icd_id ORDER BY target_cnt, pref_rank, code_len, icd_id) AS icd10_id,
+                        FIRST(icd_code ORDER BY target_cnt, pref_rank, code_len, icd_id)
+                            AS icd10_code
+                    FROM icd10_scored
+                    GROUP BY target_id
+                ),
+                icd9_scored AS (
                     SELECT
                         cr.concept_id_2 AS target_id,
-                        MIN(src.concept_id) AS icd9_id,
-                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd9_code
+                        src.concept_id AS icd_id,
+                        src.concept_code AS icd_code,
+                        COUNT(*) OVER (PARTITION BY cr.concept_id_1) AS target_cnt,
+                        CASE
+                            WHEN lower(src.concept_name) LIKE '%without mention%'
+                              OR lower(src.concept_name) LIKE '%unspecified%'
+                            THEN 0 ELSE 1
+                        END AS pref_rank,
+                        length(src.concept_code) AS code_len
                     FROM read_parquet({_sql_path(cr_out)}) cr
                     JOIN read_parquet({_sql_path(c_out)}) src
                       ON src.concept_id = cr.concept_id_1
                     WHERE cr.relationship_id = 'Maps to'
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD9CM'
-                    GROUP BY cr.concept_id_2
+                      AND src.invalid_reason IS NULL
+                ),
+                src_icd9 AS (
+                    SELECT
+                        target_id,
+                        FIRST(icd_id ORDER BY target_cnt, pref_rank, code_len, icd_id) AS icd9_id,
+                        FIRST(icd_code ORDER BY target_cnt, pref_rank, code_len, icd_id)
+                            AS icd9_code
+                    FROM icd9_scored
+                    GROUP BY target_id
                 ),
                 nc_descendants AS (
                     SELECT DISTINCT descendant_concept_id AS cid
@@ -569,6 +609,13 @@ def _compile_csvs_with_duckdb(
                     WHERE ancestor_concept_id IN ({nc_ids_sql})
                     UNION
                     SELECT UNNEST([{nc_ids_sql}])::INTEGER AS cid
+                ),
+                restricted_descendants AS (
+                    SELECT DISTINCT descendant_concept_id AS cid
+                    FROM read_parquet({_sql_path(ca_out)})
+                    WHERE ancestor_concept_id IN ({restricted_roots_sql})
+                    UNION
+                    SELECT UNNEST([{restricted_roots_sql}])::INTEGER AS cid
                 ),
                 anchor_descendants AS (
                     SELECT DISTINCT
@@ -596,6 +643,7 @@ def _compile_csvs_with_duckdb(
                     LEFT JOIN src_icd10 i10 ON i10.target_id = ca.descendant_concept_id
                     LEFT JOIN src_icd9 i9 ON i9.target_id = ca.descendant_concept_id
                     LEFT JOIN nc_descendants ncd ON ncd.cid = ca.descendant_concept_id
+                    LEFT JOIN restricted_descendants rsd ON rsd.cid = ca.descendant_concept_id
                     WHERE ca.ancestor_concept_id IN ({anchors_sql})
                       AND ca.min_levels_of_separation <= 3
                       AND leaf.standard_concept = 'S'
@@ -605,7 +653,8 @@ def _compile_csvs_with_duckdb(
                       AND (
                           ca.min_levels_of_separation = 0
                           OR (
-                              NOT EXISTS (
+                              rsd.cid IS NULL
+                              AND NOT EXISTS (
                                   SELECT 1
                                   FROM anchor_descendants ad
                                   WHERE ad.cid = ca.descendant_concept_id
@@ -634,34 +683,49 @@ def _compile_csvs_with_duckdb(
 
         bg_out = dst_dir / BACKGROUND_CLOUD_FILENAME
         # Exclude ALL descendants AND ancestors of pathway anchors & negative controls plus
-        # sex-/pregnancy-/neonatal-specific terms so random background codes never contaminate
-        # target outcomes, Charlson/CHADS2/DCSI ancestors, negative controls, or DQD checks.
+        # obstetric/sex-specific/congenital subtrees & lexical terms so random background codes
+        # never contaminate target outcomes, risk scores, negative controls, or DQD checks.
         con.execute(
             f"""
             COPY (
-                WITH src_icd10 AS (
+                WITH icd10_scored AS (
                     SELECT
                         cr.concept_id_2 AS target_id,
-                        MIN(src.concept_id) AS icd10_id,
-                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd10_code
+                        src.concept_id AS icd_id,
+                        src.concept_code AS icd_code,
+                        COUNT(*) OVER (PARTITION BY cr.concept_id_1) AS target_cnt,
+                        CASE
+                            WHEN lower(src.concept_name) LIKE '%unspecified%' THEN 0 ELSE 1
+                        END AS pref_rank,
+                        length(src.concept_code) AS code_len
                     FROM read_parquet({_sql_path(cr_out)}) cr
                     JOIN read_parquet({_sql_path(c_out)}) src
                       ON src.concept_id = cr.concept_id_1
                     WHERE cr.relationship_id = 'Maps to'
                       AND cr.invalid_reason IS NULL
                       AND src.vocabulary_id = 'ICD10CM'
-                    GROUP BY cr.concept_id_2
+                      AND src.invalid_reason IS NULL
+                ),
+                src_icd10 AS (
+                    SELECT
+                        target_id,
+                        FIRST(icd_id ORDER BY target_cnt, pref_rank, code_len, icd_id) AS icd10_id,
+                        FIRST(icd_code ORDER BY target_cnt, pref_rank, code_len, icd_id)
+                            AS icd10_code
+                    FROM icd10_scored
+                    GROUP BY target_id
                 ),
                 excluded_concepts AS (
                     SELECT DISTINCT descendant_concept_id AS cid
                     FROM read_parquet({_sql_path(ca_out)})
-                    WHERE ancestor_concept_id IN ({excluded_roots_sql})
+                    WHERE ancestor_concept_id IN ({excluded_roots_sql}, {restricted_roots_sql})
                     UNION
                     SELECT DISTINCT ancestor_concept_id AS cid
                     FROM read_parquet({_sql_path(ca_out)})
                     WHERE descendant_concept_id IN ({excluded_roots_sql})
                     UNION
-                    SELECT UNNEST([{excluded_roots_sql}, 441840])::INTEGER AS cid
+                    SELECT UNNEST([{excluded_roots_sql}, {restricted_roots_sql}, 441840])::INTEGER
+                        AS cid
                 )
                 SELECT
                     c.concept_id::INTEGER AS concept_id,

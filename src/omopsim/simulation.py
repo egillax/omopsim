@@ -333,37 +333,40 @@ class Simulation:
                 if not target_dir.exists():
                     stage_dir.rename(target_dir)
                 else:
-                    # Swap only managed cdm/ and oracle/ subdirectories atomically
+                    # Two-phase swap: keep cdm_bak alive until BOTH cdm/ AND oracle/ succeed so
+                    # any exception rolls back both (never pairing a new CDM with an old oracle)
                     cdm_dst = target_dir / "cdm"
+                    orc_dst = target_dir / "oracle"
                     cdm_bak: Path | None = None
+                    orc_bak: Path | None = None
                     if cdm_dst.exists():
                         cdm_bak = target_dir / f".cdm_bak_{stage_dir.name}"
                         cdm_dst.rename(cdm_bak)
                     try:
                         (stage_dir / "cdm").rename(cdm_dst)
+                        if oracle:
+                            if orc_dst.exists():
+                                orc_bak = target_dir / f".oracle_bak_{stage_dir.name}"
+                                orc_dst.rename(orc_bak)
+                            (stage_dir / "oracle").rename(orc_dst)
+                        elif (orc_dst / "oracle_metadata.parquet").is_file():
+                            orc_bak = target_dir / f".oracle_bak_{stage_dir.name}"
+                            orc_dst.rename(orc_bak)
                     except Exception:
-                        if not cdm_dst.exists() and cdm_bak is not None and cdm_bak.exists():
+                        # Roll back both oracle/ and cdm/ cleanly on any failure
+                        if orc_bak is not None and orc_bak.exists():
+                            if orc_dst.exists():
+                                shutil.rmtree(orc_dst, ignore_errors=True)
+                            orc_bak.rename(orc_dst)
+                        if cdm_bak is not None and cdm_bak.exists():
+                            if cdm_dst.exists():
+                                shutil.rmtree(cdm_dst, ignore_errors=True)
                             cdm_bak.rename(cdm_dst)
                         raise
                     if cdm_bak is not None and cdm_bak.exists():
                         shutil.rmtree(cdm_bak)
-
-                    orc_dst = target_dir / "oracle"
-                    if oracle:
-                        orc_bak: Path | None = None
-                        if orc_dst.exists():
-                            orc_bak = target_dir / f".oracle_bak_{stage_dir.name}"
-                            orc_dst.rename(orc_bak)
-                        try:
-                            (stage_dir / "oracle").rename(orc_dst)
-                        except Exception:
-                            if not orc_dst.exists() and orc_bak is not None and orc_bak.exists():
-                                orc_bak.rename(orc_dst)
-                            raise
-                        if orc_bak is not None and orc_bak.exists():
-                            shutil.rmtree(orc_bak)
-                    elif (orc_dst / "oracle_metadata.parquet").is_file():
-                        shutil.rmtree(orc_dst)
+                    if orc_bak is not None and orc_bak.exists():
+                        shutil.rmtree(orc_bak)
                     shutil.rmtree(stage_dir, ignore_errors=True)
             except Exception:
                 if stage_dir.exists():

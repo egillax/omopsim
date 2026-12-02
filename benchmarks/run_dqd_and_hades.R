@@ -69,15 +69,19 @@ for (ver in c("5.4", "5.5")) {
     cr <- res$CheckResults
     n_passed <- sum(cr$passed == 1, na.rm = TRUE)
     n_failed <- sum(cr$failed == 1, na.rm = TRUE)
-    n_eval <- n_passed + n_failed
+    n_err <- if ("isError" %in% names(cr)) sum(cr$isError == 1, na.rm = TRUE) else 0L
+    n_eval <- n_passed + n_failed + n_err
     fails <- cr[cr$failed == 1, c("checkName", "cdmTableName", "cdmFieldName", "pctViolatedRows")]
     cat(sprintf(
-      "DQD v%s %-6s: %d/%d evaluated passed (%.2f%%) | failed=%d\n",
+      "DQD v%s %-6s: %d/%d evaluated passed (%.2f%%) | failed=%d | errors=%d\n",
       ver, prof, n_passed, n_eval,
-      100 * n_passed / max(n_eval, 1), n_failed
+      100 * n_passed / max(n_eval, 1), n_failed, n_err
     ))
     if (nrow(fails) > 0) {
       print(fails)
+    }
+    if (n_failed > 0 || n_err > 0) {
+      stop(sprintf("DQD v%s %s failed=%d errors=%d", ver, prof, n_failed, n_err))
     }
   }
 }
@@ -290,9 +294,16 @@ for (gamma_u in c(0.0, 1.0)) {
   cal <- EmpiricalCalibration::calibrateConfidenceInterval(
     est$logRr, est$seLogRr, EmpiricalCalibration::convertNullToErrorModel(null_dist)
   )
+  # Fetch exact structural true HR directly from OracleHandle (zero hardcoded constants!)
+  true_hr_file <- file.path(work_dir, sprintf("true_hr_%s.txt", tag))
+  run_py(sprintf(
+    "import omopsim as osim; o = osim.OracleHandle.open('%s'); open('%s', 'w').write(repr(o.true_hr('gi_bleed', 'celecoxib', 'non_selective_nsaid')) + '\\n')",
+    cm_pq, true_hr_file
+  ))
+  true_hr_val <- as.numeric(trimws(readLines(true_hr_file, n = 1)))
   cat(sprintf(
     "[gamma_u=%.1f] PS AUC=%.4f | True HR=%.4f | Uncal HR=%.4f (95%% CI %.3f-%.3f) | Cal HR=%.4f (95%% CI %.3f-%.3f) | NC null mean=%.4f sd=%.4f (n_nc=%d)\n",
-    gamma_u, ps_auc, exp(-0.35),
+    gamma_u, ps_auc, true_hr_val,
     exp(est$logRr), exp(est$logLb95), exp(est$logUb95),
     exp(cal$logRr), exp(cal$logLb95Rr), exp(cal$logUb95Rr),
     null_dist[1], null_dist[2], length(nc_log_rr)
@@ -421,14 +432,14 @@ def auroc(scores, labels):
 test_set = set(test_ids)
 mask = np.array([int(pid) in test_set for pid in pids], dtype=bool)
 print(
-    f'Oracle Bayes-optimal AUROC (exact 25%% PLP Test split, n={int(mask.sum())}): '
-    f'vs observed GP death={auroc(p[mask], y_obs[mask]):.4f} (O_obs={int(y_obs[mask].sum())}), '
-    f'vs true bio death={auroc(p[mask], y_true[mask]):.4f} (O_true={int(y_true[mask].sum())}, E_bio={p[mask].sum():.1f})'
+    f'Oracle biological-death AUROC (exact 25%% PLP Test split, n={int(mask.sum())}): '
+    f'vs true bio death (Bayes ceiling)={auroc(p[mask], y_true[mask]):.4f} (O_true={int(y_true[mask].sum())}, E_bio={p[mask].sum():.1f}), '
+    f'vs observed GP death={auroc(p[mask], y_obs[mask]):.4f} (O_obs={int(y_obs[mask].sum())})'
 )
 print(
-    f'Oracle Bayes-optimal AUROC (full landmark cohort, n={len(pids)}): '
-    f'vs observed GP death={auroc(p, y_obs):.4f} (O_obs={int(y_obs.sum())}), '
-    f'vs true bio death={auroc(p, y_true):.4f} (O_true={int(y_true.sum())}, E_bio={p.sum():.1f})'
+    f'Oracle biological-death AUROC (full landmark cohort, n={len(pids)}): '
+    f'vs true bio death (Bayes ceiling)={auroc(p, y_true):.4f} (O_true={int(y_true.sum())}, E_bio={p.sum():.1f}), '
+    f'vs observed GP death={auroc(p, y_obs):.4f} (O_obs={int(y_obs.sum())})'
 )
 ", test_ids_csv, cm_db, cm_pq))
   }
