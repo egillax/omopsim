@@ -30,11 +30,11 @@ Tier-0 `Vocab.core()` vocabulary (`src/omopsim/vocab/_core/*.parquet`):
 
 6. Clean-Room Anchor Layer & Local Background Vocabulary (`omopsim_bg`)
    Tier-0 `Vocab.core()` bundles zero WHO ATC, CPT-4, or MedDRA content, and zero
-   SNOMED CT source files, SNOMED CT codes, or verbatim SNOMED CT Fully Specified Names /
-   Preferred Terms. Clinical anchor rows reference real OHDSI Apache-2.0 surrogate
-   `concept_id` integers paired with original synthetic clean-room labels (`Synthetic ...`),
-   non-proprietary `CORE_*` placeholder codes, and a minimal anchor-level grouping table
-   covering only the ~80 built-in simulation anchors. Local Zipf background conditions
+   SNOMED CT source files or SNOMED CT codes. Every row with `vocabulary_id = 'SNOMED'`
+   uses an OHDSI Apache-2.0 surrogate `concept_id` paired with an original synthetic
+   clean-room label (`Synthetic ...`, zero verbatim SNOMED CT labels on SNOMED rows),
+   a non-proprietary `CORE_*` placeholder code, and a minimal anchor-level grouping table
+   covering only the built-in simulation anchors. Local Zipf background conditions
    (`concept_id >= 2_000_001_000`) use the custom vocabulary `omopsim_bg`. Users needing
    full WHO ATC or complete SNOMED CT vocabularies should download Athena directly from
    https://athena.ohdsi.org/ and compile it locally with `omopsim vocab compile`.

@@ -153,7 +153,7 @@ def detect_cdm_version_from_parquet(parquet_root: Path) -> CdmVersion:
     return "5.4"
 
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 def _validate_identifier(name: str, label: str) -> str:
@@ -265,6 +265,12 @@ def load_parquet_into_duckdb(
         pq_file = cdm_dir / f"{table}.parquet"
         if not pq_file.is_file():
             raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+    oracle_dir = parquet_root / "oracle"
+    if oracle_dir.is_dir():
+        for table in ORACLE_TABLES:
+            pq_file = oracle_dir / f"{table}.parquet"
+            if not pq_file.is_file():
+                raise FileNotFoundError(f"Expected oracle Parquet table not found: {pq_file}")
 
     def _populate(con: duckdb.DuckDBPyConnection) -> None:
         if cdm_sch.lower() != "main":
@@ -336,7 +342,13 @@ def load_parquet_into_duckdb(
 
     if tmp_wal.exists():
         tmp_wal.unlink()
-    os.replace(tmp_db, resolved)
+    try:
+        os.replace(tmp_db, resolved)
+    except Exception:
+        for stray in (tmp_db, tmp_wal):
+            if stray.exists():
+                stray.unlink()
+        raise
     stale_wal = resolved.with_suffix(resolved.suffix + ".wal")
     if stale_wal.exists():
         stale_wal.unlink()

@@ -162,6 +162,17 @@ class OracleHandle:
         if meta.num_rows == 0 or "spec_sha256" not in meta.column_names:
             raise SpecificationError(f"oracle_metadata.parquet in {oracle_dir} is empty or invalid")
         sha = str(meta.column("spec_sha256").to_pylist()[0])
+        # Guard against mismatched cdm/ vs oracle/ directories when opening a simulation root
+        cdm_src = oracle_dir.parent / "cdm" / "cdm_source.parquet"
+        if cdm_src.is_file():
+            src_tbl = pq.read_table(cdm_src, columns=["source_description"])
+            descs = src_tbl.column("source_description").to_pylist()
+            if descs and isinstance(descs[0], str) and "sha256=" in descs[0]:
+                if f"sha256={sha}" not in descs[0]:
+                    raise SpecificationError(
+                        f"Mismatched cdm/ and oracle/ directories under {oracle_dir.parent}: "
+                        f"oracle sha256={sha} does not match cdm_source.source_description"
+                    )
         return cls(path=oracle_dir, spec_sha256=sha)
 
     def spec_json(self) -> str:
@@ -505,7 +516,7 @@ class OracleHandle:
 
         Integrates competing-risk hazards with 16-point adaptive Gauss-Legendre quadrature
         conditioned strictly on history ``<= cohort_start_date`` and averaged across 128
-        Rao-Blackwellized forward trajectories (with exact Monte Carlo standard error
+        Rao-Blackwellized forward trajectories (with sample Monte Carlo standard error
         reported in ``true_risk_se``). Counterfactual interventions hold other medication
         classes at their natural/baseline process (controlled direct effect).
 

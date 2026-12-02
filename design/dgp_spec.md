@@ -96,7 +96,7 @@ Layer 2 transforms each patient's continuous latent timeline into OMOP CDM v5.4 
 
 | Dimension | `claims` *(Commercial & Medicare claims)* | `gp` *(European primary care)* | `ehr` *(Hospital EHR)* | `linked` *(Linked national registry)* |
 |---|---|---|---|---|
-| **`observation_period`** | Closed enrollment spells (median 2–4y), churn & multi-spell gaps | Long continuous registration (median 7–12y) | Open-world encounter-inferred (fragmented, shorter lookback, trailing healthy truncation) | Long closed registration + linkage |
+| **`observation_period`** | Closed enrollment spells (median ~3.5y), churn & multi-spell re-enrollment gaps | Long continuous registration from calendar start (median ~6.6y) | Open-world encounter-inferred (first-to-last observed encounter) | Long closed registration + registry linkage |
 | **Visits (`visit_occurrence`)** | Complete cross-facility OP / ED / IP | Dense GP/OP; delayed/incomplete IP | Dense IP / ED / ICU (`visit_detail`); blind to outside primary care | Complete GP + IP / ED / ICU |
 | **Diagnoses** | Billing ICD-10-CM/9-CM → SNOMED; rule-out & upcoding noise | Coarser primary-care coding; 7–30d hospital discharge lag | Fine SNOMED + IP primary/secondary `condition_status_concept_id` | Dual GP + primary IP |
 | **Drugs** | Pharmacy dispensing (`days_supply`, refills, PDC); misses OTC | GP prescribing; misses hospital/IV drugs & primary non-adherence | Dense inpatient MAR; incomplete outpatient refills | Prescribing + dispensing + MAR |
@@ -108,22 +108,20 @@ Every `SiteProfile` exposes explicit perturbations:
 - Case-mix / age-pyramid shift and baseline-hazard multiplier.
 - MAR / MNAR loss-to-follow-up censoring slope (correlated with frailty / $U_i^{\text{unobs}}$).
 - Calendar coding transitions (ICD-9-CM $\to$ ICD-10-CM switch date).
-- Deliberate ETL-quirk toggles for robustness testing (e.g., `unit_concept_id = 0`, missing `range_low`/`range_high`, missing `death` table, truncated lookback, day-0 outcome leakage).
+- Deliberate ETL-quirk toggles for robustness testing (`drop_unit_concept_id`, `drop_reference_ranges`, `drop_death_table`, `truncate_lookback_days` capping retained observation period span causally from spell start without peeking at future death, and `day0_outcome_leakage_prob`).
 
 ---
 
-## 3. Ground-Truth Analytical Oracle (`oracle.*`)
+## 3. Rao-Blackwellized Ground-Truth Oracle (`oracle.*`)
 
 The oracle lives strictly in `oracle/` (Parquet) or the `oracle` schema (DuckDB/PostgreSQL):
 
-- **`oracle_person`**: `person_id`, `true_birth_date`, `true_death_date`, `u1..u5`, `u_unobs`, `deprivation`, `care_seeking`, `provider_id`, `provider_iv`, `adherence_latent`.
-- **`oracle_disease_onset`**: `person_id`, `pathway_id`, `condition_concept_id`, `true_onset_date`, `first_observed_date` (nullable if missed by $\mathcal{O}_s$).
-- **`oracle_treatment`**: `person_id`, `pathway_id`, `drug_concept_id`, `index_date`, `true_propensity`, `true_log_hr`.
+- **`oracle_person`**: `person_id`, `gender_concept_id`, `true_birth_date`, `true_death_date`, `u1..u5`, `u_unobs`, `deprivation`, `care_seeking`, `adherence_pdc`, `provider_id`, `provider_iv`, `provider_iv_anticoag`, `provider_iv_dm`.
+- **`oracle_disease_onset`**: `person_id`, `pathway`, `condition_concept_id`, `true_onset_date`, `first_observed_date` (nullable if missed by $\mathcal{O}_s$).
+- **`oracle_treatment`**: `person_id`, `pathway`, `drug_concept_id`, `ingredient_concept_id`, `index_date`, `stop_day`, `true_propensity` (nullable for background drugs), `true_log_hr`.
 - **`oracle_metadata`**: `spec_json`, `spec_sha256`, `seed`, `omopsim_version`, `vocab_tier`.
 
-### On-Demand Exact Evaluation (`oracle.predict(...)`)
-Given any cohort DataFrame `(person_id, cohort_start_date)`, target outcome $k$, and horizon $h$:
-- **Cause-specific cumulative incidence** (accounting for competing death hazard $\lambda_{i,\text{death}}$):
-  $$p^*_{i,k}(t_0, h) \;=\; \int_{t_0}^{t_0 + h} S^*_i(t \mid t_0)\,\lambda_{i,k}(t \mid \mathcal{F}_{t_0})\,dt, \qquad S^*_i(t \mid t_0) = \exp\!\left(-\int_{t_0}^{t} \big(\lambda_{i,k}(s) + \lambda_{i,\text{death}}(s)\big)\,ds\right)$$
-- **Event-free survival** $S^*_{i,k}(t_0, h)$ and **counterfactual potential outcomes** $p^*_{i,k}(t_0, h \mid \text{do}(A=1))$ vs $p^*_{i,k}(t_0, h \mid \text{do}(A=0))$, giving exact CATE and marginal/conditional HR.
-- Evaluated via Gauss-Legendre quadrature (or exact closed-form integration on piecewise-constant intervals) using the **exact same Rust hazard functions** invoked during Layer-1 simulation.
+### On-Demand Forward-Conditioned Evaluation (`oracle.predict_risk(...)`, `oracle.counterfactuals(...)`, `oracle.true_hr(...)`)
+Given any cohort `(person_id, cohort_start_date)`, target outcome $k$, and horizon $h$:
+- **Cause-specific cumulative incidence** $p^*_{i,k}(t_0, h)$ (with sample Monte Carlo standard error `true_risk_se`), **event-free survival** $S^*_{i,k}(t_0, h)$, and **competing mortality risk** over $(t_0, \min(t_0 + h, \text{cal\_end})]$, computed by averaging 16-point adaptive Gauss-Legendre competing-risk integrals across 128 Rao-Blackwellized forward trajectories conditioned strictly on history $\le t_0$ (using Common Random Numbers across counterfactual arms and the exact same Rust hazard kernels as Layer 1).
+- **Structural hazard ratios** via `oracle.true_hr(...)` (exact analytical log-HR exponentiated for structurally constant treatment pairs) and **counterfactual contrasts** via `oracle.counterfactuals(...)`.

@@ -480,7 +480,7 @@ fn build_condition_eras(conditions: &[ConditionRec]) -> Vec<ConditionEraRec> {
     eras
 }
 
-/// Inline 30-day persistence `drug_era` builder (`gap_days = s - cur_e - 1 <= 30` <-> `s <= cur_e + 31`).
+/// Inline 30-day persistence `drug_era` builder (`s <= cur_e + 30`, matching OHDSI & `condition_era`).
 fn build_drug_eras(drugs: &[DrugRec]) -> Vec<DrugEraRec> {
     let mut grouped: FxHashMap<i32, Vec<(i32, i32)>> = FxHashMap::default();
     for d in drugs {
@@ -551,37 +551,168 @@ fn ckd_epi_2021(scr_mg_dl: f64, age_years: f64, female: bool) -> f64 {
     142.0 * ratio.min(1.0).powf(alpha) * ratio.max(1.0).powf(-1.200) * 0.9938_f64.powf(age_years) * sex_mult
 }
 
-#[derive(Default)]
-struct OuTracker {
-    /// `(prev_day, prev_residual)` per biomarker slot.
-    prev: [Option<(i32, f64)>; 9],
-    /// Most recent `(day, sbp_value)` to guarantee physiological `DBP <= SBP - 20`.
-    last_sbp: Option<(i32, f64)>,
-    /// Most recent `(day, scr_value)` so paired Creatinine and eGFR satisfy CKD-EPI 2021.
-    last_scr: Option<(i32, f64)>,
+/// Deterministic SplitMix64 mixing helper for site-invariant OU Brownian bridge draws.
+#[inline]
+fn det_standard_normal(seed: u64, person_id: i64, tag: u64, day: i32) -> f64 {
+    #[inline]
+    fn sm64(mut z: u64) -> u64 {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    let h = seed
+        ^ (person_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ tag.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ ((day as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+    let w1 = sm64(h);
+    let w2 = sm64(w1);
+    const INV_2_53: f64 = 1.0 / ((1_u64 << 53) as f64);
+    let u1 = (((w1 >> 11) as f64) + 0.5) * INV_2_53;
+    let u2 = (((w2 >> 11) as f64) + 0.5) * INV_2_53;
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-impl OuTracker {
+/// Site-invariant continuous-time Ornstein-Uhlenbeck biomarker field.
+///
+/// Pre-generates exact stationary continuous-time OU trajectories on a fixed 30-day biological
+/// knot grid using strictly the biological RNG stream (`bio_lab_rng`) independent of any site's
+/// visit or lab-ordering schedule, then evaluates arbitrary observation days via the exact
+/// stationary OU Brownian bridge. Consequently, projecting the same latent patient through `gp`,
+/// `claims`, `ehr`, and `linked` yields the **exact same underlying biological biomarker value**
+/// on any shared `(person_id, lab_concept_id, day)`, while preserving continuous-time OU
+/// autocorrelation `Cov(R(t), R(s)) = sd_stat^2 * exp(-theta * |t - s|)`.
+struct BioOuField {
+    seed: u64,
+    person_id: i64,
+    cal_start: i32,
+    knots: [Vec<f64>; 7],
+}
+
+const OU_KNOT_STEP_DAYS: i32 = 30;
+const OU_SLOT_PARAMS: [(f64, f64); 7] = [
+    (0.25, 2.2),  // 0: BMI
+    (0.75, 8.5),  // 1: SBP
+    (0.75, 5.2),  // 2: DBP
+    (0.55, 0.45), // 3: HbA1c
+    (0.35, 0.16), // 4: Creatinine / eGFR (shared log-Scr renal state)
+    (0.50, 16.0), // 5: LDL
+    (0.85, 0.85), // 6: Hemoglobin
+];
+
+impl BioOuField {
+    fn new(
+        seed: u64,
+        person_id: i64,
+        cal_start: i32,
+        cal_end: i32,
+        bio_lab_rng: &mut Pcg64,
+    ) -> Self {
+        let n_knots = ((cal_end - cal_start).max(0) / OU_KNOT_STEP_DAYS) as usize + 2;
+        let dt_yr = f64::from(OU_KNOT_STEP_DAYS) / DAYS_PER_YEAR;
+        let knots = std::array::from_fn(|slot| {
+            let (theta, sd_stat) = OU_SLOT_PARAMS[slot];
+            let phi = (-theta * dt_yr).exp();
+            let step_sd = sd_stat * (1.0 - phi * phi).max(0.0).sqrt();
+            let mut v = Vec::with_capacity(n_knots);
+            let mut x = sd_stat * bio_lab_rng.next_standard_normal();
+            v.push(x);
+            for _ in 1..n_knots {
+                x = x * phi + step_sd * bio_lab_rng.next_standard_normal();
+                v.push(x);
+            }
+            v
+        });
+        Self {
+            seed,
+            person_id,
+            cal_start,
+            knots,
+        }
+    }
+
     #[inline]
-    fn slot(concept_id: i32) -> Option<(usize, f64, f64)> {
-        // Returns (slot_index, theta_per_year, stationary_sd)
-        // Note: Creatinine (3016723) and eGFR (1619025) share renal log-Scr OU slot 4!
+    fn slot(concept_id: i32) -> Option<usize> {
         match concept_id {
-            3038553 => Some((0, 0.25, 2.2)),  // BMI
-            3004249 => Some((1, 0.75, 8.5)),  // SBP
-            3012888 => Some((2, 0.75, 5.2)),  // DBP
-            3004410 => Some((3, 0.55, 0.45)), // HbA1c
-            3016723 => Some((4, 0.35, 0.16)), // Creatinine (log-Scr OU slot)
-            1619025 => Some((4, 0.35, 0.16)), // eGFR (CKD-EPI 2021 derived from shared log-Scr)
-            3028288 => Some((5, 0.50, 16.0)), // LDL
-            3000963 => Some((6, 0.85, 0.85)), // Hemoglobin
+            3038553 => Some(0), // BMI
+            3004249 => Some(1), // SBP
+            3012888 => Some(2), // DBP
+            3004410 => Some(3), // HbA1c
+            3016723 => Some(4), // Creatinine (log-Scr OU slot)
+            1619025 => Some(4), // eGFR (CKD-EPI 2021 derived from shared log-Scr)
+            3028288 => Some(5), // LDL
+            3000963 => Some(6), // Hemoglobin
             _ => None,
         }
     }
 
+    #[inline]
+    fn residual(&self, slot: usize, day: i32) -> f64 {
+        let knots = &self.knots[slot];
+        let offset = (day - self.cal_start).max(0);
+        let k = (offset / OU_KNOT_STEP_DAYS) as usize;
+        if k + 1 >= knots.len() {
+            return *knots.last().unwrap_or(&0.0);
+        }
+        let dt1 = offset - (k as i32) * OU_KNOT_STEP_DAYS;
+        if dt1 == 0 {
+            return knots[k];
+        }
+        let dt2 = OU_KNOT_STEP_DAYS - dt1;
+        let (theta, sd_stat) = OU_SLOT_PARAMS[slot];
+        let p1 = (-theta * (f64::from(dt1) / DAYS_PER_YEAR)).exp();
+        let p2 = (-theta * (f64::from(dt2) / DAYS_PER_YEAR)).exp();
+        let p12 = p1 * p2;
+        let denom = (1.0 - p12 * p12).max(1e-12);
+        let x0 = knots[k];
+        let x1 = knots[k + 1];
+        let cond_mean = (p1 * (1.0 - p2 * p2) * x0 + p2 * (1.0 - p1 * p1) * x1) / denom;
+        let cond_sd = sd_stat * ((1.0 - p1 * p1) * (1.0 - p2 * p2) / denom).max(0.0).sqrt();
+        let z = det_standard_normal(
+            self.seed,
+            self.person_id,
+            0x0001_0000_0000_0000 | (slot as u64),
+            day,
+        );
+        cond_mean + cond_sd * z
+    }
+
+    #[inline]
+    fn sbp_value(
+        &self,
+        latent: &LatentPerson,
+        day: i32,
+        age: f64,
+        has_htn: bool,
+        on_bp_drug: bool,
+    ) -> f64 {
+        let mu = 122.0
+            + 8.5 * latent.u[0]
+            + 0.35 * (age - 50.0)
+            + if has_htn { 18.0 } else { 0.0 }
+            - if on_bp_drug { 12.0 } else { 0.0 };
+        (mu + self.residual(1, day)).clamp(75.0, 230.0)
+    }
+
+    #[inline]
+    fn scr_value(
+        &self,
+        latent: &LatentPerson,
+        day: i32,
+        age: f64,
+        female: bool,
+        has_ckd: bool,
+    ) -> f64 {
+        let base_ln_scr = (if female { -0.25 } else { -0.02 })
+            + 0.0055 * (age - 40.0).max(0.0)
+            + 0.14 * latent.u[1]
+            + if has_ckd { 0.58 } else { 0.0 };
+        (base_ln_scr + self.residual(4, day)).exp().clamp(0.35, 11.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sample(
-        &mut self,
+        &self,
         lab: LabMeta,
         latent: &LatentPerson,
         day: i32,
@@ -596,14 +727,13 @@ impl OuTracker {
         on_metformin: bool,
         on_dm2_drug: bool,
         on_statin: bool,
-        rng: &mut Pcg64,
     ) -> f64 {
         let age = ((i64::from(day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
         let female = latent.gender_concept_id == GENDER_FEMALE;
-        let z = rng.next_standard_normal();
 
-        // Acute positive-skewed inflammatory/cardiac biomarkers
+        // Acute positive-skewed inflammatory/cardiac biomarkers (site-invariant per day)
         if lab.concept_id == LAB_CRP.concept_id {
+            let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
             let base = 1.5
                 + 1.2 * latent.u[3].max(0.0)
                 + if has_inf && is_acute_ip { 68.0 } else { 0.0 };
@@ -612,6 +742,7 @@ impl OuTracker {
         }
         if lab.concept_id == LAB_TROPONIN.concept_id {
             // High-sensitivity Troponin I in ng/L (LOINC 89579-7; normal 0-19 ng/L; AMI 180-3500 ng/L)
+            let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
             let raw = if has_ami && is_acute_ip {
                 450.0 + 380.0 * z.abs()
             } else {
@@ -621,25 +752,9 @@ impl OuTracker {
             return (raw * 100.0).round() / 100.0;
         }
 
-        // Advance continuous-time OU residual on shared slot
-        let resid = if let Some((slot, theta, sd_stat)) = Self::slot(lab.concept_id) {
-            let r = match self.prev[slot] {
-                Some((prev_day, prev_r)) if day > prev_day => {
-                    let dt = (i64::from(day) - i64::from(prev_day)) as f64 / DAYS_PER_YEAR;
-                    let phi = (-theta * dt).exp();
-                    let cond_sd = sd_stat * (1.0 - phi * phi).max(0.0).sqrt();
-                    prev_r * phi + cond_sd * z
-                }
-                Some((prev_day, prev_r)) if day == prev_day => {
-                    // Same-day paired draw (e.g. Creatinine + eGFR): shared renal state
-                    prev_r
-                }
-                _ => sd_stat * z,
-            };
-            self.prev[slot] = Some((day, r));
-            r
-        } else {
-            z
+        let resid = match Self::slot(lab.concept_id) {
+            Some(slot) => self.residual(slot, day),
+            None => det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day),
         };
 
         let raw = match lab.concept_id {
@@ -650,28 +765,14 @@ impl OuTracker {
                     + 0.04 * (age - 50.0);
                 mu + resid
             }
-            3004249 => {
-                let mu = 122.0
-                    + 8.5 * latent.u[0]
-                    + 0.35 * (age - 50.0)
-                    + if has_htn { 18.0 } else { 0.0 }
-                    - if on_bp_drug { 12.0 } else { 0.0 };
-                let sbp = (mu + resid).clamp(75.0, 230.0);
-                self.last_sbp = Some((day, sbp));
-                sbp
-            }
+            3004249 => self.sbp_value(latent, day, age, has_htn, on_bp_drug),
             3012888 => {
                 let mu = 76.0
                     + 4.5 * latent.u[0]
                     + if has_htn { 9.5 } else { 0.0 }
                     - if on_bp_drug { 6.0 } else { 0.0 };
-                let mut dbp = (mu + resid).clamp(45.0, 135.0);
-                if let Some((s_day, sbp)) = self.last_sbp {
-                    if s_day == day {
-                        dbp = dbp.min((sbp - 20.0).max(40.0));
-                    }
-                }
-                dbp
+                let sbp = self.sbp_value(latent, day, age, has_htn, on_bp_drug);
+                (mu + resid).clamp(45.0, 135.0).min((sbp - 20.0).max(40.0))
             }
             3004410 => {
                 let mu = 5.35
@@ -681,28 +782,9 @@ impl OuTracker {
                     - if on_dm2_drug { 0.50 } else { 0.0 };
                 mu + resid
             }
-            3016723 => {
-                // Serum Creatinine (mg/dL) from continuous-time log-Scr OU process
-                let base_ln_scr = (if female { -0.25 } else { -0.02 })
-                    + 0.0055 * (age - 40.0).max(0.0)
-                    + 0.14 * latent.u[1]
-                    + if has_ckd { 0.58 } else { 0.0 };
-                let scr = (base_ln_scr + resid).exp().clamp(0.35, 11.0);
-                self.last_scr = Some((day, scr));
-                scr
-            }
+            3016723 => self.scr_value(latent, day, age, female, has_ckd),
             1619025 => {
-                // Race-free CKD-EPI 2021 eGFR (mL/min/1.73m2) computed directly from Scr
-                let scr = match self.last_scr {
-                    Some((s_day, s_val)) if s_day == day => s_val,
-                    _ => {
-                        let base_ln_scr = (if female { -0.25 } else { -0.02 })
-                            + 0.0055 * (age - 40.0).max(0.0)
-                            + 0.14 * latent.u[1]
-                            + if has_ckd { 0.58 } else { 0.0 };
-                        (base_ln_scr + resid).exp().clamp(0.35, 11.0)
-                    }
-                };
+                let scr = self.scr_value(latent, day, age, female, has_ckd);
                 ckd_epi_2021(scr, age, female)
             }
             3028288 => {
@@ -869,15 +951,12 @@ pub fn project_to_omop(
     for c in &latent.conditions {
         let mut obs_day = c.onset_day;
 
-        // Pre-existing chronic conditions diagnosed before registration are recorded at an early intake visit
+        // Pre-existing chronic conditions diagnosed before registration are recorded at an early
+        // intake visit drawn unconditionally from [0, 90) (NEVER peeking at future obs_end/death;
+        // `containing_period` below causally drops intakes scheduled after death or LTFU).
         if c.is_chronic && obs_day < obs_periods[0].start_day {
-            let span = (obs_periods[0].end_day - obs_periods[0].start_day).clamp(0, 90);
-            let intake_offset = if span > 0 {
-                (rng.next_uniform_open01() * f64::from(span)) as i32
-            } else {
-                0
-            };
-            obs_day = (obs_periods[0].start_day + intake_offset).min(obs_periods[0].end_day);
+            let intake_offset = (rng.next_uniform_open01() * 90.0) as i32;
+            obs_day = obs_periods[0].start_day.saturating_add(intake_offset);
         }
 
         // Optional ETL quirk: Day-0 outcome leakage stamps near-index acute outcomes onto tx start_day
@@ -1214,8 +1293,10 @@ pub fn project_to_omop(
 
         let mut cur_day = t.start_day;
         if cur_day < obs_periods[0].start_day && t.stop_day >= obs_periods[0].start_day {
+            // Draw first observed refill offset unconditionally without clamping to `t.stop_day`
+            // (never pulls refills backward onto future `true_death_day`!).
             let jitter = (rng.next_u64() % (supply.min(30) as u64)) as i32;
-            cur_day = (obs_periods[0].start_day + jitter).min(t.stop_day);
+            cur_day = obs_periods[0].start_day.saturating_add(jitter);
         }
 
         // Emit full-duration refill series with nominal dispensed `days_supply` (10/30/60)
@@ -1607,7 +1688,7 @@ pub fn project_to_omop(
             .any(|t| t.ingredient_concept_id == ing_id && t.start_day <= day && day <= t.stop_day)
     };
 
-    let mut ou_tracker = OuTracker::default();
+    let ou_field = BioOuField::new(spec.seed, latent.person_id, cal_start, cal_end, bio_lab_rng);
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
     let is_female = latent.gender_concept_id == GENDER_FEMALE;
 
@@ -1624,9 +1705,8 @@ pub fn project_to_omop(
             on_ing_at(DRUG_EMPAGLIFLOZIN.1, pl.day) || on_ing_at(DRUG_GLIPIZIDE.1, pl.day);
         let on_statin = on_ing_at(DRUG_ATORVASTATIN.1, pl.day);
 
-        // Advance biological OU physiology unconditionally on biological stream, then apply
-        // site-specific lab completeness lens (e.g. claims order-only labs -> value = NULL).
-        let bio_val = ou_tracker.sample(
+        // Evaluate site-invariant biological OU physiology, then apply site completeness lens
+        let bio_val = ou_field.sample(
             pl.lab,
             &latent,
             pl.day,
@@ -1641,7 +1721,6 @@ pub fn project_to_omop(
             on_met,
             on_dm2,
             on_statin,
-            bio_lab_rng,
         );
         let observed_val = if rng.next_bernoulli(spec.site.lab_value_completeness) {
             Some(bio_val)

@@ -127,10 +127,11 @@ class ClinicalModel:
         if (
             isinstance(self.negative_control_count, bool)
             or not isinstance(self.negative_control_count, int)
-            or self.negative_control_count < 0
+            or not 0 <= self.negative_control_count <= 25
         ):
             raise SpecificationError(
-                f"negative_control_count must be an integer >= 0, got {self.negative_control_count}"
+                f"negative_control_count must be an integer in 0..=25, "
+                f"got {self.negative_control_count}"
             )
         if (
             isinstance(self.background_cloud_size, bool)

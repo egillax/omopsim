@@ -357,8 +357,18 @@ fn integrate_trajectory(
     }
 
     if outcome == OracleOutcome::Death {
+        // Layer 1 Stage-5 Gompertz mortality starts on `cal_start + 1` (zero mortality on `cal_start`).
+        let death_start_f = eff_start_f.max(f64::from(cal_start.saturating_add(1)));
+        if t_end_f <= death_start_f {
+            return CompetingRiskSummary {
+                true_risk: 0.0,
+                true_survival: 1.0,
+                true_competing_death_risk: 0.0,
+                true_annual_hazard: 0.0,
+            };
+        }
         return exact_all_cause_death_piecewise(
-            eff_start_f,
+            death_start_f,
             t_end_f,
             birth_day,
             base_death_eta,
@@ -388,6 +398,7 @@ fn integrate_trajectory(
             cuts.push(df);
         }
     };
+    push_cut(cal_start.saturating_add(1));
     for m in &state.death_mods {
         push_cut(m.start_day);
         push_cut(m.end_day);
@@ -460,10 +471,12 @@ fn integrate_trajectory(
         }
         let s_i = s.floor() as i32;
         let mid = 0.5 * (s + e);
-        let mut death_shift = 0.0;
-        for m in &state.death_mods {
-            if f64::from(m.start_day) <= mid && f64::from(m.end_day) >= mid {
-                death_shift += m.log_hr;
+        let mut death_shift = if s_i <= cal_start { -1000.0 } else { 0.0 };
+        if death_shift >= 0.0 {
+            for m in &state.death_mods {
+                if f64::from(m.start_day) <= mid && f64::from(m.end_day) >= mid {
+                    death_shift += m.log_hr;
+                }
             }
         }
 
@@ -737,6 +750,8 @@ fn eval_one(
     let base_ppi_win = match intervention {
         TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, cal_end_excl)),
         TreatmentIntervention::Ppi(PpiArm::None) => None,
+        // Under do(no_nsaid), co-prescribed NSAID-gastroprotection PPI stops with the NSAID.
+        TreatmentIntervention::Nsaid(NsaidArm::None) if init_nsaid != NsaidArm::None => None,
         _ => {
             if init_on_ppi {
                 Some((t0, cal_end_excl))
@@ -753,14 +768,20 @@ fn eval_one(
         0.0
     } else {
         match outcome {
-            OracleOutcome::Death => exact_all_cause_death_piecewise(
-                f64::from(eff_t0),
-                f64::from(eff_t0),
-                birth_day,
-                base_death_eta,
-                &base_death_mods,
-            )
-            .true_annual_hazard,
+            OracleOutcome::Death => {
+                if eff_t0 <= cal_start {
+                    0.0
+                } else {
+                    exact_all_cause_death_piecewise(
+                        f64::from(eff_t0),
+                        f64::from(eff_t0),
+                        birth_day,
+                        base_death_eta,
+                        &base_death_mods,
+                    )
+                    .true_annual_hazard
+                }
+            }
             OracleOutcome::GiBleed => {
                 if last_gi_day != NO_DAY && eff_t0 < last_gi_day.saturating_add(GI_BLEED_REFRACTORY_DAYS)
                 {
@@ -861,8 +882,8 @@ fn eval_one(
         ((i64::from(cal_start) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
     let covid_start = ymd_to_days(2020, 3, 1).max(f_start);
 
-    let mut sum_risk = 0.0;
-    let mut sum_risk_sq = 0.0;
+    let mut mean_risk = 0.0;
+    let mut m2_risk = 0.0;
     let mut sum_surv = 0.0;
     let mut sum_death = 0.0;
     let seed_mix = spec.seed ^ (t0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1220,7 +1241,7 @@ fn eval_one(
             if let Some(d) = ckd_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end,
+                    end_day: cal_end_excl,
                     log_hr: DEATH_SHIFT_CKD,
                 });
             }
@@ -1229,7 +1250,7 @@ fn eval_one(
             if let Some(d) = malig_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end,
+                    end_day: cal_end_excl,
                     log_hr: DEATH_SHIFT_MALIG,
                 });
             }
@@ -1238,7 +1259,7 @@ fn eval_one(
             if let Some(d) = dem_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end,
+                    end_day: cal_end_excl,
                     log_hr: DEATH_SHIFT_DEMENTIA,
                 });
             }
@@ -1282,7 +1303,7 @@ fn eval_one(
             changed = true;
             death_mods.push(DeathModifier {
                 start_day: d,
-                end_day: d.saturating_add(DEATH_SPIKE_AMI_DAYS).min(cal_end),
+                end_day: d.saturating_add(DEATH_SPIKE_AMI_DAYS).min(cal_end_excl),
                 log_hr: DEATH_SPIKE_AMI,
             });
         }
@@ -1304,7 +1325,7 @@ fn eval_one(
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: cd,
-                    end_day: cal_end,
+                    end_day: cal_end_excl,
                     log_hr: DEATH_SHIFT_CHF,
                 });
             }
@@ -1350,7 +1371,7 @@ fn eval_one(
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: d.saturating_add(DEATH_SPIKE_STROKE_DAYS).min(cal_end),
+                    end_day: d.saturating_add(DEATH_SPIKE_STROKE_DAYS).min(cal_end_excl),
                     log_hr: DEATH_SPIKE_STROKE,
                 });
             }
@@ -1464,6 +1485,37 @@ fn eval_one(
             }
         }
         triggers.sort_unstable();
+
+        // Pre-index recent pneumonia (within 0..3 days before index, without prior post-pneumonia
+        // sepsis) still carries a live 1..=4 day conditional probability of triggering sepsis.
+        if last_pneum_day != NO_DAY
+            && last_pneum_day <= t0
+            && t0 - last_pneum_day < 4
+            && (last_sepsis_day == NO_DAY || last_sepsis_day < last_pneum_day)
+        {
+            let age_p = ((i64::from(last_pneum_day) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR
+                - 50.0)
+                / 18.0;
+            let p_ip = sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]);
+            let p_sep = sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p);
+            let p_tot = p_ip * p_sep;
+            let elapsed = (t0 - last_pneum_day).clamp(0, 4) as f64;
+            let rem = 4.0 - elapsed;
+            let p_cond = ((p_tot * (rem / 4.0)) / (1.0 - p_tot * (elapsed / 4.0)).max(1e-12))
+                .clamp(0.0, 1.0);
+            if trng.next_bernoulli(p_cond) {
+                let sd = t0 + 1 + (trng.next_uniform_open01() * rem) as i32;
+                if sd <= cal_end {
+                    changed = true;
+                    death_mods.push(DeathModifier {
+                        start_day: sd,
+                        end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(cal_end_excl),
+                        log_hr: DEATH_SPIKE_SEPSIS,
+                    });
+                }
+            }
+        }
+
         let rem_pneum = 3_usize.saturating_sub(prior_pneum_count);
         let pneum_start = if last_pneum_day != NO_DAY {
             f_start.max(last_pneum_day.saturating_add(30))
@@ -1556,20 +1608,22 @@ fn eval_one(
             )
         };
 
-        sum_risk += traj_summary.true_risk;
-        sum_risk_sq += traj_summary.true_risk * traj_summary.true_risk;
+        // Welford's online mean/variance prevents catastrophic cancellation on constant risks
+        let k_f = (m + 1) as f64;
+        let r = traj_summary.true_risk;
+        let delta = r - mean_risk;
+        mean_risk += delta / k_f;
+        m2_risk += delta * (r - mean_risk);
         sum_surv += traj_summary.true_survival;
         sum_death += traj_summary.true_competing_death_risk;
     }
 
     let m_f = RB_TRAJECTORIES as f64;
     let inv_m = 1.0 / m_f;
-    let mean_risk = (sum_risk * inv_m).clamp(0.0, 1.0);
-    let var_num = (sum_risk_sq - m_f * mean_risk * mean_risk).max(0.0);
-    let se_risk = (var_num / (m_f * (m_f - 1.0))).sqrt();
+    let se_risk = (m2_risk.max(0.0) / (m_f * (m_f - 1.0))).sqrt();
     Ok((
         CompetingRiskSummary {
-            true_risk: mean_risk,
+            true_risk: mean_risk.clamp(0.0, 1.0),
             true_survival: (sum_surv * inv_m).clamp(0.0, 1.0),
             true_competing_death_risk: (sum_death * inv_m).clamp(0.0, 1.0),
             true_annual_hazard: initial_event_rate,

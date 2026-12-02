@@ -26,7 +26,7 @@
 
 ### 1.3 Empty Schema-Complete v5.4 Stubs (`cdm.*`)
 Created with exact OMOP CDM v5.4 DDL so `DQD v5.4` and `Achilles` never fail on missing tables:
-`device_exposure`, `specimen`, `note`, `note_nlp`, `cost`, `dose_era`, `episode`, `episode_event`, `metadata`, `cohort`, `cohort_definition`.
+`device_exposure`, `specimen`, `note`, `note_nlp`, `cost`, `dose_era`, `episode`, `episode_event`, `fact_relationship`, `metadata`, `source_to_concept_map`, `cohort`, `cohort_definition`.
 
 ### 1.4 Isolated Ground-Truth Oracle Tables (`oracle.*`)
 Never mixed into `cdm.*`:

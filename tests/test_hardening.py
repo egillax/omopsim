@@ -578,24 +578,46 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
                     # On GP/Linked both are ~0; on Claims both draw independently from same prior
                     assert abs(float(early_starts[0]) - float(early_starts[1])) < 45.0
 
-                # Post-AMI drugs must NEVER precede AMI IP visit_start_date (lag stays on cond_day)
-                pre_ami_rx = con.execute(
+                # Post-AMI Metoprolol (1307046) must NEVER precede AMI IP visit_start_date
+                ami_rx = con.execute(
                     """
-                    WITH ami_v AS (
-                        SELECT c.person_id, MIN(v.visit_start_date) AS admit_d
-                        FROM condition_occurrence c
-                        JOIN visit_occurrence v ON v.visit_occurrence_id = c.visit_occurrence_id
-                        WHERE c.condition_concept_id = 312327
-                          AND v.visit_concept_id = 9201
-                        GROUP BY c.person_id
+                    WITH ami_ip AS (
+                        SELECT vd.person_id, MIN(v.visit_start_date) AS admit_d
+                        FROM visit_detail vd
+                        JOIN visit_occurrence v
+                          ON v.visit_occurrence_id = vd.visit_occurrence_id
+                        JOIN oracle.oracle_disease_onset o
+                          ON o.person_id = vd.person_id
+                         AND o.condition_concept_id = 312327
+                         AND o.true_onset_date = v.visit_start_date
+                        GROUP BY vd.person_id
                     )
-                    SELECT COUNT(*) FROM ami_v a
+                    SELECT COUNT(*) AS n_matched,
+                           COUNT(*) FILTER (WHERE t.index_date < a.admit_d) AS n_pre
+                    FROM ami_ip a
                     JOIN oracle.oracle_treatment t
-                      ON t.person_id = a.person_id AND t.pathway = 'cad_ami'
-                    WHERE t.index_date < a.admit_d
+                      ON t.person_id = a.person_id
+                     AND t.ingredient_concept_id = 1307046
                     """
                 ).fetchone()
-                assert pre_ami_rx is not None and pre_ami_rx[0] == 0
+                assert ami_rx is not None and ami_rx[0] > 0 and ami_rx[1] == 0
+
+                # Zero pre-registration drug fills piled onto future death_date within first 30d
+                early_death_fills = con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM oracle.oracle_person p
+                    JOIN oracle.oracle_treatment t
+                      ON t.person_id = p.person_id AND t.index_date < DATE '2016-01-01'
+                    JOIN drug_exposure d
+                      ON d.person_id = p.person_id
+                     AND d.drug_concept_id = t.drug_concept_id
+                     AND d.drug_exposure_start_date = p.true_death_date
+                    WHERE p.true_death_date IS NOT NULL
+                      AND p.true_death_date < DATE '2016-01-31'
+                    """
+                ).fetchone()
+                assert early_death_fills is not None and early_death_fills[0] <= 2
 
                 # oracle_treatment.true_propensity: (0,1) causal, (0,1] pathway, NULL background
                 bad_prop = con.execute(
@@ -731,6 +753,8 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
     with pytest.raises(osim.SpecificationError):
         osim.EtlQuirks(truncate_lookback_days=30.5)  # type: ignore[arg-type]
     with pytest.raises(osim.SpecificationError):
+        osim.ClinicalModel.general_population(negative_control_count=26)
+    with pytest.raises(osim.SpecificationError):
         dataclasses.replace(osim.SiteProfile.preset("gp"), median_obs_years=1e6)
 
     # 6. Atomic overwrite=False guards + DuckDB SQL keyword schema quoting + validator corruption
@@ -764,9 +788,26 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
             "chronological_preceding_visits",
         ),
         (
+            "self_loop_preceding_visit",
+            "UPDATE visit_occurrence SET preceding_visit_occurrence_id = visit_occurrence_id "
+            "WHERE visit_occurrence_id = (SELECT MIN(visit_occurrence_id) FROM visit_occurrence)",
+            "chronological_preceding_visits",
+        ),
+        (
             "out_of_visit_measurement",
             "UPDATE measurement SET measurement_datetime = TIMESTAMP '1999-01-01 00:00:00' "
             "WHERE measurement_id = (SELECT MIN(measurement_id) FROM measurement)",
+            "events_within_linked_visit",
+        ),
+        (
+            "out_of_visit_condition_datetime",
+            "UPDATE condition_occurrence "
+            "SET condition_start_datetime = CAST(condition_start_date AS TIMESTAMP) "
+            "WHERE condition_occurrence_id = ("
+            "  SELECT MIN(c.condition_occurrence_id) FROM condition_occurrence c "
+            "  JOIN visit_occurrence v ON v.visit_occurrence_id = c.visit_occurrence_id "
+            "  WHERE v.visit_concept_id = 9202"
+            ")",
             "events_within_linked_visit",
         ),
         (
@@ -792,3 +833,76 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
             )
         finally:
             con_bad.close()
+
+    # 7. Pass-3 regression checks: t0 < cal_start death=0, pending pre-index pneumonia->sepsis,
+    #    site-invariant biological BMI across GP vs EHR, and mismatched cdm/oracle detection
+    pop_cross = osim.Population(n=400, calendar=("2016-01-01", "2024-12-31"))
+    clin_cross = osim.ClinicalModel.general_population(background_cloud_size=0)
+    gp_dir = tmp_path / "cross_gp"
+    ehr_dir = tmp_path / "cross_ehr"
+    osim.Simulation(
+        population=pop_cross, clinical=clin_cross, site=osim.SiteProfile.preset("gp"), seed=314
+    ).generate(gp_dir, oracle=True).close()
+    osim.Simulation(
+        population=pop_cross, clinical=clin_cross, site=osim.SiteProfile.preset("ehr"), seed=314
+    ).generate(ehr_dir, oracle=True).close()
+
+    # Exact site-invariant biological BMI on every shared (person_id, day) between GP and EHR
+    con_cmp = duckdb.connect(":memory:")
+    try:
+        m_gp = str((gp_dir / "cdm" / "measurement.parquet").resolve()).replace("'", "''")
+        m_ehr = str((ehr_dir / "cdm" / "measurement.parquet").resolve()).replace("'", "''")
+        bmi_cmp = con_cmp.execute(
+            f"""
+            SELECT COUNT(*) AS n_shared,
+                   COUNT(*) FILTER (WHERE ABS(g.value_as_number - e.value_as_number) > 1e-9)
+                       AS n_diff
+            FROM read_parquet('{m_gp}') g
+            JOIN read_parquet('{m_ehr}') e
+              ON e.person_id = g.person_id
+             AND e.measurement_concept_id = g.measurement_concept_id
+             AND e.measurement_date = g.measurement_date
+            WHERE g.measurement_concept_id = 3038553
+              AND g.value_as_number IS NOT NULL
+              AND e.value_as_number IS NOT NULL
+            """
+        ).fetchone()
+        assert bmi_cmp is not None and bmi_cmp[0] > 0 and bmi_cmp[1] == 0
+    finally:
+        con_cmp.close()
+
+    # Pre-calendar t0 = 2015-12-31, horizon = 1 covers only 2016-01-01 where mortality == 0
+    orc_gp = osim.OracleHandle.open(gp_dir)
+    p_pre = orc_gp.predict_risk(
+        {"person_id": [1, 2, 3], "cohort_start_date": ["2015-12-31"] * 3},
+        "death",
+        horizon_days=1,
+    )
+    assert np.all(p_pre["true_risk"].to_numpy() == 0.0)
+
+    # Pre-index pneumonia on t0 strictly elevates 4-day death risk vs pneumonia 5 days ago
+    _, feat = orc_gp._prepare_cohort_features(
+        {"person_id": [1], "cohort_start_date": ["2020-06-01"]}, "death"
+    )
+    t0_val = int(feat["index_days"][0])
+    feat_now = {k: v.copy() for k, v in feat.items()}
+    feat_now["prior_counts"][0] = 1 << 24
+    feat_now["last_pneum_days"][0] = t0_val
+    feat_old = {k: v.copy() for k, v in feat.items()}
+    feat_old["prior_counts"][0] = 1 << 24
+    feat_old["last_pneum_days"][0] = t0_val - 5
+    r_now = float(
+        orc_gp._call_native_risk(orc_gp.spec_json(), "death", 4.0, "observed", feat_now)[0][0]
+    )
+    r_old = float(
+        orc_gp._call_native_risk(orc_gp.spec_json(), "death", 4.0, "observed", feat_old)[0][0]
+    )
+    assert r_now > r_old
+
+    # OracleHandle.open detects mismatched cdm/ vs oracle/ directories
+    mixed = tmp_path / "mixed_root"
+    mixed.mkdir()
+    (mixed / "cdm").symlink_to(gp_dir / "cdm")
+    (mixed / "oracle").symlink_to(ehr_dir / "oracle")
+    with pytest.raises(osim.SpecificationError):
+        osim.OracleHandle.open(mixed)

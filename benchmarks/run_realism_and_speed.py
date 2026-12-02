@@ -12,10 +12,192 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import date
 from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
 
 import omopsim as osim
 from omopsim.io import load_parquet_into_duckdb
+
+
+def _binary_auroc(y_true: np.ndarray, scores: np.ndarray) -> float:
+    y = np.asarray(y_true, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    order = np.argsort(s, kind="mergesort")
+    ss = s[order]
+    ranks = np.empty_like(order, dtype=np.float64)
+    n = len(ss)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and ss[j] == ss[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + 1 + j)
+        i = j
+    n1 = float((y == 1).sum())
+    n0 = float((y == 0).sum())
+    return (float(ranks[y == 1].sum()) - n1 * (n1 + 1.0) / 2.0) / (n1 * n0)
+
+
+def benchmark_oracle_and_mnar(work_dir: Path) -> None:
+    """Measure exact (t0, t0+H] Oracle calibration (N=25k) and prospective EHR MNAR AUROC (N=5k)."""
+    print("\n=== Oracle Calibration (N=25,000, window=(2016-01-01, 2017-12-31]) ===")
+    n = 25_000
+    sim = osim.Simulation(
+        population=osim.Population(n=n, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+        site=osim.SiteProfile.preset("gp"),
+        seed=2026,
+    )
+    with sim.generate(work_dir / "oracle_25k", oracle=True) as run:
+        assert run.oracle is not None
+        con = run.to_duckdb(":memory:", materialize=False)
+        try:
+            cohort = pa.table(
+                {
+                    "person_id": pa.array(range(1, n + 1), type=pa.int64()),
+                    "cohort_start_date": pa.array([date(2016, 1, 1)] * n, type=pa.date32()),
+                }
+            )
+            targets = [
+                (
+                    "death",
+                    "SELECT CASE WHEN true_death_date IS NOT NULL "
+                    "AND true_death_date > DATE '2016-01-01' "
+                    "AND true_death_date <= DATE '2017-12-31' THEN 1 ELSE 0 END AS y "
+                    "FROM oracle.oracle_person ORDER BY person_id",
+                ),
+                (
+                    "gi_bleed",
+                    "WITH f AS (SELECT person_id, MIN(true_onset_date) AS d "
+                    "FROM oracle.oracle_disease_onset "
+                    "WHERE condition_concept_id=192671 AND true_onset_date > DATE '2016-01-01' "
+                    "GROUP BY 1) "
+                    "SELECT CASE WHEN f.d IS NOT NULL AND f.d <= DATE '2017-12-31' "
+                    "AND (p.true_death_date IS NULL OR f.d <= p.true_death_date) "
+                    "THEN 1 ELSE 0 END AS y "
+                    "FROM oracle.oracle_person p LEFT JOIN f ON f.person_id=p.person_id "
+                    "ORDER BY p.person_id",
+                ),
+                (
+                    "stroke",
+                    "WITH f AS (SELECT person_id, MIN(true_onset_date) AS d "
+                    "FROM oracle.oracle_disease_onset "
+                    "WHERE condition_concept_id=443454 AND true_onset_date > DATE '2016-01-01' "
+                    "GROUP BY 1) "
+                    "SELECT CASE WHEN f.d IS NOT NULL AND f.d <= DATE '2017-12-31' "
+                    "AND (p.true_death_date IS NULL OR f.d <= p.true_death_date) "
+                    "THEN 1 ELSE 0 END AS y "
+                    "FROM oracle.oracle_person p LEFT JOIN f ON f.person_id=p.person_id "
+                    "ORDER BY p.person_id",
+                ),
+                (
+                    "ami",
+                    "WITH f AS (SELECT person_id, MIN(true_onset_date) AS d "
+                    "FROM oracle.oracle_disease_onset "
+                    "WHERE condition_concept_id=312327 AND true_onset_date > DATE '2016-01-01' "
+                    "GROUP BY 1) "
+                    "SELECT CASE WHEN f.d IS NOT NULL AND f.d <= DATE '2017-12-31' "
+                    "AND (p.true_death_date IS NULL OR f.d <= p.true_death_date) "
+                    "THEN 1 ELSE 0 END AS y "
+                    "FROM oracle.oracle_person p LEFT JOIN f ON f.person_id=p.person_id "
+                    "ORDER BY p.person_id",
+                ),
+                (
+                    "139099",
+                    "WITH f AS (SELECT person_id, MIN(true_onset_date) AS d "
+                    "FROM oracle.oracle_disease_onset "
+                    "WHERE condition_concept_id=139099 AND true_onset_date > DATE '2016-01-01' "
+                    "GROUP BY 1) "
+                    "SELECT CASE WHEN f.d IS NOT NULL AND f.d <= DATE '2017-12-31' "
+                    "AND (p.true_death_date IS NULL OR f.d <= p.true_death_date) "
+                    "THEN 1 ELSE 0 END AS y "
+                    "FROM oracle.oracle_person p LEFT JOIN f ON f.person_id=p.person_id "
+                    "ORDER BY p.person_id",
+                ),
+            ]
+            for name, sql in targets:
+                pr = run.oracle.predict_risk(cohort, name, horizon_days=730.0)
+                p = pr["true_risk"].to_numpy()
+                se_mc = pr["true_risk_se"].to_numpy()
+                y = con.execute(sql).fetchnumpy()["y"].astype(np.int64)
+                eo = float(p.sum()) / max(int(y.sum()), 1)
+                se = float(np.sqrt(p.mean() * (1.0 - p.mean()) / n))
+                z = (float(y.mean()) - float(p.mean())) / se
+                print(
+                    f"  2016 {name:10s} | O={int(y.sum()):4d} | E={float(p.sum()):6.1f} | "
+                    f"E/O={eo:.4f} | z={z:+.2f} | AUROC={_binary_auroc(y, p):.4f} | "
+                    f"mean_mc_se={float(se_mc.mean()):.5f}"
+                )
+        finally:
+            con.close()
+
+    print("\n=== Prospective EHR MNAR Lab Ordering (N=5,000, yr-1 landmark) ===")
+    sim_e = osim.Simulation(
+        population=osim.Population(n=5_000, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=200),
+        site=osim.SiteProfile.preset("ehr"),
+        seed=555,
+    )
+    with sim_e.generate(work_dir / "ehr_mnar_5k", oracle=True) as run_e:
+        assert run_e.oracle is not None
+        con_e = run_e.to_duckdb(":memory:", materialize=False)
+        try:
+            rows = con_e.execute(
+                """
+                WITH obs AS (
+                    SELECT person_id, observation_period_start_date AS s0
+                    FROM observation_period
+                ),
+                l1 AS (
+                    SELECT m.person_id,
+                           COUNT(*) AS n1,
+                           SUM(CASE
+                               WHEN CAST(SUBSTR(m.measurement_time, 1, 2) AS INT) < 7
+                                 OR CAST(SUBSTR(m.measurement_time, 1, 2) AS INT) >= 19
+                               THEN 1 ELSE 0 END) AS noff1
+                    FROM measurement m
+                    JOIN obs o ON o.person_id = m.person_id
+                    WHERE m.measurement_date <= o.s0 + INTERVAL 365 DAY
+                    GROUP BY m.person_id
+                )
+                SELECT p.person_id,
+                       (o.s0 + INTERVAL 365 DAY)::DATE AS idx_d,
+                       COALESCE(l1.n1, 0) AS labs_yr1,
+                       COALESCE(l1.noff1, 0) / GREATEST(COALESCE(l1.n1, 0), 1.0) AS off_yr1,
+                       CASE WHEN p.true_death_date IS NOT NULL
+                                 AND p.true_death_date > o.s0 + INTERVAL 365 DAY
+                            THEN 1 ELSE 0 END AS died_after_yr1,
+                       CASE WHEN p.true_death_date IS NULL
+                                 OR p.true_death_date > o.s0 + INTERVAL 365 DAY
+                            THEN 1 ELSE 0 END AS alive_yr1
+                FROM oracle.oracle_person p
+                JOIN obs o ON o.person_id = p.person_id
+                LEFT JOIN l1 ON l1.person_id = p.person_id
+                ORDER BY p.person_id
+                """
+            ).fetchnumpy()
+            m = rows["alive_yr1"] == 1
+            po = run_e.oracle.predict_risk(
+                {
+                    "person_id": rows["person_id"][m],
+                    "cohort_start_date": pa.array(rows["idx_d"][m]).cast(pa.date32()),
+                },
+                "death",
+                horizon_days=365.25 * 8.0,
+            )
+            a_yr1 = _binary_auroc(rows["died_after_yr1"][m], rows["labs_yr1"][m])
+            a_off1 = _binary_auroc(rows["died_after_yr1"][m], rows["off_yr1"][m])
+            a_bayes = _binary_auroc(rows["died_after_yr1"][m], po["true_risk"].to_numpy())
+            print(
+                f"  Prospective yr-1 landmark (n={int(m.sum()):,d}): "
+                f"yr1_lab_count AUROC={a_yr1:.4f} | yr1_offhours_frac AUROC={a_off1:.4f} | "
+                f"Oracle Bayes ceiling={a_bayes:.4f}"
+            )
+        finally:
+            con_e.close()
 
 
 def _peak_rss_mb() -> float:
@@ -111,7 +293,7 @@ def benchmark_scaling(sizes: tuple[int, ...], work_dir: Path) -> None:
         )
         m2 = json.loads(p2.stdout.strip().splitlines()[-1])
         print(
-            f"N={n:>9,d} | rows={m1['rows']:>11,d} | "
+            f"N={n:>9,d} | clinical_rows={m1['rows']:>11,d} | "
             f"Parquet={m1['t_pq']:6.2f}s ({m1['pq_mb']:6.1f} MB, RSS={m1['pq_rss_mb']:6.1f} MB) | "
             f"DuckDB={m2['t_ddb']:6.2f}s ({m2['ddb_mb']:7.1f} MB, RSS={m2['ddb_rss_mb']:6.1f} MB)"
         )
@@ -177,6 +359,8 @@ def main() -> None:
     )
     parser.add_argument("--worker-parquet", nargs=2, metavar=("N", "OUT_DIR"))
     parser.add_argument("--worker-duckdb", nargs=2, metavar=("PQ_DIR", "DB_PATH"))
+    parser.add_argument("--worker-sites", metavar="WORK_DIR")
+    parser.add_argument("--worker-oracle", metavar="WORK_DIR")
     args = parser.parse_args()
     if args.worker_parquet is not None:
         _run_worker_parquet(int(args.worker_parquet[0]), Path(args.worker_parquet[1]))
@@ -184,9 +368,18 @@ def main() -> None:
     if args.worker_duckdb is not None:
         _run_worker_duckdb(Path(args.worker_duckdb[0]), Path(args.worker_duckdb[1]))
         return
+    if args.worker_sites is not None:
+        benchmark_site_profiles(Path(args.worker_sites))
+        return
+    if args.worker_oracle is not None:
+        benchmark_oracle_and_mnar(Path(args.worker_oracle))
+        return
     with tempfile.TemporaryDirectory(prefix="omopsim_bench_") as td:
         work = Path(td)
-        benchmark_site_profiles(work)
+        # Run each heavy stage in its own fresh child process so Linux fork() never inflates
+        # worker ru_maxrss floors from earlier parent allocations.
+        subprocess.run([sys.executable, __file__, "--worker-sites", str(work)], check=True)
+        subprocess.run([sys.executable, __file__, "--worker-oracle", str(work)], check=True)
         benchmark_scaling(tuple(args.sizes), work)
 
 

@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 
 from omopsim._errors import OmopsimError, SpecificationError
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 # Key OHDSI analytical indexes applied after bulk COPY when create_indexes=True
 _CDM_INDEX_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -248,6 +248,11 @@ def load_parquet_into_postgresql(
         pq_file = cdm_dir / f"{table}.parquet"
         if not pq_file.is_file():
             raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+    if include_oracle and oracle_dir.is_dir():
+        for table in oracle_tables:
+            pq_file = oracle_dir / f"{table}.parquet"
+            if not pq_file.is_file():
+                raise FileNotFoundError(f"Expected oracle Parquet table not found: {pq_file}")
 
     con = driver.connect(url)
     try:
