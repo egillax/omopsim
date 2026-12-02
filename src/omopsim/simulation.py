@@ -14,7 +14,11 @@ from omopsim import _native
 from omopsim._errors import SpecificationError, VocabularyError
 from omopsim._spec import SPEC_SCHEMA_VERSION, canonical_spec_json, spec_sha256
 from omopsim.clinical import ClinicalModel
-from omopsim.io import copy_vocab_to_cdm, load_parquet_into_duckdb
+from omopsim.io import (
+    copy_vocab_to_cdm,
+    load_parquet_into_duckdb,
+    load_parquet_into_postgresql,
+)
 from omopsim.oracle import OracleHandle
 from omopsim.population import Population
 from omopsim.site import SiteProfile
@@ -63,6 +67,31 @@ class SimulationRun:
             cdm_schema=cdm_schema,
             oracle_schema=oracle_schema,
             materialize=materialize,
+            overwrite=overwrite,
+        )
+
+    def to_postgresql(
+        self,
+        url: str,
+        *,
+        cdm_schema: str = "cdm",
+        oracle_schema: str = "oracle",
+        cohort_schema: str | None = "results",
+        include_vocab: bool = True,
+        include_oracle: bool = True,
+        create_indexes: bool = True,
+        overwrite: bool = True,
+    ) -> dict[str, int]:
+        """Bulk-load the generated OMOP CDM v5.4 (and optional oracle) into PostgreSQL via ADBC."""
+        return load_parquet_into_postgresql(
+            self.parquet_dir,
+            url,
+            cdm_schema=cdm_schema,
+            oracle_schema=oracle_schema,
+            cohort_schema=cohort_schema,
+            include_vocab=include_vocab,
+            include_oracle=include_oracle,
+            create_indexes=create_indexes,
             overwrite=overwrite,
         )
 
@@ -165,10 +194,12 @@ class Simulation:
             target_dir = Path(out_dir)
             target_dir.mkdir(parents=True, exist_ok=True)
 
+        native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
         row_counts = _native.generate_parquet(
             spec_json,
             digest,
             str(target_dir),
+            vocab_dir=native_vocab_dir,
             oracle=oracle,
             num_threads=num_threads,
         )

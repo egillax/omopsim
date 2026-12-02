@@ -6,6 +6,7 @@
 //! - Sequential 1-based `int32`-safe primary keys (`< 2^31 - 1` up to ~10M patients).
 //! - Constant bounded memory `O(chunk_size)` via chunked Arrow `RecordBatch` streaming.
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use crate::calendar::{days_to_timestamp_us, days_to_ymd, parse_iso_date};
 use crate::lens::{project_to_omop, ObservedPerson, TYPE_DEATH_CERT};
 use crate::rng::{Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
+use crate::vocab_index::VocabIndex;
 
 const CDM_VERSION_STR: &str = "v5.4";
 const CDM_VERSION_CONCEPT_ID: i32 = 756265;
@@ -885,11 +887,13 @@ pub fn generate_to_parquet(
     spec_json: &str,
     spec_sha256: &str,
     out_dir: &Path,
+    vocab_dir: Option<&Path>,
     write_oracle: bool,
     num_threads: Option<usize>,
 ) -> Result<GenerationStats, String> {
     let cal_start = parse_iso_date(&spec.population.calendar_start)?;
     let cal_end = parse_iso_date(&spec.population.calendar_end)?;
+    let vocab = VocabIndex::load_optional(vocab_dir)?;
 
     let cdm_dir = out_dir.join("cdm");
     fs::create_dir_all(&cdm_dir)
@@ -982,7 +986,7 @@ pub fn generate_to_parquet(
                     let mut site_rng =
                         Pcg64::for_person(spec.seed, pid as u64, StreamDomain::SiteObservation);
                     let latent = simulate_latent_person(pid, spec, cal_start, cal_end, &mut bio_rng);
-                    project_to_omop(latent, spec, cal_start, cal_end, &mut site_rng)
+                    project_to_omop(latent, spec, &vocab, cal_start, cal_end, &mut site_rng)
                 })
                 .collect()
         };
@@ -992,28 +996,34 @@ pub fn generate_to_parquet(
             None => sim_chunk(),
         };
 
-        // Flush this chunk into Parquet writers with deterministic sequential 1-based IDs
-        flush_chunk(
-            &chunk_persons,
-            &mut seq,
-            &mut stats,
-            (&s_person, &mut w_person),
-            (&s_obs_p, &mut w_obs_p),
-            (&s_death, &mut w_death),
-            (&s_visit, &mut w_visit),
-            (&s_vdet, &mut w_vdet),
-            (&s_cond, &mut w_cond),
-            (&s_cera, &mut w_cera),
-            (&s_drug, &mut w_drug),
-            (&s_dera, &mut w_dera),
-            (&s_meas, &mut w_meas),
-            (&s_obs, &mut w_obs),
-            (&s_proc, &mut w_proc),
-            (&s_payer, &mut w_payer),
-            (&s_operson, w_operson.as_mut()),
-            (&s_oonset, w_oonset.as_mut()),
-            (&s_otreat, w_otreat.as_mut()),
-        )?;
+        // Flush this chunk into Parquet writers in parallel with deterministic sequential IDs
+        let mut do_flush = || {
+            flush_chunk(
+                &chunk_persons,
+                &mut seq,
+                &mut stats,
+                (&s_person, &mut w_person),
+                (&s_obs_p, &mut w_obs_p),
+                (&s_death, &mut w_death),
+                (&s_visit, &mut w_visit),
+                (&s_vdet, &mut w_vdet),
+                (&s_cond, &mut w_cond),
+                (&s_cera, &mut w_cera),
+                (&s_drug, &mut w_drug),
+                (&s_dera, &mut w_dera),
+                (&s_meas, &mut w_meas),
+                (&s_obs, &mut w_obs),
+                (&s_proc, &mut w_proc),
+                (&s_payer, &mut w_payer),
+                (&s_operson, w_operson.as_mut()),
+                (&s_oonset, w_oonset.as_mut()),
+                (&s_otreat, w_otreat.as_mut()),
+            )
+        };
+        match &custom_pool {
+            Some(pool) => pool.install(do_flush)?,
+            None => do_flush()?,
+        }
 
         start_pid = end_pid + 1;
     }
@@ -1072,6 +1082,18 @@ fn flush_chunk(
     otreat_out: (&SchemaRef, Option<&mut ArrowWriter<File>>),
 ) -> Result<(), String> {
     let n = persons.len();
+    let n_op: usize = persons.iter().map(|p| p.obs_periods.len()).sum();
+    let n_v: usize = persons.iter().map(|p| p.visits.len()).sum();
+    let n_vd: usize = persons.iter().map(|p| p.visit_details.len()).sum();
+    let n_c: usize = persons.iter().map(|p| p.conditions.len()).sum();
+    let n_ce: usize = persons.iter().map(|p| p.condition_eras.len()).sum();
+    let n_dr: usize = persons.iter().map(|p| p.drugs.len()).sum();
+    let n_de: usize = persons.iter().map(|p| p.drug_eras.len()).sum();
+    let n_m: usize = persons.iter().map(|p| p.measurements.len()).sum();
+    let n_o: usize = persons.iter().map(|p| p.observations.len()).sum();
+    let n_pr: usize = persons.iter().map(|p| p.procedures.len()).sum();
+
+    let mut fmt_buf = String::with_capacity(32);
 
     // Person builders
     let mut p_id = Int64Builder::with_capacity(n);
@@ -1085,38 +1107,38 @@ fn flush_chunk(
     let mut p_loc = Int64Builder::with_capacity(n);
     let mut p_prov = Int64Builder::with_capacity(n);
     let mut p_cs = Int64Builder::with_capacity(n);
-    let mut p_src = StringBuilder::with_capacity(n, n * 12);
-    let mut p_gsrc = StringBuilder::with_capacity(n, n * 2);
+    let mut p_src = StringBuilder::with_capacity(n, n * 10);
+    let mut p_gsrc = StringBuilder::with_capacity(n, n);
     let mut p_gsrc_id = Int32Builder::with_capacity(n);
-    let mut p_rsrc = StringBuilder::with_capacity(n, n * 8);
+    let mut p_rsrc = StringBuilder::with_capacity(n, n * 6);
     let mut p_rsrc_id = Int32Builder::with_capacity(n);
     let mut p_esrc = StringBuilder::with_capacity(n, n * 12);
     let mut p_esrc_id = Int32Builder::with_capacity(n);
 
     // Obs period & payer builders
-    let mut op_id = Int64Builder::new();
-    let mut op_pid = Int64Builder::new();
-    let mut op_s = Date32Builder::new();
-    let mut op_e = Date32Builder::new();
-    let mut op_t = Int32Builder::new();
+    let mut op_id = Int64Builder::with_capacity(n_op);
+    let mut op_pid = Int64Builder::with_capacity(n_op);
+    let mut op_s = Date32Builder::with_capacity(n_op);
+    let mut op_e = Date32Builder::with_capacity(n_op);
+    let mut op_t = Int32Builder::with_capacity(n_op);
 
-    let mut pp_id = Int64Builder::new();
-    let mut pp_pid = Int64Builder::new();
-    let mut pp_s = Date32Builder::new();
-    let mut pp_e = Date32Builder::new();
-    let mut pp_pc = Int32Builder::new();
-    let mut pp_ps = StringBuilder::new();
-    let mut pp_psc = Int32Builder::new();
-    let mut pp_plc = Int32Builder::new();
-    let mut pp_pls = StringBuilder::new();
-    let mut pp_plsc = Int32Builder::new();
-    let mut pp_sc = Int32Builder::new();
-    let mut pp_ss = StringBuilder::new();
-    let mut pp_ssc = Int32Builder::new();
-    let mut pp_fam = StringBuilder::new();
-    let mut pp_stc = Int32Builder::new();
-    let mut pp_sts = StringBuilder::new();
-    let mut pp_stsc = Int32Builder::new();
+    let mut pp_id = Int64Builder::with_capacity(n_op);
+    let mut pp_pid = Int64Builder::with_capacity(n_op);
+    let mut pp_s = Date32Builder::with_capacity(n_op);
+    let mut pp_e = Date32Builder::with_capacity(n_op);
+    let mut pp_pc = Int32Builder::with_capacity(n_op);
+    let mut pp_ps = StringBuilder::with_capacity(n_op, n_op * 11);
+    let mut pp_psc = Int32Builder::with_capacity(n_op);
+    let mut pp_plc = Int32Builder::with_capacity(n_op);
+    let mut pp_pls = StringBuilder::with_capacity(n_op, n_op * 13);
+    let mut pp_plsc = Int32Builder::with_capacity(n_op);
+    let mut pp_sc = Int32Builder::with_capacity(n_op);
+    let mut pp_ss = StringBuilder::with_capacity(n_op, 0);
+    let mut pp_ssc = Int32Builder::with_capacity(n_op);
+    let mut pp_fam = StringBuilder::with_capacity(n_op, 0);
+    let mut pp_stc = Int32Builder::with_capacity(n_op);
+    let mut pp_sts = StringBuilder::with_capacity(n_op, 0);
+    let mut pp_stsc = Int32Builder::with_capacity(n_op);
 
     // Death builders
     let mut d_pid = Int64Builder::new();
@@ -1128,167 +1150,167 @@ fn flush_chunk(
     let mut d_csrc_id = Int32Builder::new();
 
     // Visit & visit_detail builders
-    let mut v_id = Int64Builder::new();
-    let mut v_pid = Int64Builder::new();
-    let mut v_cid = Int32Builder::new();
-    let mut v_sd = Date32Builder::new();
-    let mut v_sdt = TimestampMicrosecondBuilder::new();
-    let mut v_ed = Date32Builder::new();
-    let mut v_edt = TimestampMicrosecondBuilder::new();
-    let mut v_type = Int32Builder::new();
-    let mut v_prov = Int64Builder::new();
-    let mut v_cs = Int64Builder::new();
-    let mut v_src = StringBuilder::new();
-    let mut v_src_id = Int32Builder::new();
-    let mut v_adm_id = Int32Builder::new();
-    let mut v_adm_src = StringBuilder::new();
-    let mut v_dis_id = Int32Builder::new();
-    let mut v_dis_src = StringBuilder::new();
-    let mut v_prev = Int64Builder::new();
+    let mut v_id = Int64Builder::with_capacity(n_v);
+    let mut v_pid = Int64Builder::with_capacity(n_v);
+    let mut v_cid = Int32Builder::with_capacity(n_v);
+    let mut v_sd = Date32Builder::with_capacity(n_v);
+    let mut v_sdt = TimestampMicrosecondBuilder::with_capacity(n_v);
+    let mut v_ed = Date32Builder::with_capacity(n_v);
+    let mut v_edt = TimestampMicrosecondBuilder::with_capacity(n_v);
+    let mut v_type = Int32Builder::with_capacity(n_v);
+    let mut v_prov = Int64Builder::with_capacity(n_v);
+    let mut v_cs = Int64Builder::with_capacity(n_v);
+    let mut v_src = StringBuilder::with_capacity(n_v, n_v * 5);
+    let mut v_src_id = Int32Builder::with_capacity(n_v);
+    let mut v_adm_id = Int32Builder::with_capacity(n_v);
+    let mut v_adm_src = StringBuilder::with_capacity(n_v, 0);
+    let mut v_dis_id = Int32Builder::with_capacity(n_v);
+    let mut v_dis_src = StringBuilder::with_capacity(n_v, 0);
+    let mut v_prev = Int64Builder::with_capacity(n_v);
 
-    let mut vd_id = Int64Builder::new();
-    let mut vd_pid = Int64Builder::new();
-    let mut vd_cid = Int32Builder::new();
-    let mut vd_sd = Date32Builder::new();
-    let mut vd_sdt = TimestampMicrosecondBuilder::new();
-    let mut vd_ed = Date32Builder::new();
-    let mut vd_edt = TimestampMicrosecondBuilder::new();
-    let mut vd_type = Int32Builder::new();
-    let mut vd_prov = Int64Builder::new();
-    let mut vd_cs = Int64Builder::new();
-    let mut vd_src = StringBuilder::new();
-    let mut vd_src_id = Int32Builder::new();
-    let mut vd_adm_id = Int32Builder::new();
-    let mut vd_adm_src = StringBuilder::new();
-    let mut vd_dis_src = StringBuilder::new();
-    let mut vd_dis_id = Int32Builder::new();
-    let mut vd_prev = Int64Builder::new();
-    let mut vd_parent = Int64Builder::new();
-    let mut vd_vo_id = Int64Builder::new();
+    let mut vd_id = Int64Builder::with_capacity(n_vd);
+    let mut vd_pid = Int64Builder::with_capacity(n_vd);
+    let mut vd_cid = Int32Builder::with_capacity(n_vd);
+    let mut vd_sd = Date32Builder::with_capacity(n_vd);
+    let mut vd_sdt = TimestampMicrosecondBuilder::with_capacity(n_vd);
+    let mut vd_ed = Date32Builder::with_capacity(n_vd);
+    let mut vd_edt = TimestampMicrosecondBuilder::with_capacity(n_vd);
+    let mut vd_type = Int32Builder::with_capacity(n_vd);
+    let mut vd_prov = Int64Builder::with_capacity(n_vd);
+    let mut vd_cs = Int64Builder::with_capacity(n_vd);
+    let mut vd_src = StringBuilder::with_capacity(n_vd, n_vd * 7);
+    let mut vd_src_id = Int32Builder::with_capacity(n_vd);
+    let mut vd_adm_id = Int32Builder::with_capacity(n_vd);
+    let mut vd_adm_src = StringBuilder::with_capacity(n_vd, 0);
+    let mut vd_dis_src = StringBuilder::with_capacity(n_vd, 0);
+    let mut vd_dis_id = Int32Builder::with_capacity(n_vd);
+    let mut vd_prev = Int64Builder::with_capacity(n_vd);
+    let mut vd_parent = Int64Builder::with_capacity(n_vd);
+    let mut vd_vo_id = Int64Builder::with_capacity(n_vd);
 
     // Condition & condition_era builders
-    let mut c_id = Int64Builder::new();
-    let mut c_pid = Int64Builder::new();
-    let mut c_cid = Int32Builder::new();
-    let mut c_sd = Date32Builder::new();
-    let mut c_sdt = TimestampMicrosecondBuilder::new();
-    let mut c_ed = Date32Builder::new();
-    let mut c_edt = TimestampMicrosecondBuilder::new();
-    let mut c_type = Int32Builder::new();
-    let mut c_stat = Int32Builder::new();
-    let mut c_stop = StringBuilder::new();
-    let mut c_prov = Int64Builder::new();
-    let mut c_vo = Int64Builder::new();
-    let mut c_vd = Int64Builder::new();
-    let mut c_src = StringBuilder::new();
-    let mut c_src_id = Int32Builder::new();
-    let mut c_stsrc = StringBuilder::new();
+    let mut c_id = Int64Builder::with_capacity(n_c);
+    let mut c_pid = Int64Builder::with_capacity(n_c);
+    let mut c_cid = Int32Builder::with_capacity(n_c);
+    let mut c_sd = Date32Builder::with_capacity(n_c);
+    let mut c_sdt = TimestampMicrosecondBuilder::with_capacity(n_c);
+    let mut c_ed = Date32Builder::with_capacity(n_c);
+    let mut c_edt = TimestampMicrosecondBuilder::with_capacity(n_c);
+    let mut c_type = Int32Builder::with_capacity(n_c);
+    let mut c_stat = Int32Builder::with_capacity(n_c);
+    let mut c_stop = StringBuilder::with_capacity(n_c, 0);
+    let mut c_prov = Int64Builder::with_capacity(n_c);
+    let mut c_vo = Int64Builder::with_capacity(n_c);
+    let mut c_vd = Int64Builder::with_capacity(n_c);
+    let mut c_src = StringBuilder::with_capacity(n_c, n_c * 7);
+    let mut c_src_id = Int32Builder::with_capacity(n_c);
+    let mut c_stsrc = StringBuilder::with_capacity(n_c, n_c * 9);
 
-    let mut ce_id = Int64Builder::new();
-    let mut ce_pid = Int64Builder::new();
-    let mut ce_cid = Int32Builder::new();
-    let mut ce_sd = Date32Builder::new();
-    let mut ce_ed = Date32Builder::new();
-    let mut ce_cnt = Int32Builder::new();
+    let mut ce_id = Int64Builder::with_capacity(n_ce);
+    let mut ce_pid = Int64Builder::with_capacity(n_ce);
+    let mut ce_cid = Int32Builder::with_capacity(n_ce);
+    let mut ce_sd = Date32Builder::with_capacity(n_ce);
+    let mut ce_ed = Date32Builder::with_capacity(n_ce);
+    let mut ce_cnt = Int32Builder::with_capacity(n_ce);
 
     // Drug & drug_era builders
-    let mut dr_id = Int64Builder::new();
-    let mut dr_pid = Int64Builder::new();
-    let mut dr_cid = Int32Builder::new();
-    let mut dr_sd = Date32Builder::new();
-    let mut dr_sdt = TimestampMicrosecondBuilder::new();
-    let mut dr_ed = Date32Builder::new();
-    let mut dr_edt = TimestampMicrosecondBuilder::new();
-    let mut dr_ved = Date32Builder::new();
-    let mut dr_type = Int32Builder::new();
-    let mut dr_stop = StringBuilder::new();
-    let mut dr_ref = Int32Builder::new();
-    let mut dr_qty = Float64Builder::new();
-    let mut dr_ds = Int32Builder::new();
-    let mut dr_sig = StringBuilder::new();
-    let mut dr_route = Int32Builder::new();
-    let mut dr_lot = StringBuilder::new();
-    let mut dr_prov = Int64Builder::new();
-    let mut dr_vo = Int64Builder::new();
-    let mut dr_vd = Int64Builder::new();
-    let mut dr_src = StringBuilder::new();
-    let mut dr_src_id = Int32Builder::new();
-    let mut dr_rsrc = StringBuilder::new();
-    let mut dr_dsrc = StringBuilder::new();
+    let mut dr_id = Int64Builder::with_capacity(n_dr);
+    let mut dr_pid = Int64Builder::with_capacity(n_dr);
+    let mut dr_cid = Int32Builder::with_capacity(n_dr);
+    let mut dr_sd = Date32Builder::with_capacity(n_dr);
+    let mut dr_sdt = TimestampMicrosecondBuilder::with_capacity(n_dr);
+    let mut dr_ed = Date32Builder::with_capacity(n_dr);
+    let mut dr_edt = TimestampMicrosecondBuilder::with_capacity(n_dr);
+    let mut dr_ved = Date32Builder::with_capacity(n_dr);
+    let mut dr_type = Int32Builder::with_capacity(n_dr);
+    let mut dr_stop = StringBuilder::with_capacity(n_dr, 0);
+    let mut dr_ref = Int32Builder::with_capacity(n_dr);
+    let mut dr_qty = Float64Builder::with_capacity(n_dr);
+    let mut dr_ds = Int32Builder::with_capacity(n_dr);
+    let mut dr_sig = StringBuilder::with_capacity(n_dr, 0);
+    let mut dr_route = Int32Builder::with_capacity(n_dr);
+    let mut dr_lot = StringBuilder::with_capacity(n_dr, 0);
+    let mut dr_prov = Int64Builder::with_capacity(n_dr);
+    let mut dr_vo = Int64Builder::with_capacity(n_dr);
+    let mut dr_vd = Int64Builder::with_capacity(n_dr);
+    let mut dr_src = StringBuilder::with_capacity(n_dr, n_dr * 10);
+    let mut dr_src_id = Int32Builder::with_capacity(n_dr);
+    let mut dr_rsrc = StringBuilder::with_capacity(n_dr, 0);
+    let mut dr_dsrc = StringBuilder::with_capacity(n_dr, 0);
 
-    let mut de_id = Int64Builder::new();
-    let mut de_pid = Int64Builder::new();
-    let mut de_cid = Int32Builder::new();
-    let mut de_sd = Date32Builder::new();
-    let mut de_ed = Date32Builder::new();
-    let mut de_cnt = Int32Builder::new();
-    let mut de_gap = Int32Builder::new();
+    let mut de_id = Int64Builder::with_capacity(n_de);
+    let mut de_pid = Int64Builder::with_capacity(n_de);
+    let mut de_cid = Int32Builder::with_capacity(n_de);
+    let mut de_sd = Date32Builder::with_capacity(n_de);
+    let mut de_ed = Date32Builder::with_capacity(n_de);
+    let mut de_cnt = Int32Builder::with_capacity(n_de);
+    let mut de_gap = Int32Builder::with_capacity(n_de);
 
     // Measurement builders
-    let mut m_id = Int64Builder::new();
-    let mut m_pid = Int64Builder::new();
-    let mut m_cid = Int32Builder::new();
-    let mut m_d = Date32Builder::new();
-    let mut m_dt = TimestampMicrosecondBuilder::new();
-    let mut m_time = StringBuilder::new();
-    let mut m_type = Int32Builder::new();
-    let mut m_op = Int32Builder::new();
-    let mut m_val = Float64Builder::new();
-    let mut m_vcid = Int32Builder::new();
-    let mut m_uid = Int32Builder::new();
-    let mut m_rl = Float64Builder::new();
-    let mut m_rh = Float64Builder::new();
-    let mut m_prov = Int64Builder::new();
-    let mut m_vo = Int64Builder::new();
-    let mut m_vd = Int64Builder::new();
-    let mut m_src = StringBuilder::new();
-    let mut m_src_id = Int32Builder::new();
-    let mut m_usrc = StringBuilder::new();
-    let mut m_usrc_id = Int32Builder::new();
-    let mut m_vsrc = StringBuilder::new();
-    let mut m_ev_id = Int64Builder::new();
-    let mut m_ev_fid = Int32Builder::new();
+    let mut m_id = Int64Builder::with_capacity(n_m);
+    let mut m_pid = Int64Builder::with_capacity(n_m);
+    let mut m_cid = Int32Builder::with_capacity(n_m);
+    let mut m_d = Date32Builder::with_capacity(n_m);
+    let mut m_dt = TimestampMicrosecondBuilder::with_capacity(n_m);
+    let mut m_time = StringBuilder::with_capacity(n_m, n_m * 8);
+    let mut m_type = Int32Builder::with_capacity(n_m);
+    let mut m_op = Int32Builder::with_capacity(n_m);
+    let mut m_val = Float64Builder::with_capacity(n_m);
+    let mut m_vcid = Int32Builder::with_capacity(n_m);
+    let mut m_uid = Int32Builder::with_capacity(n_m);
+    let mut m_rl = Float64Builder::with_capacity(n_m);
+    let mut m_rh = Float64Builder::with_capacity(n_m);
+    let mut m_prov = Int64Builder::with_capacity(n_m);
+    let mut m_vo = Int64Builder::with_capacity(n_m);
+    let mut m_vd = Int64Builder::with_capacity(n_m);
+    let mut m_src = StringBuilder::with_capacity(n_m, n_m * 7);
+    let mut m_src_id = Int32Builder::with_capacity(n_m);
+    let mut m_usrc = StringBuilder::with_capacity(n_m, n_m * 6);
+    let mut m_usrc_id = Int32Builder::with_capacity(n_m);
+    let mut m_vsrc = StringBuilder::with_capacity(n_m, n_m * 6);
+    let mut m_ev_id = Int64Builder::with_capacity(n_m);
+    let mut m_ev_fid = Int32Builder::with_capacity(n_m);
 
     // Observation builders
-    let mut o_id = Int64Builder::new();
-    let mut o_pid = Int64Builder::new();
-    let mut o_cid = Int32Builder::new();
-    let mut o_d = Date32Builder::new();
-    let mut o_dt = TimestampMicrosecondBuilder::new();
-    let mut o_type = Int32Builder::new();
-    let mut o_vnum = Float64Builder::new();
-    let mut o_vstr = StringBuilder::new();
-    let mut o_vcid = Int32Builder::new();
-    let mut o_qcid = Int32Builder::new();
-    let mut o_uid = Int32Builder::new();
-    let mut o_prov = Int64Builder::new();
-    let mut o_vo = Int64Builder::new();
-    let mut o_vd = Int64Builder::new();
-    let mut o_src = StringBuilder::new();
-    let mut o_src_id = Int32Builder::new();
-    let mut o_usrc = StringBuilder::new();
-    let mut o_qsrc = StringBuilder::new();
-    let mut o_vsrc = StringBuilder::new();
-    let mut o_ev_id = Int64Builder::new();
-    let mut o_ev_fid = Int32Builder::new();
+    let mut o_id = Int64Builder::with_capacity(n_o);
+    let mut o_pid = Int64Builder::with_capacity(n_o);
+    let mut o_cid = Int32Builder::with_capacity(n_o);
+    let mut o_d = Date32Builder::with_capacity(n_o);
+    let mut o_dt = TimestampMicrosecondBuilder::with_capacity(n_o);
+    let mut o_type = Int32Builder::with_capacity(n_o);
+    let mut o_vnum = Float64Builder::with_capacity(n_o);
+    let mut o_vstr = StringBuilder::with_capacity(n_o, n_o * 12);
+    let mut o_vcid = Int32Builder::with_capacity(n_o);
+    let mut o_qcid = Int32Builder::with_capacity(n_o);
+    let mut o_uid = Int32Builder::with_capacity(n_o);
+    let mut o_prov = Int64Builder::with_capacity(n_o);
+    let mut o_vo = Int64Builder::with_capacity(n_o);
+    let mut o_vd = Int64Builder::with_capacity(n_o);
+    let mut o_src = StringBuilder::with_capacity(n_o, n_o * 10);
+    let mut o_src_id = Int32Builder::with_capacity(n_o);
+    let mut o_usrc = StringBuilder::with_capacity(n_o, 0);
+    let mut o_qsrc = StringBuilder::with_capacity(n_o, 0);
+    let mut o_vsrc = StringBuilder::with_capacity(n_o, n_o * 12);
+    let mut o_ev_id = Int64Builder::with_capacity(n_o);
+    let mut o_ev_fid = Int32Builder::with_capacity(n_o);
 
     // Procedure builders
-    let mut pr_id = Int64Builder::new();
-    let mut pr_pid = Int64Builder::new();
-    let mut pr_cid = Int32Builder::new();
-    let mut pr_sd = Date32Builder::new();
-    let mut pr_sdt = TimestampMicrosecondBuilder::new();
-    let mut pr_ed = Date32Builder::new();
-    let mut pr_edt = TimestampMicrosecondBuilder::new();
-    let mut pr_type = Int32Builder::new();
-    let mut pr_mod = Int32Builder::new();
-    let mut pr_qty = Int32Builder::new();
-    let mut pr_prov = Int64Builder::new();
-    let mut pr_vo = Int64Builder::new();
-    let mut pr_vd = Int64Builder::new();
-    let mut pr_src = StringBuilder::new();
-    let mut pr_src_id = Int32Builder::new();
-    let mut pr_msrc = StringBuilder::new();
+    let mut pr_id = Int64Builder::with_capacity(n_pr);
+    let mut pr_pid = Int64Builder::with_capacity(n_pr);
+    let mut pr_cid = Int32Builder::with_capacity(n_pr);
+    let mut pr_sd = Date32Builder::with_capacity(n_pr);
+    let mut pr_sdt = TimestampMicrosecondBuilder::with_capacity(n_pr);
+    let mut pr_ed = Date32Builder::with_capacity(n_pr);
+    let mut pr_edt = TimestampMicrosecondBuilder::with_capacity(n_pr);
+    let mut pr_type = Int32Builder::with_capacity(n_pr);
+    let mut pr_mod = Int32Builder::with_capacity(n_pr);
+    let mut pr_qty = Int32Builder::with_capacity(n_pr);
+    let mut pr_prov = Int64Builder::with_capacity(n_pr);
+    let mut pr_vo = Int64Builder::with_capacity(n_pr);
+    let mut pr_vd = Int64Builder::with_capacity(n_pr);
+    let mut pr_src = StringBuilder::with_capacity(n_pr, n_pr * 12);
+    let mut pr_src_id = Int32Builder::with_capacity(n_pr);
+    let mut pr_msrc = StringBuilder::with_capacity(n_pr, 0);
 
     // Oracle builders
     let write_oracle = operson_out.1.is_some();
@@ -1340,10 +1362,19 @@ fn flush_chunk(
         p_loc.append_value(lp.location_id);
         p_prov.append_value(lp.provider_id);
         p_cs.append_value(lp.care_site_id);
-        p_src.append_value(format!("P{pid:09}"));
+        fmt_buf.clear();
+        let _ = write!(&mut fmt_buf, "P{pid:09}");
+        p_src.append_value(&fmt_buf);
         p_gsrc.append_value(if lp.gender_concept_id == 8532 { "F" } else { "M" });
         p_gsrc_id.append_value(0);
-        p_rsrc.append_value(format!("R{}", lp.race_concept_id));
+        p_rsrc.append_value(match lp.race_concept_id {
+            8527 => "R8527",
+            8516 => "R8516",
+            8515 => "R8515",
+            8557 => "R8557",
+            8657 => "R8657",
+            _ => "R0",
+        });
         p_rsrc_id.append_value(0);
         p_esrc.append_value(if lp.ethnicity_concept_id == 38003563 { "Hispanic" } else { "Not Hispanic" });
         p_esrc_id.append_value(0);
@@ -1406,7 +1437,13 @@ fn flush_chunk(
             v_type.append_value(v.visit_type_concept_id);
             v_prov.append_value(v.provider_id);
             v_cs.append_value(v.care_site_id);
-            v_src.append_value(format!("V{}", v.visit_concept_id));
+            v_src.append_value(match v.visit_concept_id {
+                9201 => "V9201",
+                9202 => "V9202",
+                9203 => "V9203",
+                32037 => "V32037",
+                _ => "V0",
+            });
             v_src_id.append_value(0);
             v_adm_id.append_value(0);
             v_adm_src.append_null();
@@ -1433,7 +1470,11 @@ fn flush_chunk(
             vd_type.append_value(vd.visit_detail_type_concept_id);
             vd_prov.append_value(vd.provider_id);
             vd_cs.append_value(vd.care_site_id);
-            vd_src.append_value(format!("VD{}", vd.visit_detail_concept_id));
+            vd_src.append_value(match vd.visit_detail_concept_id {
+                9201 => "VD9201",
+                32037 => "VD32037",
+                _ => "VD0",
+            });
             vd_src_id.append_value(0);
             vd_adm_id.append_value(0);
             vd_adm_src.append_null();
@@ -1461,7 +1502,7 @@ fn flush_chunk(
             c_prov.append_value(c.provider_id);
             c_vo.append_value(visit_global_ids[c.visit_local_idx]);
             c_vd.append_option(c.visit_detail_local_idx.map(|idx| vdet_global_ids[idx]));
-            c_src.append_value(c.source_value);
+            c_src.append_value(c.source_value.as_ref());
             c_src_id.append_value(c.source_concept_id);
             c_stsrc.append_value(if c.status_concept_id == 32902 { "PRIMARY" } else { "SECONDARY" });
             stats.conditions += 1;
@@ -1499,7 +1540,9 @@ fn flush_chunk(
             dr_prov.append_value(dr.provider_id);
             dr_vo.append_value(visit_global_ids[dr.visit_local_idx]);
             dr_vd.append_null();
-            dr_src.append_value(format!("RX{}", dr.concept_id));
+            fmt_buf.clear();
+            let _ = write!(&mut fmt_buf, "RX{}", dr.concept_id);
+            dr_src.append_value(&fmt_buf);
             dr_src_id.append_value(dr.concept_id);
             dr_rsrc.append_null();
             dr_dsrc.append_null();
@@ -1541,7 +1584,14 @@ fn flush_chunk(
             m_usrc.append_value(m.unit_source_value);
             m_usrc_id.append_value(m.unit_concept_id);
             match m.value_as_number {
-                Some(v) => m_vsrc.append_value(format!("{v:.2}")),
+                Some(v) => {
+                    let scaled = (v * 100.0).round() as i64;
+                    let whole = scaled / 100;
+                    let frac = (scaled % 100).abs();
+                    fmt_buf.clear();
+                    let _ = write!(&mut fmt_buf, "{whole}.{frac:02}");
+                    m_vsrc.append_value(&fmt_buf);
+                }
                 None => m_vsrc.append_null(),
             }
             m_ev_id.append_null();
@@ -1565,7 +1615,9 @@ fn flush_chunk(
             o_prov.append_value(o.provider_id);
             o_vo.append_value(visit_global_ids[o.visit_local_idx]);
             o_vd.append_null();
-            o_src.append_value(format!("OBS{}", o.concept_id));
+            fmt_buf.clear();
+            let _ = write!(&mut fmt_buf, "OBS{}", o.concept_id);
+            o_src.append_value(&fmt_buf);
             o_src_id.append_value(o.concept_id);
             o_usrc.append_null();
             o_qsrc.append_null();
@@ -1590,7 +1642,9 @@ fn flush_chunk(
             pr_prov.append_value(pr.provider_id);
             pr_vo.append_value(visit_global_ids[pr.visit_local_idx]);
             pr_vd.append_null();
-            pr_src.append_value(format!("PROC{}", pr.concept_id));
+            fmt_buf.clear();
+            let _ = write!(&mut fmt_buf, "PROC{}", pr.concept_id);
+            pr_src.append_value(&fmt_buf);
             pr_src_id.append_value(pr.concept_id);
             pr_msrc.append_null();
             stats.procedures += 1;
@@ -1631,15 +1685,24 @@ fn flush_chunk(
         }
     }
 
-    let write_batch = |schema: &SchemaRef, w: &mut ArrowWriter<File>, cols: Vec<ArrayRef>| -> Result<(), String> {
+    // Build all RecordBatches and compress/write all 16 Parquet tables concurrently via Rayon
+    fn push_job<'a>(
+        jobs: &mut Vec<(&'a mut ArrowWriter<File>, RecordBatch)>,
+        schema: &SchemaRef,
+        w: &'a mut ArrowWriter<File>,
+        cols: Vec<ArrayRef>,
+    ) -> Result<(), String> {
         let batch = RecordBatch::try_new(schema.clone(), cols).map_err(|e| e.to_string())?;
         if batch.num_rows() > 0 {
-            w.write(&batch).map_err(|e| e.to_string())?;
+            jobs.push((w, batch));
         }
         Ok(())
-    };
+    }
 
-    write_batch(
+    let mut jobs: Vec<(&mut ArrowWriter<File>, RecordBatch)> = Vec::with_capacity(16);
+
+    push_job(
+        &mut jobs,
         person_out.0,
         person_out.1,
         vec![
@@ -1664,7 +1727,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         obs_p_out.0,
         obs_p_out.1,
         vec![
@@ -1676,7 +1740,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         payer_out.0,
         payer_out.1,
         vec![
@@ -1700,7 +1765,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         death_out.0,
         death_out.1,
         vec![
@@ -1714,7 +1780,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         visit_out.0,
         visit_out.1,
         vec![
@@ -1738,7 +1805,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         vdet_out.0,
         vdet_out.1,
         vec![
@@ -1764,7 +1832,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         cond_out.0,
         cond_out.1,
         vec![
@@ -1787,7 +1856,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         cera_out.0,
         cera_out.1,
         vec![
@@ -1800,7 +1870,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         drug_out.0,
         drug_out.1,
         vec![
@@ -1830,7 +1901,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         dera_out.0,
         dera_out.1,
         vec![
@@ -1844,7 +1916,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         meas_out.0,
         meas_out.1,
         vec![
@@ -1874,7 +1947,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         obs_out.0,
         obs_out.1,
         vec![
@@ -1902,7 +1976,8 @@ fn flush_chunk(
         ],
     )?;
 
-    write_batch(
+    push_job(
+        &mut jobs,
         proc_out.0,
         proc_out.1,
         vec![
@@ -1926,7 +2001,8 @@ fn flush_chunk(
     )?;
 
     if let Some(w) = operson_out.1 {
-        write_batch(
+        push_job(
+        &mut jobs,
             operson_out.0,
             w,
             vec![
@@ -1948,7 +2024,8 @@ fn flush_chunk(
         )?;
     }
     if let Some(w) = oonset_out.1 {
-        write_batch(
+        push_job(
+        &mut jobs,
             oonset_out.0,
             w,
             vec![
@@ -1961,7 +2038,8 @@ fn flush_chunk(
         )?;
     }
     if let Some(w) = otreat_out.1 {
-        write_batch(
+        push_job(
+        &mut jobs,
             otreat_out.0,
             w,
             vec![
@@ -1975,6 +2053,9 @@ fn flush_chunk(
             ],
         )?;
     }
+
+    jobs.into_par_iter()
+        .try_for_each(|(w, batch)| w.write(&batch).map_err(|e| e.to_string()))?;
 
     Ok(())
 }

@@ -17,6 +17,7 @@ def generate_parquet(
     spec_json: str,
     spec_sha256: str,
     out_dir: str,
+    vocab_dir: str | None = None,
     oracle: bool = True,
     num_threads: int | None = None,
 ) -> dict[str, int]: ...

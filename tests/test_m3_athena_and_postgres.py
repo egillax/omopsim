@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import omopsim as osim
+from omopsim._cli import main as cli_main
+from omopsim.io import VOCABULARY_TABLES, load_parquet_into_postgresql
+from omopsim.io._postgres import create_table_ddl, index_ddl_statements
+from omopsim.vocab import core_vocab_dir
+from omopsim.vocab._athena import BACKGROUND_CLOUD_FILENAME, LEAF_INDEX_FILENAME
+
+
+def _build_mock_athena_zip(zip_path: Path) -> None:
+    """Build a realistic tab-delimited Athena .zip archive with extra granular leaf SNOMED codes."""
+    vdir = core_vocab_dir()
+    con = duckdb.connect(":memory:")
+    try:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for tbl in VOCABULARY_TABLES:
+                pq_path = str((vdir / f"{tbl}.parquet").resolve()).replace("'", "''")
+                if tbl == "concept":
+                    rows = con.execute(
+                        f"""
+                        SELECT
+                            concept_id, concept_name, domain_id, vocabulary_id, concept_class_id,
+                            COALESCE(standard_concept, '') AS standard_concept,
+                            concept_code,
+                            STRFTIME(valid_start_date, '%Y%m%d') AS valid_start_date,
+                            STRFTIME(valid_end_date, '%Y%m%d') AS valid_end_date,
+                            COALESCE(invalid_reason, '') AS invalid_reason
+                        FROM read_parquet('{pq_path}')
+                        WHERE concept_id < 2000000000
+                        """
+                    ).fetchall()
+                    extra_concepts = [
+                        # Granular T2DM leaf descendants + mapped ICD-10-CM source codes
+                        (
+                            4193704,
+                            "Type 2 diabetes mellitus without complication leaf",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_LEAF_1",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            4099651,
+                            "Hyperglycemia due to type 2 diabetes mellitus leaf",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_LEAF_2",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            35206888,
+                            "Type 2 diabetes mellitus with hyperglycemia",
+                            "Condition",
+                            "ICD10CM",
+                            "5-char billing code",
+                            "",
+                            "E11.65",
+                            "20151001",
+                            "20991231",
+                            "",
+                        ),
+                        # Granular GI bleed leaf descendant + ICD-10-CM
+                        (
+                            4318535,
+                            "Upper gastrointestinal hemorrhage leaf",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_LEAF_3",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            35208467,
+                            "Hematemesis",
+                            "Condition",
+                            "ICD10CM",
+                            "4-char billing code",
+                            "",
+                            "K92.0",
+                            "20151001",
+                            "20991231",
+                            "",
+                        ),
+                    ]
+                    # 40 realistic Athena SNOMED background conditions
+                    for idx in range(40):
+                        extra_concepts.append(
+                            (
+                                40_000_001 + idx,
+                                f"Athena background condition {idx + 1}",
+                                "Condition",
+                                "SNOMED",
+                                "Clinical Finding",
+                                "S",
+                                f"ATH_BG_{idx + 1:03d}",
+                                "19700101",
+                                "20991231",
+                                "",
+                            )
+                        )
+                    header = (
+                        "concept_id\tconcept_name\tdomain_id\tvocabulary_id\tconcept_class_id\t"
+                        "standard_concept\tconcept_code\tvalid_start_date\tvalid_end_date\t"
+                        "invalid_reason\n"
+                    )
+                    lines = [header] + ["\t".join(str(x) for x in r) + "\n" for r in rows]
+                    lines.extend("\t".join(str(x) for x in r) + "\n" for r in extra_concepts)
+                    zf.writestr("CONCEPT.csv", "".join(lines))
+
+                elif tbl == "concept_ancestor":
+                    rows = con.execute(
+                        f"""
+                        SELECT ancestor_concept_id, descendant_concept_id,
+                               min_levels_of_separation, max_levels_of_separation
+                        FROM read_parquet('{pq_path}')
+                        WHERE ancestor_concept_id < 2000000000
+                          AND descendant_concept_id < 2000000000
+                        """
+                    ).fetchall()
+                    extra_anc = [
+                        (201826, 4193704, 1, 1),
+                        (201820, 4193704, 2, 2),
+                        (441840, 4193704, 5, 5),
+                        (4193704, 4193704, 0, 0),
+                        (201826, 4099651, 1, 1),
+                        (201820, 4099651, 2, 2),
+                        (441840, 4099651, 5, 5),
+                        (4099651, 4099651, 0, 0),
+                        (192671, 4318535, 1, 1),
+                        (441840, 4318535, 4, 4),
+                        (4318535, 4318535, 0, 0),
+                    ]
+                    for idx in range(40):
+                        cid = 40_000_001 + idx
+                        extra_anc.append((cid, cid, 0, 0))
+                        extra_anc.append((441840, cid, 4, 4))
+                    header = (
+                        "ancestor_concept_id\tdescendant_concept_id\t"
+                        "min_levels_of_separation\tmax_levels_of_separation\n"
+                    )
+                    lines = [header] + ["\t".join(str(x) for x in r) + "\n" for r in rows]
+                    lines.extend("\t".join(str(x) for x in r) + "\n" for r in extra_anc)
+                    zf.writestr("CONCEPT_ANCESTOR.csv", "".join(lines))
+
+                elif tbl == "concept_relationship":
+                    rows = con.execute(
+                        f"""
+                        SELECT concept_id_1, concept_id_2, relationship_id,
+                               STRFTIME(valid_start_date, '%Y%m%d'),
+                               STRFTIME(valid_end_date, '%Y%m%d'),
+                               COALESCE(invalid_reason, '')
+                        FROM read_parquet('{pq_path}')
+                        """
+                    ).fetchall()
+                    extra_rel = [
+                        (35206888, 4099651, "Maps to", "20151001", "20991231", ""),
+                        (35208467, 4318535, "Maps to", "20151001", "20991231", ""),
+                    ]
+                    header = (
+                        "concept_id_1\tconcept_id_2\trelationship_id\t"
+                        "valid_start_date\tvalid_end_date\tinvalid_reason\n"
+                    )
+                    lines = [header] + ["\t".join(str(x) for x in r) + "\n" for r in rows]
+                    lines.extend("\t".join(str(x) for x in r) + "\n" for r in extra_rel)
+                    zf.writestr("CONCEPT_RELATIONSHIP.csv", "".join(lines))
+
+                else:
+                    cols_info = con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet('{pq_path}')"
+                    ).fetchall()
+                    col_names = [c[0] for c in cols_info]
+                    select_exprs = []
+                    for cname, ctype, *_ in cols_info:
+                        if ctype == "DATE":
+                            select_exprs.append(f"STRFTIME({cname}, '%Y%m%d')")
+                        else:
+                            select_exprs.append(f"COALESCE(CAST({cname} AS VARCHAR), '')")
+                    rows = con.execute(
+                        f"SELECT {', '.join(select_exprs)} FROM read_parquet('{pq_path}')"
+                    ).fetchall()
+                    header = "\t".join(col_names) + "\n"
+                    lines = [header] + ["\t".join(str(x) for x in r) + "\n" for r in rows]
+                    zf.writestr(f"{tbl.upper()}.csv", "".join(lines))
+    finally:
+        con.close()
+
+
+def test_athena_compile_and_granular_leaf_scattering_e2e(tmp_path: Path) -> None:
+    zip_path = tmp_path / "athena_mock.zip"
+    _build_mock_athena_zip(zip_path)
+
+    cache_dir = tmp_path / "athena_cache"
+    assert cli_main(["vocab", "compile", str(zip_path), "-o", str(cache_dir)]) == 0
+    for tbl in VOCABULARY_TABLES:
+        assert (cache_dir / f"{tbl}.parquet").is_file()
+    assert (cache_dir / LEAF_INDEX_FILENAME).is_file()
+    assert (cache_dir / BACKGROUND_CLOUD_FILENAME).is_file()
+
+    pop = osim.Population(n=1_000, calendar=("2016-01-01", "2024-12-31"))
+    clin = osim.ClinicalModel.general_population(background_cloud_size=40)
+    site = osim.SiteProfile.preset("gp")
+
+    core_dir = tmp_path / "run_core"
+    athena_dir = tmp_path / "run_athena"
+    osim.Simulation(
+        population=pop, clinical=clin, site=site, vocab=osim.Vocab.core(), seed=42
+    ).generate(core_dir, oracle=True)
+    osim.Simulation(
+        population=pop, clinical=clin, site=site, vocab=osim.Vocab.athena(cache_dir), seed=42
+    ).generate(athena_dir, oracle=True)
+
+    # 1. Full OMOP v5.4 validation passes with 0 dangling concept FKs on Athena build
+    report = osim.validate_parquet(athena_dir)
+    assert report.passed, f"Athena CDM validation failed: {report.failed_checks()}"
+
+    # 2. Layer-1 oracle_person is bit-for-bit identical between Tier-0 core and Tier-1 Athena
+    assert pq.read_table(core_dir / "oracle" / "oracle_person.parquet").equals(
+        pq.read_table(athena_dir / "oracle" / "oracle_person.parquet")
+    )
+
+    # 3. Granular Athena leaf concepts & real background concepts emitted in condition_occurrence
+    con = duckdb.connect(":memory:")
+    try:
+        co_path = str((athena_dir / "cdm" / "condition_occurrence.parquet").resolve()).replace(
+            "'", "''"
+        )
+        ca_path = str((athena_dir / "cdm" / "concept_ancestor.parquet").resolve()).replace(
+            "'", "''"
+        )
+
+        leaf_hits = con.execute(
+            f"""
+            SELECT COUNT(*) FROM read_parquet('{co_path}')
+            WHERE condition_concept_id IN (4193704, 4099651, 4318535)
+            """
+        ).fetchone()
+        assert leaf_hits is not None and leaf_hits[0] > 30
+
+        # Ancestor rollup still maps all scattered T2DM leaves back to 201826
+        rolled_up = con.execute(
+            f"""
+            SELECT COUNT(DISTINCT co.condition_concept_id)
+            FROM read_parquet('{co_path}') co
+            JOIN read_parquet('{ca_path}') ca
+              ON ca.descendant_concept_id = co.condition_concept_id
+            WHERE ca.ancestor_concept_id = 201826
+            """
+        ).fetchone()
+        assert rolled_up is not None and rolled_up[0] >= 2
+
+        # Real Athena background cloud (40000001..40000040) used instead of Tier-0 >= 2B range
+        bg_athena = con.execute(
+            f"""
+            SELECT COUNT(*) FROM read_parquet('{co_path}')
+            WHERE condition_concept_id BETWEEN 40000001 AND 40000040
+            """
+        ).fetchone()
+        bg_custom = con.execute(
+            f"""
+            SELECT COUNT(*) FROM read_parquet('{co_path}')
+            WHERE condition_concept_id >= 2000000000
+            """
+        ).fetchone()
+        assert bg_athena is not None and bg_athena[0] > 100
+        assert bg_custom is not None and bg_custom[0] == 0
+    finally:
+        con.close()
+
+
+def test_athena_compile_rejects_missing_csvs(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "empty_athena"
+    empty_dir.mkdir()
+    with pytest.raises(osim.VocabularyError):
+        osim.compile_athena(empty_dir, tmp_path / "out")
+
+
+@dataclass
+class _FakeAdbcCursor:
+    statements: list[str] = field(default_factory=list)
+    ingested: list[tuple[str, str, int]] = field(default_factory=list)
+
+    def execute(self, sql: str) -> None:
+        self.statements.append(sql)
+
+    def adbc_ingest(
+        self,
+        table_name: str,
+        data: pa.RecordBatchReader,
+        *,
+        mode: str = "append",
+        db_schema_name: str = "public",
+    ) -> None:
+        assert mode == "append"
+        total = sum(batch.num_rows for batch in data)
+        self.ingested.append((db_schema_name, table_name, total))
+
+    def __enter__(self) -> _FakeAdbcCursor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+@dataclass
+class _FakeAdbcConn:
+    cursor_obj: _FakeAdbcCursor = field(default_factory=_FakeAdbcCursor)
+    committed: bool = False
+    closed: bool = False
+
+    def cursor(self) -> _FakeAdbcCursor:
+        return self.cursor_obj
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_postgresql_ddl_and_streaming_adbc_loader(tmp_path: Path) -> None:
+    # 1. Pure DDL mapping check
+    schema = pa.schema(
+        [
+            pa.field("person_id", pa.int64(), nullable=False),
+            pa.field("gender_concept_id", pa.int32(), nullable=False),
+            pa.field("value_as_number", pa.float64(), nullable=True),
+            pa.field("event_date", pa.date32(), nullable=False),
+            pa.field("event_datetime", pa.timestamp("us"), nullable=True),
+            pa.field("source_value", pa.string(), nullable=True),
+        ]
+    )
+    ddl = create_table_ddl(schema, "cdm.sample")
+    assert "person_id BIGINT NOT NULL" in ddl
+    assert "gender_concept_id INTEGER NOT NULL" in ddl
+    assert "value_as_number DOUBLE PRECISION" in ddl
+    assert "event_date DATE NOT NULL" in ddl
+    assert "event_datetime TIMESTAMP" in ddl
+    assert "source_value TEXT" in ddl
+    assert len(index_ddl_statements("cdm", include_vocab=True)) >= 10
+
+    # 2. Full streaming ingest through fake ADBC driver
+    sim_dir = tmp_path / "pg_sim"
+    osim.Simulation(population=osim.Population(n=80), seed=11).generate(sim_dir, oracle=True)
+
+    fake_conn = _FakeAdbcConn()
+
+    class _FakeDriver:
+        @staticmethod
+        def connect(url: str) -> _FakeAdbcConn:
+            assert url == "postgresql://tester@localhost:5432/omop"
+            return fake_conn
+
+    counts = load_parquet_into_postgresql(
+        sim_dir,
+        "postgresql://tester@localhost:5432/omop",
+        cdm_schema="cdm",
+        oracle_schema="oracle",
+        cohort_schema="results",
+        create_indexes=True,
+        dbapi_module=_FakeDriver,
+    )
+    assert fake_conn.committed and fake_conn.closed
+    assert counts["cdm.person"] == 80
+    assert counts["oracle.oracle_person"] == 80
+    assert counts["results.cohort"] == 0
+    assert counts["cdm.concept"] > 1_000
+    assert any("CREATE SCHEMA IF NOT EXISTS cdm" in s for s in fake_conn.cursor_obj.statements)
+    assert any("CREATE SCHEMA IF NOT EXISTS results" in s for s in fake_conn.cursor_obj.statements)
+    assert any("CREATE SCHEMA IF NOT EXISTS oracle" in s for s in fake_conn.cursor_obj.statements)
+    assert any(
+        "CREATE INDEX IF NOT EXISTS idx_person_id" in s for s in fake_conn.cursor_obj.statements
+    )
+
+    # 3. Schema collision guard
+    with pytest.raises(osim.SpecificationError):
+        load_parquet_into_postgresql(
+            sim_dir,
+            "postgresql://tester@localhost:5432/omop",
+            cdm_schema="cdm",
+            oracle_schema="cdm",
+            dbapi_module=_FakeDriver,
+        )

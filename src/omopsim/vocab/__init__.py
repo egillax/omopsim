@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from omopsim._errors import SpecificationError, VocabularyError
+from omopsim.vocab._athena import CompiledAthenaSummary, compile_athena
+
+__all__ = ["CompiledAthenaSummary", "Vocab", "VocabTier", "compile_athena", "core_vocab_dir"]
 
 VocabTier = Literal["core", "athena", "eunomia"]
 
