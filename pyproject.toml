@@ -101,10 +101,11 @@ exclude_type_checking_imports = true
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: CLI, orchestration, subsystems, specs, core"
+name = "Layers: CLI, network, orchestration, subsystems, specs, core"
 type = "layers"
 layers = [
     "omopsim._cli",
+    "omopsim.network",
     "omopsim.simulation : omopsim.validate",
     "omopsim.oracle : omopsim.io : omopsim.vocab : omopsim.cohorts",
     "omopsim.population : omopsim.clinical : omopsim.site",

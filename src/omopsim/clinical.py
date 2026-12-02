@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any
 
 from omopsim._errors import SpecificationError
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_iso_date(raw: str, label: str) -> date:
+    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
+        raise SpecificationError(f"{label} must be YYYY-MM-DD, got {raw!r}")
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise SpecificationError(f"Invalid date for {label}: {raw!r}") from exc
+    if not (1900 <= parsed.year <= 2100):
+        raise SpecificationError(f"{label} year must be in 1900..=2100, got {raw!r}")
+    return parsed
+
 
 KNOWN_PATHWAYS: frozenset[str] = frozenset(
     {
@@ -103,6 +120,57 @@ class PathwayOverride:
 
 
 @dataclass(frozen=True, slots=True)
+class ClinicalCalendarShock:
+    """Layer-1 calendar-time hazard shift on a clinical pathway (e.g. pathogen surge)."""
+
+    start_date: str
+    end_date: str
+    pathway: str
+    hazard_multiplier: float = 1.0
+
+    def __post_init__(self) -> None:
+        s = _validate_iso_date(self.start_date, "ClinicalCalendarShock.start_date")
+        e = _validate_iso_date(self.end_date, "ClinicalCalendarShock.end_date")
+        if s > e:
+            raise SpecificationError(
+                f"ClinicalCalendarShock start_date ({self.start_date}) "
+                f"must be <= end_date ({self.end_date})"
+            )
+        if self.pathway not in KNOWN_PATHWAYS:
+            raise SpecificationError(
+                f"Unknown ClinicalCalendarShock pathway {self.pathway!r}; "
+                f"expected one of {sorted(KNOWN_PATHWAYS)}"
+            )
+        if (
+            not math.isfinite(self.hazard_multiplier)
+            or self.hazard_multiplier <= 0.0
+            or self.hazard_multiplier > 20.0
+        ):
+            raise SpecificationError(
+                f"hazard_multiplier must be finite and in (0, 20], got {self.hazard_multiplier}"
+            )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> ClinicalCalendarShock:
+        """Reconstruct a validated ``ClinicalCalendarShock`` from a dictionary."""
+        return cls(
+            start_date=str(data["start_date"]),
+            end_date=str(data["end_date"]),
+            pathway=str(data["pathway"]),
+            hazard_multiplier=float(data.get("hazard_multiplier", 1.0)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``ClinicalCalendarShockSpec`` dictionary."""
+        return {
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "pathway": self.pathway,
+            "hazard_multiplier": float(self.hazard_multiplier),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ClinicalModel:
     """Unified general-population Layer-1 clinical biology model.
 
@@ -129,6 +197,7 @@ class ClinicalModel:
     background_cloud_size: int = 1_500
     baseline_hazard_multiplier: float = 1.0
     chronic_recognition_lag_days: float = 0.0
+    calendar_shocks: tuple[ClinicalCalendarShock, ...] = ()
     overrides: tuple[PathwayOverride, ...] = ()
 
     def __post_init__(self) -> None:
@@ -193,6 +262,7 @@ class ClinicalModel:
         background_cloud_size: int = 1_500,
         baseline_hazard_multiplier: float = 1.0,
         chronic_recognition_lag_days: float = 0.0,
+        calendar_shocks: tuple[ClinicalCalendarShock, ...] = (),
     ) -> ClinicalModel:
         """Return the default unified general-population clinical model."""
         return cls(
@@ -202,6 +272,7 @@ class ClinicalModel:
             background_cloud_size=background_cloud_size,
             baseline_hazard_multiplier=baseline_hazard_multiplier,
             chronic_recognition_lag_days=chronic_recognition_lag_days,
+            calendar_shocks=calendar_shocks,
         )
 
     @classmethod
@@ -211,6 +282,12 @@ class ClinicalModel:
         if not isinstance(raw_ovs, (list, tuple)):
             raise SpecificationError("clinical.overrides must be a list of PathwayOverride dicts")
         overrides = tuple(PathwayOverride.from_spec_dict(ov) for ov in raw_ovs)
+        raw_shocks = data.get("calendar_shocks", ())
+        if not isinstance(raw_shocks, (list, tuple)):
+            raise SpecificationError(
+                "clinical.calendar_shocks must be a list of ClinicalCalendarShock dicts"
+            )
+        calendar_shocks = tuple(ClinicalCalendarShock.from_spec_dict(sh) for sh in raw_shocks)
         return cls(
             model=str(data.get("model", "general_population")),
             unmeasured_confounding=float(data.get("unmeasured_confounding", 0.5)),
@@ -218,6 +295,7 @@ class ClinicalModel:
             background_cloud_size=data.get("background_cloud_size", 1_500),
             baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
             chronic_recognition_lag_days=float(data.get("chronic_recognition_lag_days", 0.0)),
+            calendar_shocks=calendar_shocks,
             overrides=overrides,
         )
 
@@ -248,5 +326,6 @@ class ClinicalModel:
             "background_cloud_size": self.background_cloud_size,
             "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
             "chronic_recognition_lag_days": float(self.chronic_recognition_lag_days),
+            "calendar_shocks": [sh.to_spec_dict() for sh in self.calendar_shocks],
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }

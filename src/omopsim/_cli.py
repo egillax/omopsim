@@ -10,14 +10,20 @@ import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from omopsim import _native
-from omopsim._errors import OmopsimError
+from omopsim._errors import OmopsimError, SpecificationError
 from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion
 from omopsim.clinical import ClinicalModel
 from omopsim.cohorts import cohort_manifest, cohorts_dir
 from omopsim.io import CdmVersion
+from omopsim.network import (
+    SITE_ARCHETYPES,
+    NetworkSimulation,
+    PopulationMode,
+    SiteArchetypeName,
+)
 from omopsim.population import Population
 from omopsim.simulation import Simulation
 from omopsim.site import SitePresetName, SiteProfile
@@ -348,6 +354,111 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_cmd.add_argument("--threads", type=int, default=None, help="Optional Rayon thread count.")
 
+    net_cmd = sub.add_parser(
+        "network",
+        help="Generate and manage multi-site federated OMOP CDM networks.",
+    )
+    net_sub = net_cmd.add_subparsers(dest="network_command", required=True)
+    net_gen = net_sub.add_parser(
+        "generate",
+        help=(
+            "Generate a multi-site federated OMOP CDM network "
+            "(Parquet, optional DuckDB/SQLite, and network_manifest.json)."
+        ),
+    )
+    net_gen.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Output root directory for the multi-site network.",
+    )
+    net_gen.add_argument(
+        "--n-per-site",
+        type=int,
+        default=5_000,
+        help="Number of patients per site (default: 5000).",
+    )
+    net_gen.add_argument(
+        "--mode",
+        choices=("independent", "coupled"),
+        default="independent",
+        help="Network population mode ('independent' or 'coupled').",
+    )
+    net_gen.add_argument(
+        "--sites",
+        type=str,
+        default=",".join(SITE_ARCHETYPES),
+        help="Comma-separated list of site archetypes (default: all 5).",
+    )
+    net_gen.add_argument(
+        "--calendar-start",
+        type=str,
+        default="2016-01-01",
+        help="Inclusive study calendar start date (YYYY-MM-DD).",
+    )
+    net_gen.add_argument(
+        "--calendar-end",
+        type=str,
+        default="2024-12-31",
+        help="Inclusive study calendar end date (YYYY-MM-DD).",
+    )
+    net_gen.add_argument(
+        "--cdm-version",
+        choices=("5.4", "5.5"),
+        default="5.4",
+        help="Target OMOP CDM schema version.",
+    )
+    net_gen.add_argument(
+        "--dgp-version",
+        type=int,
+        choices=(1, 2),
+        default=DEFAULT_DGP_VERSION,
+        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+    )
+    net_gen.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Master deterministic network seed.",
+    )
+    net_gen.add_argument(
+        "--misclassification",
+        action="store_true",
+        help="Enable site-calibrated phenotype misclassification profiles.",
+    )
+    net_gen.add_argument(
+        "--duckdb",
+        action="store_true",
+        help="Materialize a DuckDB file inside each site directory.",
+    )
+    net_gen.add_argument(
+        "--sqlite",
+        action="store_true",
+        help="Materialize an Eunomia-compatible SQLite file inside each site directory.",
+    )
+    net_gen.add_argument(
+        "--achilles",
+        action="store_true",
+        help="Initialize empty Achilles 1.7.2 tables in materialized DuckDB/SQLite databases.",
+    )
+    net_gen.add_argument(
+        "--no-oracle",
+        action="store_true",
+        help="Disable oracle.* sidecar output.",
+    )
+    net_gen.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional .json or .toml network config file (overrides preset flags).",
+    )
+    net_gen.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional Rayon thread count.",
+    )
+
     return parser
 
 
@@ -442,6 +553,72 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"cdm=v{manifest['cdm_version']}, formats={','.join(manifest['formats'])}, "
                 f"artifacts={len(manifest['artifacts'])}) in {args.out}"
             )
+            return 0
+        if args.command == "network" and args.network_command == "generate":
+            if args.config is not None:
+                net = NetworkSimulation.from_config(args.config)
+            else:
+                raw_sites = [tok.strip() for tok in args.sites.split(",") if tok.strip()]
+                if not raw_sites:
+                    raise SpecificationError("--sites must contain at least one site archetype")
+                invalid_sites = [s for s in raw_sites if s not in SITE_ARCHETYPES]
+                if invalid_sites:
+                    raise SpecificationError(
+                        f"Unknown site archetype(s): {', '.join(invalid_sites)}; "
+                        f"expected subset of {', '.join(SITE_ARCHETYPES)}"
+                    )
+                net_mode: PopulationMode = args.mode
+                net_ver: CdmVersion = args.cdm_version
+                net_dgp: DgpVersion = args.dgp_version
+                archetypes = [cast(SiteArchetypeName, s) for s in raw_sites]
+                net = NetworkSimulation.default_network(
+                    n_per_site=args.n_per_site,
+                    population_mode=net_mode,
+                    archetypes=archetypes,
+                    calendar=(args.calendar_start, args.calendar_end),
+                    misclassification=args.misclassification,
+                    cdm_version=net_ver,
+                    dgp_version=net_dgp,
+                    seed=args.seed,
+                )
+            with net.generate(
+                args.out,
+                oracle=not args.no_oracle,
+                duckdb=args.duckdb,
+                sqlite=args.sqlite,
+                init_achilles_tables=args.achilles,
+                overwrite=True,
+                num_threads=args.threads,
+            ) as nrun:
+                summary = {
+                    "root_dir": str(nrun.root_dir.resolve()),
+                    "manifest_path": str(nrun.manifest_path.resolve()),
+                    "population_mode": nrun.manifest["population_mode"],
+                    "cdm_version": nrun.manifest["cdm_version"],
+                    "dgp_version": nrun.manifest["dgp_version"],
+                    "seed": nrun.manifest["seed"],
+                    "sites": {
+                        sid: {
+                            "n_persons": nrun.runs[sid].row_counts["person"],
+                            "total_rows": sum(nrun.runs[sid].row_counts.values()),
+                            "person_id_offset": nrun.manifest["sites"][sid]["person_id_offset"],
+                            "spec_sha256": nrun.runs[sid].fingerprint,
+                            "parquet_dir": str(nrun.runs[sid].parquet_dir.resolve()),
+                            "duckdb_path": (
+                                str(nrun.duckdb_paths[sid].resolve())
+                                if sid in nrun.duckdb_paths
+                                else None
+                            ),
+                            "sqlite_path": (
+                                str(nrun.sqlite_paths[sid].resolve())
+                                if sid in nrun.sqlite_paths
+                                else None
+                            ),
+                        }
+                        for sid in nrun.site_ids
+                    },
+                }
+                print(json.dumps(summary, indent=2))
             return 0
     except (OmopsimError, FileNotFoundError, FileExistsError) as exc:
         print(f"omopsim error: {exc}", file=sys.stderr)

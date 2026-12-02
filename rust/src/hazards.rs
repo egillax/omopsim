@@ -7,7 +7,7 @@
 use std::f64::consts::TAU;
 
 use crate::biology::DAYS_PER_YEAR;
-use crate::calendar::ymd_to_days;
+use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
 
@@ -199,6 +199,40 @@ pub fn year_bin_age(day: i32, cal_start: i32, birth_day: i32) -> f64 {
 #[inline]
 pub fn age_gate_day(birth_day: i32, min_age_years: f64) -> i32 {
     birth_day.saturating_add((min_age_years * DAYS_PER_YEAR).ceil() as i32)
+}
+
+/// Product of active Layer-1 `clinical.calendar_shocks` multipliers for `pathway` at `day`.
+#[inline]
+pub fn clinical_shock_multiplier(spec: &SimulationSpec, pathway: &str, day: i32) -> f64 {
+    if spec.clinical.calendar_shocks.is_empty() {
+        return 1.0;
+    }
+    let mut mult = 1.0;
+    for sh in &spec.clinical.calendar_shocks {
+        if sh.pathway == pathway {
+            if let (Ok(s), Ok(e)) = (parse_iso_date(&sh.start_date), parse_iso_date(&sh.end_date)) {
+                if day >= s && day <= e {
+                    mult *= sh.hazard_multiplier;
+                }
+            }
+        }
+    }
+    mult
+}
+
+/// Append piecewise breakpoints `[start_day, end_day + 1]` for active Layer-1 calendar shocks.
+pub fn push_clinical_shock_cuts(spec: &SimulationSpec, pathway: &str, cuts: &mut Vec<i32>) {
+    if spec.clinical.calendar_shocks.is_empty() {
+        return;
+    }
+    for sh in &spec.clinical.calendar_shocks {
+        if sh.pathway == pathway {
+            if let (Ok(s), Ok(e)) = (parse_iso_date(&sh.start_date), parse_iso_date(&sh.end_date)) {
+                cuts.push(s);
+                cuts.push(e.saturating_add(1));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

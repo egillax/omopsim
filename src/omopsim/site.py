@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import warnings
 from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any, Literal
 
 from omopsim import _rust
 from omopsim._errors import SpecificationError
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_iso_date(raw: str, label: str) -> date:
+    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
+        raise SpecificationError(f"{label} must be YYYY-MM-DD, got {raw!r}")
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise SpecificationError(f"Invalid date for {label}: {raw!r}") from exc
+    if not (1900 <= parsed.year <= 2100):
+        raise SpecificationError(f"{label} year must be in 1900..=2100, got {raw!r}")
+    return parsed
+
 
 SitePresetName = Literal["gp", "claims", "ehr", "linked"]
 ObservationMode = Literal["registration", "enrollment", "open_world_encounter", "linked_registry"]
@@ -171,6 +188,60 @@ class MisclassificationProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class SiteCalendarShock:
+    """Layer-2 calendar-time care-utilization or ascertainment shock (e.g. lockdown)."""
+
+    start_date: str
+    end_date: str
+    visit_rate_multiplier: float = 1.0
+    ascertainment_multiplier: float = 1.0
+
+    def __post_init__(self) -> None:
+        s = _validate_iso_date(self.start_date, "SiteCalendarShock.start_date")
+        e = _validate_iso_date(self.end_date, "SiteCalendarShock.end_date")
+        if s > e:
+            raise SpecificationError(
+                f"SiteCalendarShock start_date ({self.start_date}) "
+                f"must be <= end_date ({self.end_date})"
+            )
+        if (
+            not math.isfinite(self.visit_rate_multiplier)
+            or not 0.0 <= self.visit_rate_multiplier <= 5.0
+        ):
+            raise SpecificationError(
+                f"visit_rate_multiplier must be finite and in [0, 5], "
+                f"got {self.visit_rate_multiplier}"
+            )
+        if (
+            not math.isfinite(self.ascertainment_multiplier)
+            or not 0.05 <= self.ascertainment_multiplier <= 2.0
+        ):
+            raise SpecificationError(
+                f"ascertainment_multiplier must be finite and in [0.05, 2.0], "
+                f"got {self.ascertainment_multiplier}"
+            )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> SiteCalendarShock:
+        """Reconstruct a validated ``SiteCalendarShock`` from a dictionary."""
+        return cls(
+            start_date=str(data["start_date"]),
+            end_date=str(data["end_date"]),
+            visit_rate_multiplier=float(data.get("visit_rate_multiplier", 1.0)),
+            ascertainment_multiplier=float(data.get("ascertainment_multiplier", 1.0)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``SiteCalendarShockSpec`` dictionary."""
+        return {
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "visit_rate_multiplier": float(self.visit_rate_multiplier),
+            "ascertainment_multiplier": float(self.ascertainment_multiplier),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SiteProfile:
     """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4/v5.5.
 
@@ -199,6 +270,10 @@ class SiteProfile:
     discharge_coding_lag_days: float = 0.0
     ltfu_frailty_slope: float = 0.15
     baseline_hazard_multiplier: float = 1.0
+    staggered_entry_fraction: float = 0.0
+    icd_transition_date: str | None = None
+    coding_granularity: float = 1.0
+    calendar_shocks: tuple[SiteCalendarShock, ...] = ()
     quirks: EtlQuirks = EtlQuirks()
     misclassification: MisclassificationProfile = MisclassificationProfile()
 
@@ -258,6 +333,20 @@ class SiteProfile:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        if (
+            not math.isfinite(self.staggered_entry_fraction)
+            or not 0.0 <= self.staggered_entry_fraction <= 0.95
+        ):
+            raise SpecificationError(
+                f"staggered_entry_fraction must be finite and in [0, 0.95], "
+                f"got {self.staggered_entry_fraction}"
+            )
+        if self.icd_transition_date is not None:
+            _validate_iso_date(self.icd_transition_date, "SiteProfile.icd_transition_date")
+        if not math.isfinite(self.coding_granularity) or not 0.0 <= self.coding_granularity <= 2.0:
+            raise SpecificationError(
+                f"coding_granularity must be finite and in [0, 2], got {self.coding_granularity}"
+            )
 
     @classmethod
     def preset(
@@ -292,9 +381,19 @@ class SiteProfile:
                 "discharge_coding_lag_days",
                 "ltfu_frailty_slope",
                 "baseline_hazard_multiplier",
+                "staggered_entry_fraction",
+                "icd_transition_date",
+                "coding_granularity",
             ):
                 if key in data and data[key] is not None:
                     overrides[key] = data[key]
+            if "calendar_shocks" in data and data["calendar_shocks"] is not None:
+                raw_shocks = data["calendar_shocks"]
+                if not isinstance(raw_shocks, (list, tuple)):
+                    raise SpecificationError("site.calendar_shocks must be a list")
+                overrides["calendar_shocks"] = tuple(
+                    SiteCalendarShock.from_spec_dict(sh) for sh in raw_shocks
+                )
             if "quirks" in data and data["quirks"] is not None:
                 overrides["quirks"] = EtlQuirks.from_spec_dict(data["quirks"])
             if "misclassification" in data and data["misclassification"] is not None:
@@ -309,6 +408,10 @@ class SiteProfile:
         raw_mc = data.get("misclassification") or {}
         if not isinstance(raw_mc, dict):
             raise SpecificationError("site.misclassification must be a mapping")
+        raw_shocks = data.get("calendar_shocks") or ()
+        if not isinstance(raw_shocks, (list, tuple)):
+            raise SpecificationError("site.calendar_shocks must be a list")
+        raw_icd = data.get("icd_transition_date")
         return cls(
             name=str(data["name"]),
             cdm_source_name=str(data["cdm_source_name"]),
@@ -320,6 +423,10 @@ class SiteProfile:
             discharge_coding_lag_days=float(data.get("discharge_coding_lag_days", 0.0)),
             ltfu_frailty_slope=float(data.get("ltfu_frailty_slope", 0.15)),
             baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
+            staggered_entry_fraction=float(data.get("staggered_entry_fraction", 0.0)),
+            icd_transition_date=None if raw_icd is None else str(raw_icd),
+            coding_granularity=float(data.get("coding_granularity", 1.0)),
+            calendar_shocks=tuple(SiteCalendarShock.from_spec_dict(sh) for sh in raw_shocks),
             quirks=EtlQuirks.from_spec_dict(raw_quirks),
             misclassification=MisclassificationProfile.from_spec_dict(raw_mc),
         )
@@ -331,6 +438,10 @@ class SiteProfile:
     def with_misclassification(self, misclassification: MisclassificationProfile) -> SiteProfile:
         """Return a copy of this site profile with updated phenotype misclassification settings."""
         return replace(self, misclassification=misclassification)
+
+    def with_calendar_shocks(self, *shocks: SiteCalendarShock) -> SiteProfile:
+        """Return a copy of this site profile with updated Layer-2 calendar shocks."""
+        return replace(self, calendar_shocks=tuple(shocks))
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``SiteProfileSpec`` dictionary."""
@@ -345,6 +456,10 @@ class SiteProfile:
             "discharge_coding_lag_days": float(self.discharge_coding_lag_days),
             "ltfu_frailty_slope": float(self.ltfu_frailty_slope),
             "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
+            "staggered_entry_fraction": float(self.staggered_entry_fraction),
+            "icd_transition_date": self.icd_transition_date,
+            "coding_granularity": float(self.coding_granularity),
+            "calendar_shocks": [sh.to_spec_dict() for sh in self.calendar_shocks],
             "quirks": self.quirks.to_spec_dict(),
             "misclassification": self.misclassification.to_spec_dict(),
         }

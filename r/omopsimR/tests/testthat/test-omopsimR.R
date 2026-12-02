@@ -23,6 +23,18 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
   expect_equal(nrow(orc$oracle_person), 1000L)
   expect_equal(orc$oracle_metadata$spec_sha256[1], ds$spec_sha256)
   expect_equal(orc$oracle_metadata$dgp_version[1], 2L)
+  expect_true("oracle_coded_event" %in% names(orc))
+
+  # Verify oracle_coded_event row count matches main.condition_occurrence 1-to-1
+  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE)
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  cond_n <- DBI::dbGetQuery(dcon, "SELECT COUNT(*) AS n FROM main.condition_occurrence")$n[1]
+  expect_equal(nrow(orc$oracle_coded_event), as.integer(cond_n))
+  DBI::dbDisconnect(dcon, shutdown = TRUE)
+
+  orc_db <- omopsimOracleTables(ds$db_path)
+  expect_true("oracle_coded_event" %in% names(orc_db))
+  expect_equal(nrow(orc_db$oracle_coded_event), as.integer(cond_n))
 
   # HADES DatabaseConnector integration
   if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
@@ -75,4 +87,94 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
       expect_true(all(!is.na(op$OBSERVATION_PERIOD_START_DATE)))
     }
   }
+})
+
+test_that("omopsimNetwork generates independent and coupled multi-site networks", {
+  td <- tempfile("omopsimR_net_test_")
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  target_sites <- c("eu_gp", "us_commercial_claims", "hospital_ehr")
+
+  # Independent mode: distinct case-mix, non-overlapping person_ids, distinct cdm_source_name
+  net_ind <- omopsimNetwork(
+    outDir = file.path(td, "independent"),
+    sites = target_sites,
+    nPerSite = 300L,
+    mode = "independent",
+    format = "duckdb",
+    seed = 42L
+  )
+  expect_s3_class(net_ind, "omopsim_network")
+  expect_equal(net_ind$mode, "independent")
+  expect_equal(names(net_ind$sites), target_sites)
+  expect_true(file.exists(file.path(net_ind$root_dir, "network_manifest.json")))
+  expect_output(print(net_ind), "<omopsim_network>")
+
+  cdm_pids <- integer(0)
+  orc_pids <- integer(0)
+  source_names <- character(0)
+
+  for (sid in target_sites) {
+    ds <- net_ind$sites[[sid]]
+    expect_s3_class(ds, "omopsim_dataset")
+    expect_true(file.exists(ds$db_path))
+
+    orc <- omopsimOracleTables(ds)
+    expect_equal(nrow(orc$oracle_person), 300L)
+    expect_true("oracle_coded_event" %in% names(orc))
+    orc_pids <- c(orc_pids, as.integer(orc$oracle_person$person_id))
+
+    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE)
+    pids_s <- DBI::dbGetQuery(con, "SELECT person_id FROM main.person")$person_id
+    src_s <- DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1]
+    DBI::dbDisconnect(con, shutdown = TRUE)
+
+    expect_gt(length(pids_s), 0L)
+    cdm_pids <- c(cdm_pids, as.integer(pids_s))
+    source_names <- c(source_names, src_s)
+
+    if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
+      hades <- omopsimConnectionDetails(ds)
+      expect_true(inherits(hades$connectionDetails, "ConnectionDetails"))
+      dcon <- DatabaseConnector::connect(hades$connectionDetails)
+      cnt <- DatabaseConnector::querySql(dcon, "SELECT COUNT(*) AS N FROM main.person")
+      DatabaseConnector::disconnect(dcon)
+      expect_equal(as.integer(cnt$N[1]), length(pids_s))
+    }
+  }
+
+  expect_equal(length(orc_pids), 900L)
+  expect_equal(length(unique(orc_pids)), 900L)
+  expect_equal(length(unique(cdm_pids)), length(cdm_pids))
+  expect_equal(length(unique(source_names)), 3L)
+
+  # Coupled mode: identical Layer-1 biological population (oracle_person) across sites
+  net_cpl <- omopsimNetwork(
+    outDir = file.path(td, "coupled"),
+    sites = target_sites,
+    nPerSite = 300L,
+    mode = "coupled",
+    format = "duckdb",
+    seed = 42L
+  )
+  expect_s3_class(net_cpl, "omopsim_network")
+  expect_equal(net_cpl$mode, "coupled")
+
+  bio_shas <- vapply(net_cpl$sites, function(s) s$bio_spec_sha256, character(1))
+  expect_equal(length(unique(bio_shas)), 1L)
+
+  orc_gp <- omopsimOracleTables(net_cpl$sites[["eu_gp"]])$oracle_person
+  orc_claims <- omopsimOracleTables(net_cpl$sites[["us_commercial_claims"]])$oracle_person
+  orc_ehr <- omopsimOracleTables(net_cpl$sites[["hospital_ehr"]])$oracle_person
+  expect_equal(orc_gp, orc_claims)
+  expect_equal(orc_gp, orc_ehr)
+
+  coupled_sources <- character(0)
+  for (sid in target_sites) {
+    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = net_cpl$sites[[sid]]$db_path, read_only = TRUE)
+    src_s <- DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1]
+    DBI::dbDisconnect(con, shutdown = TRUE)
+    coupled_sources <- c(coupled_sources, src_s)
+  }
+  expect_equal(length(unique(coupled_sources)), 3L)
 })

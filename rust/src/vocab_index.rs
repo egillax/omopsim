@@ -28,6 +28,7 @@ pub struct LeafTarget {
     pub icd10_code: String,
     pub icd9_id: i32,
     pub icd9_code: String,
+    pub raw_weight: f64,
     pub cum_weight: f64,
 }
 
@@ -210,6 +211,7 @@ impl VocabIndex {
                         } else {
                             icd9_codes.value(i).to_string()
                         },
+                        raw_weight: w,
                         cum_weight: w,
                     });
             }
@@ -415,12 +417,40 @@ impl VocabIndex {
         Some(chosen.drug_concept_id)
     }
 
-    /// Scatter a pathway anchor condition into a weighted Athena leaf descendant.
+    /// Resolve source ICD mapping for a specific leaf concept at `day` vs `icd_switch_day`.
+    #[inline]
+    pub fn resolve_leaf_source(
+        &self,
+        anchor_id: i32,
+        leaf_cid: i32,
+        day: i32,
+        icd_switch_day: i32,
+    ) -> Option<(i32, &str)> {
+        let list = self.leaves_by_anchor.get(&anchor_id)?;
+        let chosen = list.iter().find(|t| t.concept_id == leaf_cid)?;
+        let use_icd9 = day < icd_switch_day;
+        if use_icd9 && chosen.icd9_id != 0 {
+            Some((chosen.icd9_id, chosen.icd9_code.as_str()))
+        } else if chosen.icd10_id != 0 {
+            Some((chosen.icd10_id, chosen.icd10_code.as_str()))
+        } else if chosen.icd9_id != 0 {
+            Some((chosen.icd9_id, chosen.icd9_code.as_str()))
+        } else {
+            Some((0, ""))
+        }
+    }
+
+    /// Scatter a pathway anchor condition into a weighted Athena leaf descendant,
+    /// modulating depth weights via `coding_granularity` (`1.0` = default weights,
+    /// `< 1.0` = coarser anchor-weighted, `> 1.0` = deeper granular leaves) and selecting
+    /// ICD-9-CM vs ICD-10-CM strictly against `icd_switch_day`.
     #[inline]
     pub fn scatter_anchor<'a>(
         &'a self,
         anchor_id: i32,
         day: i32,
+        icd_switch_day: i32,
+        coding_granularity: f64,
         rng: &mut Pcg64,
     ) -> Option<(i32, i32, &'a str)> {
         let list = self.leaves_by_anchor.get(&anchor_id)?;
@@ -428,11 +458,36 @@ impl VocabIndex {
             return None;
         }
         let u = rng.next_uniform_open01();
-        let chosen = list
-            .iter()
-            .find(|t| u <= t.cum_weight)
-            .unwrap_or(&list[list.len() - 1]);
-        let use_icd9 = day < ymd_to_days(2015, 10, 1);
+        let chosen = if (coding_granularity - 1.0).abs() < 1e-12 {
+            list.iter()
+                .find(|t| u <= t.cum_weight)
+                .unwrap_or(&list[list.len() - 1])
+        } else {
+            let eff_w = |t: &LeafTarget| -> f64 {
+                if t.sep <= 0 {
+                    t.raw_weight
+                } else {
+                    t.raw_weight * coding_granularity.powi(t.sep)
+                }
+            };
+            let total: f64 = list.iter().map(eff_w).sum();
+            if total <= 0.0 || !total.is_finite() {
+                &list[0]
+            } else {
+                let target = u * total;
+                let mut acc = 0.0;
+                let mut picked = &list[list.len() - 1];
+                for t in list {
+                    acc += eff_w(t);
+                    if target <= acc {
+                        picked = t;
+                        break;
+                    }
+                }
+                picked
+            }
+        };
+        let use_icd9 = day < icd_switch_day;
         if use_icd9 && chosen.icd9_id != 0 {
             Some((chosen.concept_id, chosen.icd9_id, chosen.icd9_code.as_str()))
         } else if chosen.icd10_id != 0 {
