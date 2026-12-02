@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -11,9 +13,14 @@ from typing import Any, Self
 
 import duckdb
 
-from omopsim import _native
+from omopsim import _native, _rust
 from omopsim._errors import SpecificationError, VocabularyError
-from omopsim._spec import SPEC_SCHEMA_VERSION, canonical_spec_json, spec_sha256
+from omopsim._spec import (
+    DEFAULT_DGP_VERSION,
+    SPEC_SCHEMA_VERSION,
+    DgpVersion,
+    canonical_spec_json,
+)
 from omopsim.clinical import ClinicalModel
 from omopsim.io import (
     CdmVersion,
@@ -27,6 +34,52 @@ from omopsim.site import SiteProfile
 from omopsim.vocab import Vocab, core_vocab_dir
 
 _MAX_CHUNK_SIZE = 10_000_000
+
+
+def _toml_scalar(val: Any) -> str:  # noqa: ANN401
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        return json.dumps(val)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_toml_scalar(x) for x in val) + "]"
+    raise SpecificationError(f"Unsupported TOML scalar type: {type(val).__name__}")
+
+
+def _dump_toml(data: dict[str, Any]) -> str:
+    """Serialize a validated ``SimulationSpec`` dict to clean, readable TOML."""
+    lines: list[str] = []
+
+    def emit_table(prefix: str, mapping: dict[str, Any]) -> None:
+        nested_tables: list[tuple[str, dict[str, Any]]] = []
+        array_tables: list[tuple[str, list[dict[str, Any]]]] = []
+        for key, val in mapping.items():
+            if val is None:
+                continue
+            if isinstance(val, dict):
+                nested_tables.append((key, val))
+            elif isinstance(val, list) and val and all(isinstance(item, dict) for item in val):
+                array_tables.append((key, val))
+            else:
+                lines.append(f"{key} = {_toml_scalar(val)}")
+        for key, sub in nested_tables:
+            sec = f"{prefix}.{key}" if prefix else key
+            lines.append("")
+            lines.append(f"[{sec}]")
+            emit_table(sec, sub)
+        for key, items in array_tables:
+            sec = f"{prefix}.{key}" if prefix else key
+            for item in items:
+                lines.append("")
+                lines.append(f"[[{sec}]]")
+                emit_table(sec, item)
+
+    emit_table("", data)
+    return "\n".join(lines).lstrip() + "\n"
 
 
 @dataclass(slots=True)
@@ -162,8 +215,12 @@ class Simulation:
         site: Layer-2 healthcare-system observation lens (``gp``, ``claims``, ``ehr``, ``linked``).
         vocab: Vocabulary tier (defaults to zero-download ``Vocab.core()``).
         cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
+        dgp_version: DGP reproducibility version (``1`` = frozen v0.1 single-stream RNG;
+            ``2`` = keyed per-feature RNG substreams).
         seed: Master deterministic 64-bit RNG seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
+        allow_int64_keys: If ``False`` (default), enforce ``int32``-safe sequential primary keys
+            and ``person_id`` values (``<= 2^31 - 1``) for R/HADES Andromeda compatibility.
     """
 
     population: Population = field(default_factory=Population)
@@ -171,13 +228,19 @@ class Simulation:
     site: SiteProfile = field(default_factory=lambda: SiteProfile.preset("gp"))
     vocab: Vocab = field(default_factory=Vocab.core)
     cdm_version: CdmVersion = "5.4"
+    dgp_version: DgpVersion = DEFAULT_DGP_VERSION
     seed: int = 42
     chunk_size: int = 8_192
+    allow_int64_keys: bool = False
 
     def __post_init__(self) -> None:
         if self.cdm_version not in ("5.4", "5.5"):
             raise SpecificationError(
                 f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
+            )
+        if isinstance(self.dgp_version, bool) or self.dgp_version not in (1, 2):
+            raise SpecificationError(
+                f"Simulation.dgp_version must be 1 or 2, got {self.dgp_version!r}"
             )
         if (
             isinstance(self.seed, bool)
@@ -195,14 +258,38 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.chunk_size must be in 1..={_MAX_CHUNK_SIZE}, got {self.chunk_size!r}"
             )
+        if not isinstance(self.allow_int64_keys, bool):
+            raise SpecificationError(
+                f"Simulation.allow_int64_keys must be a bool, got {self.allow_int64_keys!r}"
+            )
+        if not self.allow_int64_keys and self.population.person_id_offset + self.population.n > (
+            (1 << 31) - 1
+        ):
+            raise SpecificationError(
+                f"person_id_offset ({self.population.person_id_offset}) + n ({self.population.n}) "
+                "exceeds int32 limit (2147483647); set allow_int64_keys=True to opt into 64-bit IDs"
+            )
+        if (
+            abs(self.clinical.baseline_hazard_multiplier - 1.0) > 1e-12
+            and abs(self.site.baseline_hazard_multiplier - 1.0) > 1e-12
+            and abs(self.clinical.baseline_hazard_multiplier - self.site.baseline_hazard_multiplier)
+            > 1e-12
+        ):
+            raise SpecificationError(
+                f"Conflicting baseline_hazard_multiplier on clinical "
+                f"({self.clinical.baseline_hazard_multiplier}) and deprecated site "
+                f"({self.site.baseline_hazard_multiplier})"
+            )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Serialize the complete simulation into the canonical Rust spec dictionary."""
         return {
             "schema_version": SPEC_SCHEMA_VERSION,
+            "dgp_version": self.dgp_version,
             "cdm_version": self.cdm_version,
             "seed": self.seed,
             "chunk_size": self.chunk_size,
+            "allow_int64_keys": self.allow_int64_keys,
             "population": self.population.to_spec_dict(),
             "clinical": self.clinical.to_spec_dict(),
             "site": self.site.to_spec_dict(),
@@ -213,14 +300,119 @@ class Simulation:
         """Serialize and validate the canonical JSON specification through Rust."""
         raw = canonical_spec_json(self.to_spec_dict())
         try:
-            _native.validate_spec_json(raw)
+            canon, _ = _rust.canonical_spec_and_sha256(raw)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
-        return raw
+        return canon
 
     def fingerprint(self) -> str:
         """Return the deterministic SHA-256 hex digest of this simulation spec."""
-        return spec_sha256(self.to_spec_json())
+        raw = canonical_spec_json(self.to_spec_dict())
+        try:
+            _, digest = _rust.canonical_spec_and_sha256(raw)
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+        return digest
+
+    def bio_spec_sha256(self) -> str:
+        """Return the Layer-1 biological-only SHA-256 digest (invariant to site lens & offset)."""
+        spec_json = self.to_spec_json()
+        vocab_dir = None if self.vocab.tier == "core" else str(self._resolve_vocab_dir())
+        try:
+            return _rust.compute_bio_spec_sha256(spec_json, vocab_dir)
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+
+    def to_config_dict(self) -> dict[str, Any]:
+        """Return a validated, JSON/TOML-serializable study configuration dictionary."""
+        return dict(json.loads(self.to_spec_json()))
+
+    def to_config(self, path: str | Path) -> Path:
+        """Write this simulation configuration to a shareable ``.json`` or ``.toml`` file."""
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_config_dict()
+        suffix = dst.suffix.lower()
+        if suffix == ".json":
+            dst.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        elif suffix == ".toml":
+            dst.write_text(_dump_toml(payload), encoding="utf-8")
+        else:
+            raise SpecificationError(
+                f"Unsupported config file extension {dst.suffix!r}; expected '.json' or '.toml'"
+            )
+        return dst
+
+    @classmethod
+    def from_config(cls, source: str | Path | dict[str, Any]) -> Simulation:
+        """Load and validate a ``Simulation`` from a ``.json`` / ``.toml`` file or dictionary."""
+        if isinstance(source, dict):
+            data = source
+        else:
+            src_path = Path(source)
+            if not src_path.is_file():
+                raise FileNotFoundError(f"Simulation config file not found: {src_path}")
+            suffix = src_path.suffix.lower()
+            raw_bytes = src_path.read_bytes()
+            if suffix == ".json":
+                try:
+                    loaded = json.loads(raw_bytes.decode("utf-8"))
+                except Exception as exc:
+                    raise SpecificationError(
+                        f"Invalid JSON simulation config {src_path}: {exc}"
+                    ) from exc
+            elif suffix == ".toml":
+                try:
+                    loaded = tomllib.loads(raw_bytes.decode("utf-8"))
+                except Exception as exc:
+                    raise SpecificationError(
+                        f"Invalid TOML simulation config {src_path}: {exc}"
+                    ) from exc
+            else:
+                raise SpecificationError(
+                    f"Unsupported config file extension {src_path.suffix!r}; "
+                    "expected '.json' or '.toml'"
+                )
+            if not isinstance(loaded, dict):
+                raise SpecificationError(f"Simulation config in {src_path} must be a mapping")
+            data = loaded
+
+        if "schema_version" in data and data["schema_version"] != SPEC_SCHEMA_VERSION:
+            raise SpecificationError(
+                f"Unsupported schema_version {data['schema_version']!r} "
+                f"(expected {SPEC_SCHEMA_VERSION})"
+            )
+        pop = Population.from_spec_dict(data.get("population") or {})
+        clin = ClinicalModel.from_spec_dict(data.get("clinical") or {})
+        raw_site = data.get("site")
+        if raw_site is None:
+            site = SiteProfile.preset("gp")
+        elif isinstance(raw_site, str):
+            site = SiteProfile.preset(raw_site)  # type: ignore[arg-type]
+        elif isinstance(raw_site, dict):
+            site = SiteProfile.from_spec_dict(raw_site)
+        else:
+            raise SpecificationError("config 'site' must be a preset string or mapping")
+        raw_vocab = data.get("vocab")
+        if raw_vocab is None:
+            vocab = Vocab.core()
+        elif isinstance(raw_vocab, dict):
+            vocab = Vocab.from_spec_dict(raw_vocab)
+        else:
+            raise SpecificationError("config 'vocab' must be a mapping")
+
+        raw_dgp = data.get("dgp_version", DEFAULT_DGP_VERSION)
+        return cls(
+            population=pop,
+            clinical=clin,
+            site=site,
+            vocab=vocab,
+            cdm_version=data.get("cdm_version", "5.4"),
+            dgp_version=raw_dgp,
+            seed=data.get("seed", 42),
+            chunk_size=data.get("chunk_size", 8_192),
+            allow_int64_keys=bool(data.get("allow_int64_keys", False)),
+        )
 
     def _resolve_vocab_dir(self) -> Path:
         if self.vocab.tier == "core":
@@ -257,10 +449,13 @@ class Simulation:
         if num_threads is not None and (isinstance(num_threads, bool) or num_threads < 1):
             raise SpecificationError(f"num_threads must be >= 1, got {num_threads!r}")
 
-        spec_json = self.to_spec_json()
-        digest = spec_sha256(spec_json)
         vocab_dir = self._resolve_vocab_dir()
         native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
+        raw_spec = canonical_spec_json(self.to_spec_dict())
+        try:
+            spec_json, digest = _rust.canonical_spec_and_sha256(raw_spec)
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
 
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         if out_dir is None:
@@ -278,12 +473,17 @@ class Simulation:
                     )
                 except ValueError as exc:
                     raise SpecificationError(str(exc)) from exc
-                copy_vocab_to_cdm(
-                    vocab_dir,
-                    target_dir / "cdm",
-                    cdm_version=self.cdm_version,
-                    allow_hardlink=(self.vocab.tier != "core"),
-                )
+                if self.vocab.tier == "core":
+                    _rust.write_core_vocab_parquet(
+                        str(target_dir / "cdm"), is_v55=(self.cdm_version == "5.5")
+                    )
+                else:
+                    copy_vocab_to_cdm(
+                        vocab_dir,
+                        target_dir / "cdm",
+                        cdm_version=self.cdm_version,
+                        allow_hardlink=True,
+                    )
             except Exception:
                 temp_dir.cleanup()
                 raise
@@ -323,12 +523,17 @@ class Simulation:
                     )
                 except ValueError as exc:
                     raise SpecificationError(str(exc)) from exc
-                copy_vocab_to_cdm(
-                    vocab_dir,
-                    stage_dir / "cdm",
-                    cdm_version=self.cdm_version,
-                    allow_hardlink=(self.vocab.tier != "core"),
-                )
+                if self.vocab.tier == "core":
+                    _rust.write_core_vocab_parquet(
+                        str(stage_dir / "cdm"), is_v55=(self.cdm_version == "5.5")
+                    )
+                else:
+                    copy_vocab_to_cdm(
+                        vocab_dir,
+                        stage_dir / "cdm",
+                        cdm_version=self.cdm_version,
+                        allow_hardlink=True,
+                    )
 
                 if not target_dir.exists():
                     stage_dir.rename(target_dir)

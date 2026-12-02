@@ -10,6 +10,8 @@ from pathlib import Path
 
 from omopsim import _native
 from omopsim._errors import OmopsimError
+from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion
+from omopsim.clinical import ClinicalModel
 from omopsim.io import CdmVersion
 from omopsim.population import Population
 from omopsim.simulation import Simulation
@@ -52,11 +54,24 @@ def build_parser() -> argparse.ArgumentParser:
         default="5.4",
         help="Target OMOP CDM schema version.",
     )
+    spec_cmd.add_argument(
+        "--dgp-version",
+        type=int,
+        choices=(1, 2),
+        default=DEFAULT_DGP_VERSION,
+        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+    )
     spec_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
 
     gen_cmd = sub.add_parser(
         "generate",
         help="Generate a synthetic OMOP CDM v5.4/v5.5 Parquet directory (and optional DuckDB).",
+    )
+    gen_cmd.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional shareable .json or .toml study config file (overrides preset flags).",
     )
     gen_cmd.add_argument(
         "--profile",
@@ -71,7 +86,26 @@ def build_parser() -> argparse.ArgumentParser:
         default="5.4",
         help="Target OMOP CDM schema version.",
     )
+    gen_cmd.add_argument(
+        "--dgp-version",
+        type=int,
+        choices=(1, 2),
+        default=DEFAULT_DGP_VERSION,
+        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+    )
     gen_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
+    gen_cmd.add_argument(
+        "--person-id-offset",
+        type=int,
+        default=0,
+        help="Optional writer-only additive offset on emitted person_id values.",
+    )
+    gen_cmd.add_argument(
+        "--background-cloud",
+        type=int,
+        default=1_500,
+        help="Target Zipf background concept cloud size.",
+    )
     gen_cmd.add_argument("--out", type=Path, required=True, help="Output Parquet directory.")
     gen_cmd.add_argument(
         "--duckdb",
@@ -125,25 +159,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "inspect-spec":
             profile: SitePresetName = args.profile
             spec_ver: CdmVersion = args.cdm_version
+            dgp_ver: DgpVersion = args.dgp_version
             sim = Simulation(
                 population=Population(n=args.n),
                 site=SiteProfile.preset(profile),
                 cdm_version=spec_ver,
+                dgp_version=dgp_ver,
                 seed=args.seed,
             )
             print(sim.to_spec_json())
             return 0
         if args.command == "generate":
-            gen_profile: SitePresetName = args.profile
-            gen_ver: CdmVersion = args.cdm_version
-            vocab = Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
-            sim = Simulation(
-                population=Population(n=args.n),
-                site=SiteProfile.preset(gen_profile),
-                vocab=vocab,
-                cdm_version=gen_ver,
-                seed=args.seed,
-            )
+            if args.config is not None:
+                sim = Simulation.from_config(args.config)
+            else:
+                gen_profile: SitePresetName = args.profile
+                gen_ver: CdmVersion = args.cdm_version
+                gen_dgp: DgpVersion = args.dgp_version
+                vocab = (
+                    Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
+                )
+                sim = Simulation(
+                    population=Population(n=args.n, person_id_offset=args.person_id_offset),
+                    clinical=ClinicalModel.general_population(
+                        background_cloud_size=args.background_cloud
+                    ),
+                    site=SiteProfile.preset(gen_profile),
+                    vocab=vocab,
+                    cdm_version=gen_ver,
+                    dgp_version=gen_dgp,
+                    seed=args.seed,
+                )
             with sim.generate(
                 args.out,
                 oracle=not args.no_oracle,

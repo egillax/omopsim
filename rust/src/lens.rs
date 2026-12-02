@@ -19,7 +19,7 @@ use crate::biology::{
 };
 use crate::calendar::ymd_to_days;
 use crate::hazards::sigmoid;
-use crate::rng::Pcg64;
+use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 use crate::vocab_index::VocabIndex;
 
@@ -872,6 +872,14 @@ pub fn project_to_omop(
     bio_lab_rng: &mut Pcg64,
     rng: &mut Pcg64,
 ) -> ObservedPerson {
+    let local_pid_u64 = latent.person_id as u64;
+    let v2 = spec.dgp_version >= 2;
+    let mk_site = |tag: FeatureTag| {
+        Pcg64::for_person_feature(spec.seed, local_pid_u64, StreamDomain::SiteObservation, tag)
+    };
+    if v2 {
+        *rng = mk_site(FeatureTag::SiteObsPeriods);
+    }
     let mut obs_periods = sample_observation_periods(&latent, spec, cal_start, cal_end, rng);
 
     let is_claims = spec.site.observation_mode == "enrollment";
@@ -884,6 +892,9 @@ pub fn project_to_omop(
     let drug_type = if is_claims { TYPE_PHARMACY_CLAIM } else { TYPE_EHR_RX };
 
     // Determine observed death capture (only if true_death_day falls inside an observation period)
+    if v2 {
+        *rng = mk_site(FeatureTag::SiteDeath);
+    }
     let observed_death_day = if spec.site.quirks.drop_death_table {
         None
     } else if let Some(dd) = latent.true_death_day {
@@ -944,15 +955,27 @@ pub fn project_to_omop(
     // -----------------------------------------------------------------------
     // 1. Project clinical conditions + anchored visits + acute procedures/labs
     // -----------------------------------------------------------------------
+    let mut site_cond_rng = mk_site(FeatureTag::SiteConditions);
+    let mut site_nc_rng = mk_site(FeatureTag::SiteNegativeControlConditions);
+    let mut site_bg_rng = mk_site(FeatureTag::SiteBackgroundConditions);
     let mut active_chronic_observed: Vec<(i32, i32, i32, Cow<'static, str>)> = Vec::new();
     for c in &latent.conditions {
+        let crng: &mut Pcg64 = if !v2 {
+            rng
+        } else if c.pathway == "background_cloud" {
+            &mut site_bg_rng
+        } else if c.pathway == "negative_control" {
+            &mut site_nc_rng
+        } else {
+            &mut site_cond_rng
+        };
         let mut obs_day = c.onset_day;
 
         // Pre-existing chronic conditions diagnosed before registration are recorded at an early
         // intake visit drawn unconditionally from [0, 90) (NEVER peeking at future obs_end/death;
         // `containing_period` below causally drops intakes scheduled after death or LTFU).
         if c.is_chronic && obs_day < obs_periods[0].start_day {
-            let intake_offset = (rng.next_uniform_open01() * 90.0) as i32;
+            let intake_offset = (crng.next_uniform_open01() * 90.0) as i32;
             obs_day = obs_periods[0].start_day.saturating_add(intake_offset);
         }
 
@@ -966,7 +989,7 @@ pub fn project_to_omop(
                 .find(|&&td| c.onset_day > td && c.onset_day - td <= 30)
             {
                 if containing_period(&obs_periods, tx_d).is_some()
-                    && rng.next_bernoulli(spec.site.quirks.day0_outcome_leakage_prob)
+                    && crng.next_bernoulli(spec.site.quirks.day0_outcome_leakage_prob)
                 {
                     obs_day = tx_d;
                     leaked_day0 = true;
@@ -995,7 +1018,7 @@ pub fn project_to_omop(
             && matches!(c.severity, EventSeverity::Inpatient | EventSeverity::CriticalIcu)
             && spec.site.discharge_coding_lag_days > 0.0
         {
-            (rng.next_exponential() * spec.site.discharge_coding_lag_days).min(45.0) as i32
+            (crng.next_exponential() * spec.site.discharge_coding_lag_days).min(45.0) as i32
         } else {
             0
         };
@@ -1008,7 +1031,7 @@ pub fn project_to_omop(
             EventSeverity::ChronicOutpatient => (0.88 + 0.5 * cs_mod).clamp(0.70, 0.97),
             EventSeverity::AcuteOutpatient => (0.80 + cs_mod).clamp(0.55, 0.95),
         };
-        if !rng.next_bernoulli(p_obs) {
+        if !crng.next_bernoulli(p_obs) {
             oracle_onsets.push(OracleOnsetRec {
                 pathway: c.pathway,
                 concept_id: c.concept_id,
@@ -1030,15 +1053,15 @@ pub fn project_to_omop(
         };
 
         let (v_concept, v_idx, v_end) = if let Some((_, pv_idx, pv_p_end)) = linked_pneum_visit {
-            let new_end = (admit_day + 3 + (rng.next_u64() % 4) as i32)
+            let new_end = (admit_day + 3 + (crng.next_u64() % 4) as i32)
                 .min(pv_p_end)
                 .max(visits[pv_idx].end_day);
             visits[pv_idx].end_day = new_end;
             (VISIT_IP, pv_idx, new_end)
         } else {
             let (vc, v_dur) = match c.severity {
-                EventSeverity::CriticalIcu => (VISIT_IP, 4 + (rng.next_u64() % 6) as i32),
-                EventSeverity::Inpatient => (VISIT_IP, 2 + (rng.next_u64() % 5) as i32),
+                EventSeverity::CriticalIcu => (VISIT_IP, 4 + (crng.next_u64() % 6) as i32),
+                EventSeverity::Inpatient => (VISIT_IP, 2 + (crng.next_u64() % 5) as i32),
                 EventSeverity::Emergency => (VISIT_ER, 0),
                 EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient => (VISIT_OP, 0),
             };
@@ -1121,7 +1144,7 @@ pub fn project_to_omop(
                     (c.concept_id, 0, Cow::Borrowed("BG_CODE"))
                 }
             } else if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
-                vocab.scatter_anchor(c.concept_id, cond_day, rng)
+                vocab.scatter_anchor(c.concept_id, cond_day, crng)
             {
                 if leaf_src_id != 0 {
                     (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
@@ -1166,7 +1189,7 @@ pub fn project_to_omop(
 
         // Acuity-driven diagnostic labs & procedures happen on `admit_day` inside the acute visit
         let is_ip_or_er = v_concept == VISIT_IP || v_concept == VISIT_ER;
-        let t_sec = sample_lab_time_sec(is_ip_or_er, rng);
+        let t_sec = sample_lab_time_sec(is_ip_or_er, crng);
         match c.concept_id {
             COND_GIBLEED => {
                 pending_labs.push(PendingLab {
@@ -1244,7 +1267,16 @@ pub fn project_to_omop(
     // 2. Project treatments into full-duration refill series (no artificial 18-fill cap;
     //    pharmacy refills do NOT spawn fake OP visits!)
     // -----------------------------------------------------------------------
+    let mut site_tx_rng = mk_site(FeatureTag::SiteTreatments);
+    let mut site_bg_tx_rng = mk_site(FeatureTag::SiteBackgroundTreatments);
     for t in &latent.treatments {
+        let trng: &mut Pcg64 = if !v2 {
+            rng
+        } else if t.pathway == "background" {
+            &mut site_bg_tx_rng
+        } else {
+            &mut site_tx_rng
+        };
         oracle_treatments.push(OracleTreatmentRec {
             pathway: t.pathway,
             drug_concept_id: t.drug_concept_id,
@@ -1258,7 +1290,7 @@ pub fn project_to_omop(
         // Use realistic 30-day or 60-day maintenance fills (10d for acute antibiotics).
         // Nominal fills <= 60d never trigger DQD's >60d post-death plausibility alert while
         // NEVER peeking at or truncating to future `true_death_day` (zero future-death leakage!).
-        let supply = if t.days_supply >= 30 && rng.next_bernoulli(0.40) {
+        let supply = if t.days_supply >= 30 && trng.next_bernoulli(0.40) {
             60
         } else {
             t.days_supply.max(1)
@@ -1268,7 +1300,7 @@ pub fn project_to_omop(
         if cur_day < obs_periods[0].start_day && t.stop_day >= obs_periods[0].start_day {
             // Draw first observed refill offset unconditionally without clamping to `t.stop_day`
             // (never pulls refills backward onto future `true_death_day`!).
-            let jitter = (rng.next_u64() % (supply.min(30) as u64)) as i32;
+            let jitter = (trng.next_u64() % (supply.min(30) as u64)) as i32;
             cur_day = obs_periods[0].start_day.saturating_add(jitter);
         }
 
@@ -1325,10 +1357,10 @@ pub fn project_to_omop(
             fills += 1;
 
             // Refill spacing governed by adherence_pdc (creating realistic persistence & era gaps)
-            let gap = if rng.next_bernoulli(latent.adherence_pdc) {
-                (rng.next_u64() % 8) as i32 - 2
+            let gap = if trng.next_bernoulli(latent.adherence_pdc) {
+                (trng.next_u64() % 8) as i32 - 2
             } else {
-                10 + (rng.next_u64() % 38) as i32
+                10 + (trng.next_u64() % 38) as i32
             };
             cur_day = cur_day.saturating_add((supply + gap).max(7));
         }
@@ -1345,6 +1377,9 @@ pub fn project_to_omop(
     // -----------------------------------------------------------------------
     // 3. Routine outpatient wellness/monitoring visits across full observation period
     // -----------------------------------------------------------------------
+    if v2 {
+        *rng = mk_site(FeatureTag::SiteWellness);
+    }
     let mut recorded_baseline_obs = false;
     for p in &obs_periods {
         let mut cur = p.start_day + 15 + (rng.next_u64() % 180) as i32;
@@ -1484,6 +1519,9 @@ pub fn project_to_omop(
     // at day `t` (age(t), latent frailty u[0], u[1], u[4], and already-present chronic/acute
     // conditions <= t) via a forward-in-time non-homogeneous Poisson process with off-hours times.
     // -----------------------------------------------------------------------
+    if v2 {
+        *rng = mk_site(FeatureTag::SiteAgnielMnar);
+    }
     if is_ehr {
         for p in &obs_periods {
             let mut cur = p.start_day + 14;
@@ -1625,7 +1663,10 @@ pub fn project_to_omop(
         (pl.day, pl.time_of_day_sec, pl.visit_local_idx, priority, pl.lab.concept_id)
     });
 
-    // Helper: active treatment ingredient at day `d` for real causal biomarker drug effects
+    // Helper: active treatment ingredient on calendar day `d` for real causal biomarker drug effects.
+    // Convention: a lab drawn on `day == stop_day` still reflects treatment active on that day
+    // (`start_day <= day <= stop_day`), whereas forward-looking Oracle hazard integrals over
+    // `(t0, t0 + h]` require strictly positive remaining exposure (`stop_day > t0`).
     let on_ing_at = |ing_id: i32, day: i32| -> bool {
         latent
             .treatments
@@ -1633,6 +1674,9 @@ pub fn project_to_omop(
             .any(|t| t.ingredient_concept_id == ing_id && t.start_day <= day && day <= t.stop_day)
     };
 
+    if v2 {
+        *rng = mk_site(FeatureTag::SiteLabs);
+    }
     let ou_field = BioOuField::new(spec.seed, latent.person_id, cal_start, cal_end, bio_lab_rng);
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
     let is_female = latent.gender_concept_id == GENDER_FEMALE;

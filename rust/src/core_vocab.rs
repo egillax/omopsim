@@ -1,0 +1,137 @@
+//! Embedded Tier-0 clean-room OMOP vocabulary Parquets (~75 KB total) for zero-dependency
+//! standalone CLI generation and content-digest provenance.
+
+use std::fs;
+use std::path::Path;
+
+use crate::sha256::Sha256;
+
+/// All 9 OMOP CDM v5.4 vocabulary Parquet files embedded directly in the native engine.
+pub const V54_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
+    (
+        "concept.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept.parquet"),
+    ),
+    (
+        "vocabulary.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/vocabulary.parquet"),
+    ),
+    (
+        "domain.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/domain.parquet"),
+    ),
+    (
+        "concept_class.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_class.parquet"),
+    ),
+    (
+        "concept_relationship.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_relationship.parquet"),
+    ),
+    (
+        "relationship.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/relationship.parquet"),
+    ),
+    (
+        "concept_synonym.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_synonym.parquet"),
+    ),
+    (
+        "concept_ancestor.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_ancestor.parquet"),
+    ),
+    (
+        "drug_strength.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/drug_strength.parquet"),
+    ),
+];
+
+/// Additional 3 OMOP CDM v5.5 vocabulary Parquet files.
+pub const V55_EXTRA_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
+    (
+        "pack_content.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/pack_content.parquet"),
+    ),
+    (
+        "concept_metadata.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_metadata.parquet"),
+    ),
+    (
+        "concept_relationship_metadata.parquet",
+        include_bytes!("../../src/omopsim/vocab/_core/concept_relationship_metadata.parquet"),
+    ),
+];
+
+/// Compute deterministic SHA-256 content digest across all 12 bundled Tier-0 Parquet files.
+pub fn core_vocab_content_sha256() -> String {
+    let mut all: Vec<(&str, &[u8])> = V54_CORE_VOCAB_FILES
+        .iter()
+        .chain(V55_EXTRA_CORE_VOCAB_FILES.iter())
+        .copied()
+        .collect();
+    all.sort_unstable_by_key(|(name, _)| *name);
+    let mut h = Sha256::new();
+    for (name, bytes) in all {
+        h.update(name.as_bytes());
+        h.update(&[0u8]);
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    h.finalize_hex()
+}
+
+/// Write embedded Tier-0 vocabulary Parquet tables into `cdm_dir` for CDM v5.4 or v5.5.
+pub fn write_embedded_core_vocab(cdm_dir: &Path, is_v55: bool) -> Result<(), String> {
+    fs::create_dir_all(cdm_dir)
+        .map_err(|e| format!("failed to create {}: {e}", cdm_dir.display()))?;
+    for (name, bytes) in V54_CORE_VOCAB_FILES {
+        fs::write(cdm_dir.join(name), bytes)
+            .map_err(|e| format!("failed to write embedded {name}: {e}"))?;
+    }
+    if is_v55 {
+        for (name, bytes) in V55_EXTRA_CORE_VOCAB_FILES {
+            fs::write(cdm_dir.join(name), bytes)
+                .map_err(|e| format!("failed to write embedded {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Compute content digest for a compiled Tier-1 Athena Parquet directory.
+///
+/// Hashes the Rust scattering indices plus vocabulary metadata so moving the cache directory
+/// preserves the digest while modifying index contents changes it.
+pub fn athena_dir_content_sha256(vocab_dir: &Path) -> Result<String, String> {
+    let files = [
+        "_omopsim_background_cloud.parquet",
+        "_omopsim_leaf_index.parquet",
+        "vocabulary.parquet",
+    ];
+    let mut h = Sha256::new();
+    for name in files {
+        let path = vocab_dir.join(name);
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("failed to read Athena vocab file {}: {e}", path.display()))?;
+        h.update(name.as_bytes());
+        h.update(&[0u8]);
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&bytes);
+    }
+    Ok(h.finalize_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_core_vocab_is_nonempty_and_stable() {
+        let d1 = core_vocab_content_sha256();
+        let d2 = core_vocab_content_sha256();
+        assert_eq!(d1.len(), 64);
+        assert_eq!(d1, d2);
+        for (name, bytes) in V54_CORE_VOCAB_FILES {
+            assert!(bytes.len() > 100, "embedded {name} looks empty");
+        }
+    }
+}

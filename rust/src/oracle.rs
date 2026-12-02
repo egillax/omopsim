@@ -888,10 +888,11 @@ fn eval_one(
     let mut sum_death = 0.0;
     let seed_mix = spec.seed ^ (t0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
+    let local_pid = person_id.saturating_sub(spec.population.person_id_offset).max(0) as u64;
     for m in 0..RB_TRAJECTORIES {
         let mut trng = Pcg64::for_person(
             seed_mix,
-            (person_id as u64)
+            local_pid
                 .wrapping_mul(256)
                 .wrapping_add(m as u64),
             StreamDomain::Oracle,
@@ -1796,9 +1797,11 @@ mod tests {
     fn test_spec() -> SimulationSpec {
         SimulationSpec {
             schema_version: SPEC_SCHEMA_VERSION,
+            dgp_version: 2,
             cdm_version: "5.4".to_string(),
             seed: 42,
             chunk_size: 128,
+            allow_int64_keys: false,
             population: PopulationSpec {
                 n: 100,
                 calendar_start: "2016-01-01".to_string(),
@@ -1807,12 +1810,14 @@ mod tests {
                 female_fraction: 0.51,
                 deprivation_std: 1.0,
                 age_shift_years: 0.0,
+                person_id_offset: 0,
             },
             clinical: ClinicalSpec {
                 model: "general_population".to_string(),
                 unmeasured_confounding: 0.5,
                 negative_control_count: 25,
                 background_cloud_size: 1200,
+                baseline_hazard_multiplier: 1.0,
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -1837,6 +1842,7 @@ mod tests {
             vocab: VocabSpec {
                 tier: "core".to_string(),
                 path: None,
+                content_sha256: None,
             },
         }
     }

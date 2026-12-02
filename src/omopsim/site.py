@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
+import warnings
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from omopsim import _rust
 from omopsim._errors import SpecificationError
 
 SitePresetName = Literal["gp", "claims", "ehr", "linked"]
@@ -47,6 +50,17 @@ class EtlQuirks:
                 f"day0_outcome_leakage_prob must be finite and in [0, 1], "
                 f"got {self.day0_outcome_leakage_prob}"
             )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> EtlQuirks:
+        """Reconstruct a validated ``EtlQuirks`` from a spec or config dictionary."""
+        return cls(
+            drop_unit_concept_id=bool(data.get("drop_unit_concept_id", False)),
+            drop_reference_ranges=bool(data.get("drop_reference_ranges", False)),
+            drop_death_table=bool(data.get("drop_death_table", False)),
+            truncate_lookback_days=data.get("truncate_lookback_days"),
+            day0_outcome_leakage_prob=float(data.get("day0_outcome_leakage_prob", 0.0)),
+        )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``EtlQuirksSpec`` dictionary."""
@@ -137,6 +151,14 @@ class SiteProfile:
                 f"baseline_hazard_multiplier must be finite and in (0, 100], "
                 f"got {self.baseline_hazard_multiplier}"
             )
+        if abs(self.baseline_hazard_multiplier - 1.0) > 1e-12:
+            warnings.warn(
+                "SiteProfile.baseline_hazard_multiplier is deprecated because baseline hazard "
+                "shifts belong to Layer-1 biology; set "
+                "ClinicalModel(baseline_hazard_multiplier=...) instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     @classmethod
     def preset(
@@ -145,62 +167,55 @@ class SiteProfile:
         *,
         cdm_source_name: str | None = None,
     ) -> SiteProfile:
-        """Instantiate one of the built-in healthcare-system observation profiles."""
-        if name == "gp":
-            profile = cls(
-                name="gp",
-                cdm_source_name="omopsim_gp",
-                observation_mode="registration",
-                median_obs_years=9.0,
-                lab_value_completeness=0.88,
-                inpatient_death_capture=0.90,
-                outpatient_death_capture=0.82,
-                discharge_coding_lag_days=14.0,
-                ltfu_frailty_slope=0.10,
+        """Instantiate one of the built-in healthcare-system observation profiles from Rust."""
+        try:
+            raw = _rust.site_preset_json(name, cdm_source_name)
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+        return cls.from_spec_dict(json.loads(raw))
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> SiteProfile:
+        """Reconstruct a validated ``SiteProfile`` from a spec or config dictionary."""
+        if "preset" in data and "observation_mode" not in data:
+            base = cls.preset(
+                data["preset"],
+                cdm_source_name=data.get("cdm_source_name"),
             )
-        elif name == "claims":
-            profile = cls(
-                name="claims",
-                cdm_source_name="omopsim_claims",
-                observation_mode="enrollment",
-                median_obs_years=3.0,
-                lab_value_completeness=0.18,
-                inpatient_death_capture=0.55,
-                outpatient_death_capture=0.30,
-                discharge_coding_lag_days=2.0,
-                ltfu_frailty_slope=0.25,
-            )
-        elif name == "ehr":
-            profile = cls(
-                name="ehr",
-                cdm_source_name="omopsim_ehr",
-                observation_mode="open_world_encounter",
-                median_obs_years=4.5,
-                lab_value_completeness=0.94,
-                inpatient_death_capture=0.98,
-                outpatient_death_capture=0.25,
-                discharge_coding_lag_days=0.0,
-                ltfu_frailty_slope=0.35,
-            )
-        elif name == "linked":
-            profile = cls(
-                name="linked",
-                cdm_source_name="omopsim_linked",
-                observation_mode="linked_registry",
-                median_obs_years=10.0,
-                lab_value_completeness=0.95,
-                inpatient_death_capture=0.99,
-                outpatient_death_capture=0.98,
-                discharge_coding_lag_days=3.0,
-                ltfu_frailty_slope=0.05,
-            )
-        else:
-            raise SpecificationError(
-                f"Unknown SiteProfile preset {name!r}; expected 'gp', 'claims', 'ehr', or 'linked'"
-            )
-        if cdm_source_name is not None:
-            return replace(profile, cdm_source_name=cdm_source_name)
-        return profile
+            overrides: dict[str, Any] = {}
+            for key in (
+                "name",
+                "cdm_source_name",
+                "median_obs_years",
+                "lab_value_completeness",
+                "inpatient_death_capture",
+                "outpatient_death_capture",
+                "discharge_coding_lag_days",
+                "ltfu_frailty_slope",
+                "baseline_hazard_multiplier",
+            ):
+                if key in data and data[key] is not None:
+                    overrides[key] = data[key]
+            if "quirks" in data and data["quirks"] is not None:
+                overrides["quirks"] = EtlQuirks.from_spec_dict(data["quirks"])
+            return replace(base, **overrides)
+
+        raw_quirks = data.get("quirks") or {}
+        if not isinstance(raw_quirks, dict):
+            raise SpecificationError("site.quirks must be a mapping")
+        return cls(
+            name=str(data["name"]),
+            cdm_source_name=str(data["cdm_source_name"]),
+            observation_mode=data["observation_mode"],
+            median_obs_years=float(data["median_obs_years"]),
+            lab_value_completeness=float(data["lab_value_completeness"]),
+            inpatient_death_capture=float(data["inpatient_death_capture"]),
+            outpatient_death_capture=float(data["outpatient_death_capture"]),
+            discharge_coding_lag_days=float(data.get("discharge_coding_lag_days", 0.0)),
+            ltfu_frailty_slope=float(data.get("ltfu_frailty_slope", 0.15)),
+            baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
+            quirks=EtlQuirks.from_spec_dict(raw_quirks),
+        )
 
     def with_quirks(self, quirks: EtlQuirks) -> SiteProfile:
         """Return a copy of this site profile with updated ETL quirk toggles."""

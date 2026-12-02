@@ -76,6 +76,20 @@ class PathwayOverride:
                     f"got {self.confounding_strength}"
                 )
 
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> PathwayOverride:
+        """Reconstruct a validated ``PathwayOverride`` from a spec or config dictionary."""
+        if "pathway" not in data:
+            raise SpecificationError("PathwayOverride config requires 'pathway'")
+        raw_hr = data.get("true_log_hr")
+        raw_cs = data.get("confounding_strength")
+        return cls(
+            pathway=str(data["pathway"]),
+            prevalence_multiplier=float(data.get("prevalence_multiplier", 1.0)),
+            true_log_hr=None if raw_hr is None else float(raw_hr),
+            confounding_strength=None if raw_cs is None else float(raw_cs),
+        )
+
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``PathwayOverrideSpec`` dictionary."""
         return {
@@ -102,6 +116,8 @@ class ClinicalModel:
         unmeasured_confounding: Global scale of unobserved confounder ``U_unobs``.
         negative_control_count: Number of exact-null (``HR == 1.0``) outcomes.
         background_cloud_size: Target size of the Zipf background concept universe.
+        baseline_hazard_multiplier: Layer-1 baseline risk shift multiplier across primary
+            acute/mortality outcomes (default ``1.0``).
         overrides: Optional per-pathway parameter overrides.
     """
 
@@ -109,6 +125,7 @@ class ClinicalModel:
     unmeasured_confounding: float = 0.5
     negative_control_count: int = 25
     background_cloud_size: int = 1_500
+    baseline_hazard_multiplier: float = 1.0
     overrides: tuple[PathwayOverride, ...] = ()
 
     def __post_init__(self) -> None:
@@ -141,6 +158,15 @@ class ClinicalModel:
             raise SpecificationError(
                 f"background_cloud_size must be an integer >= 0, got {self.background_cloud_size}"
             )
+        if (
+            not math.isfinite(self.baseline_hazard_multiplier)
+            or self.baseline_hazard_multiplier <= 0.0
+            or self.baseline_hazard_multiplier > 100.0
+        ):
+            raise SpecificationError(
+                f"baseline_hazard_multiplier must be finite and in (0, 100], "
+                f"got {self.baseline_hazard_multiplier}"
+            )
         seen: set[str] = set()
         for ov in self.overrides:
             if ov.pathway in seen:
@@ -154,6 +180,7 @@ class ClinicalModel:
         unmeasured_confounding: float = 0.5,
         negative_control_count: int = 25,
         background_cloud_size: int = 1_500,
+        baseline_hazard_multiplier: float = 1.0,
     ) -> ClinicalModel:
         """Return the default unified general-population clinical model."""
         return cls(
@@ -161,6 +188,23 @@ class ClinicalModel:
             unmeasured_confounding=unmeasured_confounding,
             negative_control_count=negative_control_count,
             background_cloud_size=background_cloud_size,
+            baseline_hazard_multiplier=baseline_hazard_multiplier,
+        )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> ClinicalModel:
+        """Reconstruct a validated ``ClinicalModel`` from a spec or config dictionary."""
+        raw_ovs = data.get("overrides", ())
+        if not isinstance(raw_ovs, (list, tuple)):
+            raise SpecificationError("clinical.overrides must be a list of PathwayOverride dicts")
+        overrides = tuple(PathwayOverride.from_spec_dict(ov) for ov in raw_ovs)
+        return cls(
+            model=str(data.get("model", "general_population")),
+            unmeasured_confounding=float(data.get("unmeasured_confounding", 0.5)),
+            negative_control_count=data.get("negative_control_count", 25),
+            background_cloud_size=data.get("background_cloud_size", 1_500),
+            baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
+            overrides=overrides,
         )
 
     def with_override(
@@ -188,5 +232,6 @@ class ClinicalModel:
             "unmeasured_confounding": float(self.unmeasured_confounding),
             "negative_control_count": self.negative_control_count,
             "background_cloud_size": self.background_cloud_size,
+            "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }

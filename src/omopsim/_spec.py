@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 from omopsim._errors import SpecificationError
 
 SPEC_SCHEMA_VERSION: int = 1
+DEFAULT_DGP_VERSION: Literal[1, 2] = 2
+DgpVersion = Literal[1, 2]
 
 
 def canonical_spec_json(payload: dict[str, Any]) -> str:

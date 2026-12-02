@@ -2,10 +2,13 @@
 
 pub mod biology;
 pub mod calendar;
+pub mod core_vocab;
 pub mod hazards;
 pub mod lens;
 pub mod oracle;
+pub mod presets;
 pub mod rng;
+pub mod sha256;
 pub mod spec;
 pub mod vocab_index;
 pub mod writer;
@@ -19,9 +22,18 @@ mod pybindings {
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
 
+    use crate::biology::BG_COND_MAX_COUNT;
+    use crate::core_vocab::{
+        athena_dir_content_sha256, core_vocab_content_sha256, write_embedded_core_vocab,
+    };
     use crate::oracle::{evaluate_risk_batch, true_structural_hr, OracleCohortView};
+    use crate::presets::{
+        bio_spec_sha256 as rust_bio_spec_sha256, canonical_json_string, site_preset,
+        spec_canonical_json_and_sha256,
+    };
     use crate::rng::{sample_normals_parallel, StreamDomain};
     use crate::spec::SimulationSpec;
+    use crate::vocab_index::VocabIndex;
     use crate::writer::generate_to_parquet;
 
     #[pyfunction]
@@ -46,7 +58,46 @@ mod pybindings {
     #[pyfunction]
     fn validate_spec_json(spec_json: &str) -> PyResult<String> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
-        serde_json::to_string(&spec).map_err(|e| PyValueError::new_err(e.to_string()))
+        canonical_json_string(&spec).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn canonical_spec_and_sha256(spec_json: &str) -> PyResult<(String, String)> {
+        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        spec_canonical_json_and_sha256(&spec).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (spec_json, vocab_dir=None))]
+    fn compute_bio_spec_sha256(spec_json: &str, vocab_dir: Option<&str>) -> PyResult<String> {
+        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        let vocab =
+            VocabIndex::load_optional(vocab_dir.map(Path::new)).map_err(PyValueError::new_err)?;
+        let eff_bg =
+            vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
+        rust_bio_spec_sha256(&spec, eff_bg).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (name, cdm_source_name=None))]
+    fn site_preset_json(name: &str, cdm_source_name: Option<&str>) -> PyResult<String> {
+        let preset = site_preset(name, cdm_source_name).map_err(PyValueError::new_err)?;
+        canonical_json_string(&preset).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn core_vocab_sha256() -> String {
+        core_vocab_content_sha256()
+    }
+
+    #[pyfunction]
+    fn athena_vocab_sha256(vocab_dir: &str) -> PyResult<String> {
+        athena_dir_content_sha256(Path::new(vocab_dir)).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn write_core_vocab_parquet(cdm_dir: &str, is_v55: bool) -> PyResult<()> {
+        write_embedded_core_vocab(Path::new(cdm_dir), is_v55).map_err(PyValueError::new_err)
     }
 
     #[pyfunction]
@@ -244,6 +295,12 @@ mod pybindings {
         m.add_function(wrap_pyfunction!(native_version, m)?)?;
         m.add_function(wrap_pyfunction!(rng_smoke_sample, m)?)?;
         m.add_function(wrap_pyfunction!(validate_spec_json, m)?)?;
+        m.add_function(wrap_pyfunction!(canonical_spec_and_sha256, m)?)?;
+        m.add_function(wrap_pyfunction!(compute_bio_spec_sha256, m)?)?;
+        m.add_function(wrap_pyfunction!(site_preset_json, m)?)?;
+        m.add_function(wrap_pyfunction!(core_vocab_sha256, m)?)?;
+        m.add_function(wrap_pyfunction!(athena_vocab_sha256, m)?)?;
+        m.add_function(wrap_pyfunction!(write_core_vocab_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(generate_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_evaluate_risk, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_structural_hr, m)?)?;
