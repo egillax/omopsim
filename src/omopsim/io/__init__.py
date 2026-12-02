@@ -1,10 +1,11 @@
-"""OMOP CDM v5.4 / v5.5 schema metadata and Parquet / DuckDB / PostgreSQL sinks."""
+"""OMOP CDM v5.4 / v5.5 schema metadata and Parquet / DuckDB / SQLite / PostgreSQL sinks."""
 
 from __future__ import annotations
 
 import os
 import re
 import shutil
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -15,6 +16,8 @@ import pyarrow.parquet as pq
 
 from omopsim._errors import SpecificationError
 from omopsim.io._postgres import load_parquet_into_postgresql as _load_pg
+from omopsim.io._sqlite import SqliteDateFormat
+from omopsim.io._sqlite import load_parquet_into_sqlite as _load_sqlite
 
 CdmVersion = Literal["5.4", "5.5"]
 
@@ -123,6 +126,56 @@ ORACLE_TABLES: tuple[str, ...] = (
     "oracle_metadata",
 )
 
+ACHILLES_TABLES: tuple[str, ...] = (
+    "achilles_analysis",
+    "achilles_results",
+    "achilles_results_dist",
+)
+
+_DUCKDB_ACHILLES_DDL: tuple[tuple[str, str], ...] = (
+    (
+        "achilles_analysis",
+        "analysis_id INTEGER, "
+        "analysis_name VARCHAR, "
+        "stratum_1_name VARCHAR, "
+        "stratum_2_name VARCHAR, "
+        "stratum_3_name VARCHAR, "
+        "stratum_4_name VARCHAR, "
+        "stratum_5_name VARCHAR, "
+        "is_default INTEGER, "
+        "category VARCHAR",
+    ),
+    (
+        "achilles_results",
+        "analysis_id INTEGER, "
+        "stratum_1 VARCHAR, "
+        "stratum_2 VARCHAR, "
+        "stratum_3 VARCHAR, "
+        "stratum_4 VARCHAR, "
+        "stratum_5 VARCHAR, "
+        "count_value BIGINT",
+    ),
+    (
+        "achilles_results_dist",
+        "analysis_id INTEGER, "
+        "stratum_1 VARCHAR, "
+        "stratum_2 VARCHAR, "
+        "stratum_3 VARCHAR, "
+        "stratum_4 VARCHAR, "
+        "stratum_5 VARCHAR, "
+        "count_value BIGINT, "
+        "min_value DOUBLE, "
+        "max_value DOUBLE, "
+        "avg_value DOUBLE, "
+        "stdev_value DOUBLE, "
+        "median_value DOUBLE, "
+        "p10_value DOUBLE, "
+        "p25_value DOUBLE, "
+        "p75_value DOUBLE, "
+        "p90_value DOUBLE",
+    ),
+)
+
 
 def vocab_tables_for_version(cdm_version: str) -> tuple[str, ...]:
     """Return the OMOP vocabulary table tuple for ``cdm_version`` (``'5.4'`` or ``'5.5'``)."""
@@ -219,6 +272,7 @@ def load_parquet_into_duckdb(
     cdm_schema: str = "main",
     oracle_schema: str = "oracle",
     cohort_schema: str | None = "results",
+    init_achilles_tables: bool = False,
     materialize: bool = True,
     overwrite: bool = True,
 ) -> duckdb.DuckDBPyConnection:
@@ -234,6 +288,9 @@ def load_parquet_into_duckdb(
             ``cohort_definition`` tables are created for DQD, Achilles, CohortMethod,
             PatientLevelPrediction, and CDMConnector (default ``"results"``). Pass
             ``None`` to skip creating the results schema.
+        init_achilles_tables: If ``True``, pre-create lowercase Achilles 1.7.2 results tables
+            (``achilles_analysis``, ``achilles_results``, ``achilles_results_dist``) in
+            ``cohort_schema`` so ``Achilles`` and ``CodelistGenerator`` run without boilerplate.
         materialize: If ``True``, materialize DuckDB tables; if ``False``, register
             instant zero-copy views over the Parquet files.
         overwrite: When ``db_path`` is a file and already exists, remove it first.
@@ -250,6 +307,10 @@ def load_parquet_into_duckdb(
     coh_sch = (
         None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
     )
+    if init_achilles_tables and coh_sch is None:
+        raise SpecificationError(
+            "init_achilles_tables=True requires a non-None cohort_schema (results schema)"
+        )
     if coh_sch is not None and coh_sch.lower() == orc_sch.lower():
         raise SpecificationError("cohort_schema and oracle_schema must be distinct")
 
@@ -306,6 +367,13 @@ def load_parquet_into_duckdb(
                         f"CREATE OR REPLACE TABLE {q_coh}.{q_res} AS "
                         f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
                     )
+
+        if init_achilles_tables and q_coh is not None and coh_sch is not None:
+            if coh_sch.lower() != "main":
+                con.execute(f"CREATE SCHEMA IF NOT EXISTS {q_coh}")
+            for ach_tbl, cols_ddl in _DUCKDB_ACHILLES_DDL:
+                q_ach = _quote_identifier(ach_tbl, "table")
+                con.execute(f"CREATE TABLE IF NOT EXISTS {q_coh}.{q_ach} ({cols_ddl})")
 
         oracle_dir = parquet_root / "oracle"
         if oracle_dir.is_dir():
@@ -364,6 +432,58 @@ def load_parquet_into_duckdb(
     if stale_wal.exists():
         stale_wal.unlink()
     return duckdb.connect(str(resolved))
+
+
+def load_parquet_into_sqlite(
+    parquet_root: Path,
+    sqlite_path: str | Path = ":memory:",
+    *,
+    oracle_path: str | Path | None = None,
+    include_vocab: bool = True,
+    init_achilles_tables: bool = False,
+    create_indexes: bool = True,
+    date_format: SqliteDateFormat = "unix_epoch",
+    overwrite: bool = True,
+    batch_size: int = 65_536,
+) -> sqlite3.Connection:
+    """Materialize an ``omopsim`` Parquet directory into an Eunomia-compatible SQLite database.
+
+    Args:
+        parquet_root: Directory containing ``cdm/`` (and optionally ``oracle/``).
+        sqlite_path: Target ``.sqlite`` file path or ``":memory:"``. Contains pure OMOP
+            tables only (zero ``oracle_*`` tables).
+        oracle_path: Optional distinct ``.sqlite`` file path where isolated ``oracle_*``
+            ground-truth tables are written alongside the CDM SQLite file.
+        include_vocab: Whether to materialize OMOP vocabulary tables (default ``True``).
+        init_achilles_tables: If ``True``, pre-create lowercase Achilles 1.7.2 results tables
+            (``achilles_analysis``, ``achilles_results``, ``achilles_results_dist``).
+        create_indexes: Whether to create core OHDSI analytical indexes (default ``True``).
+        date_format: SQLite date/timestamp storage format: ``"unix_epoch"`` (default, integer
+            epoch seconds for ``DATE`` and float epoch seconds for ``*_datetime``, matching
+            OHDSI ``Eunomia``, ``DatabaseConnector``, and ``SqlRender``) or ``"iso"``
+            (ISO-8601 ``TEXT`` strings).
+        overwrite: When target file(s) already exist, replace them atomically; if ``False``,
+            raise ``FileExistsError``.
+        batch_size: Arrow record-batch size for streaming SQLite inserts.
+
+    Returns:
+        Open ``sqlite3.Connection`` pointing at the loaded OMOP CDM SQLite database.
+    """
+    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+    return _load_sqlite(
+        parquet_root,
+        sqlite_path,
+        all_cdm_tables=cdm_tables_for_version(cdm_ver),
+        vocab_tables=vocab_tables_for_version(cdm_ver),
+        oracle_tables=ORACLE_TABLES,
+        oracle_path=oracle_path,
+        include_vocab=include_vocab,
+        init_achilles_tables=init_achilles_tables,
+        create_indexes=create_indexes,
+        date_format=date_format,
+        overwrite=overwrite,
+        batch_size=batch_size,
+    )
 
 
 def load_parquet_into_postgresql(

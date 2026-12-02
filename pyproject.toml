@@ -57,7 +57,10 @@ manifest-path = "rust/Cargo.toml"
 python-source = "src"
 module-name = "omopsim._native"
 features = ["extension-module"]
-include = [{ path = "src/omopsim/vocab/_core/*.parquet", format = "sdist" }]
+include = [
+    { path = "src/omopsim/vocab/_core/*.parquet", format = "sdist" },
+    { path = "src/omopsim/cohorts/_definitions/*.json", format = "sdist" },
+]
 exclude = ["src/omopsim/_native*.so", "src/omopsim/_native*.pyd"]
 
 [tool.ty.environment]
@@ -103,7 +106,7 @@ type = "layers"
 layers = [
     "omopsim._cli",
     "omopsim.simulation : omopsim.validate",
-    "omopsim.oracle : omopsim.io : omopsim.vocab",
+    "omopsim.oracle : omopsim.io : omopsim.vocab : omopsim.cohorts",
     "omopsim.population : omopsim.clinical : omopsim.site",
     "omopsim._spec : omopsim._errors : omopsim._rust",
 ]

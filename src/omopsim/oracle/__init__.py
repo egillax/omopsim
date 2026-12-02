@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 import numpy as np
@@ -15,38 +16,26 @@ from numpy.typing import NDArray
 
 from omopsim._errors import SpecificationError
 from omopsim._rust import native as _native_mod
+from omopsim.oracle.epi import (
+    CONDITION_ALIASES,
+    ResolvedCondition,
+    compute_true_incidence,
+    compute_true_prevalence,
+    resolve_condition,
+)
+from omopsim.oracle.epi import (
+    NEGATIVE_CONTROL_IDS as _NEGATIVE_CONTROL_IDS,
+)
 
 _EPOCH = date(1970, 1, 1)
 _NO_DAY = -(2**31)
 
-# Must stay strictly aligned with `rust/src/biology.rs::NEGATIVE_CONTROL_CONDITIONS`
-_NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
-    139099,
-    40568467,
-    374375,
-    81151,
-    373478,
-    134438,
-    257007,
-    4002650,
-    81878,
-    194133,
-    260139,
-    380094,
-    140673,
-    436070,
-    318800,
-    75860,
-    376382,
-    318736,
-    81902,
-    379019,
-    372328,
-    133141,
-    139900,
-    440358,
-    195562,
-)
+__all__ = [
+    "CONDITION_ALIASES",
+    "OracleHandle",
+    "ResolvedCondition",
+    "resolve_condition",
+]
 
 
 def _sql_path(path: Path) -> str:
@@ -642,3 +631,100 @@ class OracleHandle:
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
+
+    def true_incidence(
+        self,
+        condition: int | str,
+        *,
+        calendar: tuple[str, str] | None = None,
+        by_year: bool = True,
+        stratify_by: Sequence[Literal["sex", "age_group"]] = (),
+        min_age: int | None = None,
+        max_age: int | None = None,
+        washout_days: int = 0,
+        first_ever: bool = True,
+    ) -> pa.Table:
+        """Compute exact Layer-1 biological incidence rates and 95% Poisson CIs.
+
+        Evaluates exact true biological incidence strictly from Layer-1
+        ``oracle_person.parquet`` and ``oracle_disease_onset.parquet``, independent of
+        any Layer-2 site observation lens.
+
+        Args:
+            condition: Standard OMOP integer ``condition_concept_id`` or canonical
+                string alias (e.g., ``"ami"``, ``"stroke"``, ``"gi_bleed"``,
+                ``"t2dm"``, ``"afib"``, ``"htn"``, ``"ckd"``, ``"chf"``, ``"cad"``,
+                ``"copd"``, ``"dementia"``, ``"pneumonia"``, ``"sepsis"``, ``"oa"``,
+                ``"depression"``, ``"malignancy"``, ``"death"``, or
+                ``"negative_control:<0..24>"``).
+            calendar: Optional inclusive ``(start_date, end_date)`` ISO-8601 window.
+                Defaults to the simulation's ``(calendar_start, calendar_end)``.
+            by_year: When ``True`` (default), splits ``calendar`` into annual
+                Jan 1 - Dec 31 intervals clipped to ``calendar``; when ``False``,
+                evaluates a single interval ``calendar``.
+            stratify_by: Optional sequence of stratification dimensions from
+                ``{"sex", "age_group"}``.
+            min_age: Optional inclusive minimum completed age in years at interval start.
+            max_age: Optional inclusive maximum completed age in years at interval start.
+            washout_days: Non-negative prior lookback exclusion window in days before
+                each interval start when ``first_ever=False``.
+            first_ever: When ``True`` (default), excludes persons with any prior true
+                onset before interval start (ignored for ``"death"``).
+
+        Returns:
+            PyArrow table with columns ``[interval_start, interval_end, *strata,
+            persons_at_risk, person_years, events, incidence_rate_per_1000_py,
+            ci_lower_per_1000_py, ci_upper_per_1000_py]``.
+        """
+        return compute_true_incidence(
+            self.path,
+            self.spec_json(),
+            condition,
+            calendar=calendar,
+            by_year=by_year,
+            stratify_by=stratify_by,
+            min_age=min_age,
+            max_age=max_age,
+            washout_days=washout_days,
+            first_ever=first_ever,
+        )
+
+    def true_prevalence(
+        self,
+        condition: int | str,
+        *,
+        dates: Sequence[str] | None = None,
+        stratify_by: Sequence[Literal["sex", "age_group"]] = (),
+        min_age: int | None = None,
+        max_age: int | None = None,
+    ) -> pa.Table:
+        """Compute exact Layer-1 biological point prevalence and 95% Wilson CIs.
+
+        Evaluates exact true point prevalence strictly from Layer-1
+        ``oracle_person.parquet`` and ``oracle_disease_onset.parquet`` on each
+        index date, independent of any Layer-2 site observation lens.
+
+        Args:
+            condition: Standard OMOP integer ``condition_concept_id`` or canonical
+                string alias (``"death"`` is rejected as point prevalence is
+                undefined for death).
+            dates: Optional sequence of ISO-8601 ``YYYY-MM-DD`` dates. Defaults to
+                Jan 1 of each full calendar year in the study window.
+            stratify_by: Optional sequence of stratification dimensions from
+                ``{"sex", "age_group"}``.
+            min_age: Optional inclusive minimum completed age in years at each index date.
+            max_age: Optional inclusive maximum completed age in years at each index date.
+
+        Returns:
+            PyArrow table with columns ``[index_date, *strata, denominator, cases,
+            prevalence, ci_lower, ci_upper]``.
+        """
+        return compute_true_prevalence(
+            self.path,
+            self.spec_json(),
+            condition,
+            dates=dates,
+            stratify_by=stratify_by,
+            min_age=min_age,
+            max_age=max_age,
+        )
