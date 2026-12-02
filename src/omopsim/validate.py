@@ -1,4 +1,4 @@
-"""Structural, referential, temporal, and OHDSI SQL contract validation for OMOP CDM v5.4."""
+"""Structural, referential, temporal, and OHDSI SQL contract validation for OMOP CDM v5.4/v5.5."""
 
 from __future__ import annotations
 
@@ -7,7 +7,22 @@ from pathlib import Path
 
 import duckdb
 
-from omopsim.io import OMOP_CDM_VERSION, OMOP_CDM_VERSION_CONCEPT_ID, load_parquet_into_duckdb
+from omopsim.io import (
+    OMOP_CDM_VERSIONS,
+    V55_EXTRA_VOCABULARY_TABLES,
+    CdmVersion,
+    load_parquet_into_duckdb,
+)
+
+_V55_REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("cdm_source", "cdm_release_identifier"),
+    ("measurement", "value_as_source_concept_id"),
+    ("observation", "value_as_date"),
+    ("observation", "unit_source_concept_id"),
+    ("observation", "value_as_source_concept_id"),
+    ("specimen", "visit_occurrence_id"),
+    ("specimen", "visit_detail_id"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,19 +62,28 @@ def validate_duckdb(
     con: duckdb.DuckDBPyConnection,
     *,
     cdm_schema: str = "main",
+    cdm_version: CdmVersion | None = None,
     expect_numeric_measurements: bool = True,
 ) -> ValidationReport:
-    """Run the full OMOP CDM v5.4 structural, FK, temporal, and OHDSI contract suite."""
+    """Run the full OMOP CDM v5.4/v5.5 structural, FK, temporal, and OHDSI contract suite."""
     s = cdm_schema
     checks: list[ValidationCheck] = []
+
+    if cdm_version is None:
+        row = con.execute(f"SELECT cdm_version FROM {s}.cdm_source LIMIT 1").fetchone()
+        raw_ver = str(row[0]).lstrip("v") if row is not None and row[0] is not None else "5.4"
+        expected_ver: CdmVersion = "5.5" if raw_ver == "5.5" else "5.4"
+    else:
+        expected_ver = cdm_version
+    ver_str, ver_cid = OMOP_CDM_VERSIONS[expected_ver]
 
     # 1. cdm_source & vocabulary('None') provenance
     cdm_src_ok = _scalar_int(
         con,
         f"""
         SELECT COUNT(*) FROM {s}.cdm_source
-        WHERE cdm_version = '{OMOP_CDM_VERSION}'
-          AND cdm_version_concept_id = {OMOP_CDM_VERSION_CONCEPT_ID}
+        WHERE cdm_version = '{ver_str}'
+          AND cdm_version_concept_id = {ver_cid}
           AND LENGTH(TRIM(cdm_source_name)) > 0
         """,
     )
@@ -72,12 +96,42 @@ def validate_duckdb(
     )
     checks.append(
         ValidationCheck(
-            name="cdm_source_v54_provenance",
+            name=f"cdm_source_v{expected_ver.replace('.', '')}_provenance",
             passed=(cdm_src_ok == 1 and vocab_none_ok == 1),
             violations=int(cdm_src_ok != 1) + int(vocab_none_ok != 1),
-            detail=f"cdm_source_ok={cdm_src_ok}, vocabulary_none_ok={vocab_none_ok}",
+            detail=(
+                f"version={ver_str}, cdm_source_ok={cdm_src_ok}, vocabulary_none_ok={vocab_none_ok}"
+            ),
         )
     )
+
+    if expected_ver == "5.5":
+        present_tables = {
+            str(r[0]).lower()
+            for r in con.execute(
+                f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{s}'"
+            ).fetchall()
+        }
+        missing_tables = [t for t in V55_EXTRA_VOCABULARY_TABLES if t not in present_tables]
+        present_cols = {
+            (str(r[0]).lower(), str(r[1]).lower())
+            for r in con.execute(
+                f"SELECT table_name, column_name FROM information_schema.columns "
+                f"WHERE table_schema = '{s}'"
+            ).fetchall()
+        }
+        missing_cols = [
+            f"{t}.{c}" for (t, c) in _V55_REQUIRED_COLUMNS if (t, c) not in present_cols
+        ]
+        n_miss = len(missing_tables) + len(missing_cols)
+        checks.append(
+            ValidationCheck(
+                name="cdm_v55_schema_additions",
+                passed=(n_miss == 0),
+                violations=n_miss,
+                detail=f"missing_tables={missing_tables}, missing_cols={missing_cols}",
+            )
+        )
 
     # 2. Valid gender_concept_id
     bad_gender = _scalar_int(
@@ -330,6 +384,7 @@ def validate_duckdb(
 def validate_parquet(
     parquet_root: str | Path,
     *,
+    cdm_version: CdmVersion | None = None,
     expect_numeric_measurements: bool = True,
 ) -> ValidationReport:
     """Validate an ``omopsim`` Parquet output directory via zero-copy DuckDB views."""
@@ -338,6 +393,7 @@ def validate_parquet(
         return validate_duckdb(
             con,
             cdm_schema="main",
+            cdm_version=cdm_version,
             expect_numeric_measurements=expect_numeric_measurements,
         )
     finally:

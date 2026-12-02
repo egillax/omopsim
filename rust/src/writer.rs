@@ -29,8 +29,10 @@ use crate::rng::{Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 use crate::vocab_index::VocabIndex;
 
-const CDM_VERSION_STR: &str = "v5.4";
-const CDM_VERSION_CONCEPT_ID: i32 = 756265;
+const CDM_V54_STR: &str = "v5.4";
+const CDM_V54_CONCEPT_ID: i32 = 756265;
+const CDM_V55_STR: &str = "v5.5";
+const CDM_V55_CONCEPT_ID: i32 = 902984;
 
 /// Row count summary returned to Python after generation completes.
 #[derive(Debug, Clone, Default)]
@@ -250,8 +252,8 @@ fn schema_drug_era() -> SchemaRef {
     ]))
 }
 
-fn schema_measurement() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+fn schema_measurement(is_v55: bool) -> SchemaRef {
+    let mut fields = vec![
         f("measurement_id", DataType::Int64, false),
         f("person_id", DataType::Int64, false),
         f("measurement_concept_id", DataType::Int32, false),
@@ -273,13 +275,17 @@ fn schema_measurement() -> SchemaRef {
         f("unit_source_value", DataType::Utf8, true),
         f("unit_source_concept_id", DataType::Int32, true),
         f("value_source_value", DataType::Utf8, true),
-        f("measurement_event_id", DataType::Int64, true),
-        f("meas_event_field_concept_id", DataType::Int32, true),
-    ]))
+    ];
+    if is_v55 {
+        fields.push(f("value_as_source_concept_id", DataType::Int32, true));
+    }
+    fields.push(f("measurement_event_id", DataType::Int64, true));
+    fields.push(f("meas_event_field_concept_id", DataType::Int32, true));
+    Arc::new(Schema::new(fields))
 }
 
-fn schema_observation() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+fn schema_observation(is_v55: bool) -> SchemaRef {
+    let mut fields = vec![
         f("observation_id", DataType::Int64, false),
         f("person_id", DataType::Int64, false),
         f("observation_concept_id", DataType::Int32, false),
@@ -289,6 +295,11 @@ fn schema_observation() -> SchemaRef {
         f("value_as_number", DataType::Float64, true),
         f("value_as_string", DataType::Utf8, true),
         f("value_as_concept_id", DataType::Int32, true),
+    ];
+    if is_v55 {
+        fields.push(f("value_as_date", DataType::Date32, true));
+    }
+    fields.extend([
         f("qualifier_concept_id", DataType::Int32, true),
         f("unit_concept_id", DataType::Int32, true),
         f("provider_id", DataType::Int64, true),
@@ -297,11 +308,22 @@ fn schema_observation() -> SchemaRef {
         f("observation_source_value", DataType::Utf8, true),
         f("observation_source_concept_id", DataType::Int32, true),
         f("unit_source_value", DataType::Utf8, true),
+    ]);
+    if is_v55 {
+        fields.push(f("unit_source_concept_id", DataType::Int32, true));
+    }
+    fields.extend([
         f("qualifier_source_value", DataType::Utf8, true),
         f("value_source_value", DataType::Utf8, true),
+    ]);
+    if is_v55 {
+        fields.push(f("value_as_source_concept_id", DataType::Int32, true));
+    }
+    fields.extend([
         f("observation_event_id", DataType::Int64, true),
         f("obs_event_field_concept_id", DataType::Int32, true),
-    ]))
+    ]);
+    Arc::new(Schema::new(fields))
 }
 
 fn schema_procedure_occurrence() -> SchemaRef {
@@ -571,8 +593,14 @@ fn write_dimension_tables(
     w.write(&prov_batch).map_err(|e| e.to_string())?;
     w.close().map_err(|e| e.to_string())?;
 
-    // cdm_source (1 row per site with distinct cdm_source_name & v5.4 cdm_version_concept_id)
-    let src_schema = Arc::new(Schema::new(vec![
+    // cdm_source (1 row per site with distinct cdm_source_name & v5.4/v5.5 cdm_version_concept_id)
+    let is_v55 = spec.is_cdm_v55();
+    let (cdm_ver_str, cdm_ver_cid) = if is_v55 {
+        (CDM_V55_STR, CDM_V55_CONCEPT_ID)
+    } else {
+        (CDM_V54_STR, CDM_V54_CONCEPT_ID)
+    };
+    let mut src_fields = vec![
         f("cdm_source_name", DataType::Utf8, false),
         f("cdm_source_abbreviation", DataType::Utf8, false),
         f("cdm_holder", DataType::Utf8, false),
@@ -580,11 +608,17 @@ fn write_dimension_tables(
         f("source_documentation_reference", DataType::Utf8, true),
         f("cdm_etl_reference", DataType::Utf8, true),
         f("source_release_date", DataType::Date32, false),
+    ];
+    if is_v55 {
+        src_fields.push(f("cdm_release_identifier", DataType::Utf8, true));
+    }
+    src_fields.extend([
         f("cdm_release_date", DataType::Date32, false),
         f("cdm_version", DataType::Utf8, true),
         f("cdm_version_concept_id", DataType::Int32, false),
         f("vocabulary_version", DataType::Utf8, false),
-    ]));
+    ]);
+    let src_schema = Arc::new(Schema::new(src_fields));
     let mut b_name = StringBuilder::new();
     let mut b_abbr = StringBuilder::new();
     let mut b_holder = StringBuilder::new();
@@ -592,6 +626,7 @@ fn write_dimension_tables(
     let mut b_doc = StringBuilder::new();
     let mut b_etl = StringBuilder::new();
     let mut b_sdate = Date32Builder::new();
+    let mut b_relid = StringBuilder::new();
     let mut b_cdate = Date32Builder::new();
     let mut b_cver = StringBuilder::new();
     let mut b_cvid = Int32Builder::new();
@@ -601,7 +636,8 @@ fn write_dimension_tables(
     b_abbr.append_value(spec.site.name.to_uppercase());
     b_holder.append_value("omopsim synthetic generator");
     b_desc.append_value(format!(
-        "Synthetic OMOP CDM v5.4 generated by omopsim {} (profile={}, seed={}, sha256={})",
+        "Synthetic OMOP CDM {} generated by omopsim {} (profile={}, seed={}, sha256={})",
+        cdm_ver_str,
         env!("CARGO_PKG_VERSION"),
         spec.site.name,
         spec.seed,
@@ -610,28 +646,34 @@ fn write_dimension_tables(
     b_doc.append_value("https://github.com/egillax/omopsim");
     b_etl.append_value(format!("omopsim {}", env!("CARGO_PKG_VERSION")));
     b_sdate.append_value(cal_end);
+    if is_v55 {
+        let short_sha = &spec_sha256[..spec_sha256.len().min(12)];
+        b_relid.append_value(format!("omopsim-{}-{short_sha}", env!("CARGO_PKG_VERSION")));
+    }
     b_cdate.append_value(cal_end);
-    b_cver.append_value(CDM_VERSION_STR);
-    b_cvid.append_value(CDM_VERSION_CONCEPT_ID);
+    b_cver.append_value(cdm_ver_str);
+    b_cvid.append_value(cdm_ver_cid);
     b_vver.append_value(format!("v5.0 omopsim-{}-{}", spec.vocab.tier, env!("CARGO_PKG_VERSION")));
 
-    let src_batch = RecordBatch::try_new(
-        src_schema.clone(),
-        vec![
-            Arc::new(b_name.finish()),
-            Arc::new(b_abbr.finish()),
-            Arc::new(b_holder.finish()),
-            Arc::new(b_desc.finish()),
-            Arc::new(b_doc.finish()),
-            Arc::new(b_etl.finish()),
-            Arc::new(b_sdate.finish()),
-            Arc::new(b_cdate.finish()),
-            Arc::new(b_cver.finish()),
-            Arc::new(b_cvid.finish()),
-            Arc::new(b_vver.finish()),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    let mut src_cols: Vec<ArrayRef> = vec![
+        Arc::new(b_name.finish()),
+        Arc::new(b_abbr.finish()),
+        Arc::new(b_holder.finish()),
+        Arc::new(b_desc.finish()),
+        Arc::new(b_doc.finish()),
+        Arc::new(b_etl.finish()),
+        Arc::new(b_sdate.finish()),
+    ];
+    if is_v55 {
+        src_cols.push(Arc::new(b_relid.finish()));
+    }
+    src_cols.extend([
+        Arc::new(b_cdate.finish()) as ArrayRef,
+        Arc::new(b_cver.finish()),
+        Arc::new(b_cvid.finish()),
+        Arc::new(b_vver.finish()),
+    ]);
+    let src_batch = RecordBatch::try_new(src_schema.clone(), src_cols).map_err(|e| e.to_string())?;
     let mut w = open_writer(&cdm_dir.join("cdm_source.parquet"), src_schema)?;
     w.write(&src_batch).map_err(|e| e.to_string())?;
     w.close().map_err(|e| e.to_string())?;
@@ -661,26 +703,28 @@ fn write_dimension_tables(
             f("unit_source_concept_id", DataType::Int32, true),
         ])),
     )?;
-    write_empty_parquet(
-        &cdm_dir.join("specimen.parquet"),
-        Arc::new(Schema::new(vec![
-            f("specimen_id", DataType::Int64, false),
-            f("person_id", DataType::Int64, false),
-            f("specimen_concept_id", DataType::Int32, false),
-            f("specimen_type_concept_id", DataType::Int32, false),
-            f("specimen_date", DataType::Date32, false),
-            f("specimen_datetime", ts_type(), true),
-            f("quantity", DataType::Float64, true),
-            f("unit_concept_id", DataType::Int32, true),
-            f("anatomic_site_concept_id", DataType::Int32, true),
-            f("disease_status_concept_id", DataType::Int32, true),
-            f("specimen_source_id", DataType::Utf8, true),
-            f("specimen_source_value", DataType::Utf8, true),
-            f("unit_source_value", DataType::Utf8, true),
-            f("anatomic_site_source_value", DataType::Utf8, true),
-            f("disease_status_source_value", DataType::Utf8, true),
-        ])),
-    )?;
+    let mut specimen_fields = vec![
+        f("specimen_id", DataType::Int64, false),
+        f("person_id", DataType::Int64, false),
+        f("specimen_concept_id", DataType::Int32, false),
+        f("specimen_type_concept_id", DataType::Int32, false),
+        f("specimen_date", DataType::Date32, false),
+        f("specimen_datetime", ts_type(), true),
+        f("quantity", DataType::Float64, true),
+        f("unit_concept_id", DataType::Int32, true),
+        f("anatomic_site_concept_id", DataType::Int32, true),
+        f("disease_status_concept_id", DataType::Int32, true),
+        f("specimen_source_id", DataType::Utf8, true),
+        f("specimen_source_value", DataType::Utf8, true),
+        f("unit_source_value", DataType::Utf8, true),
+        f("anatomic_site_source_value", DataType::Utf8, true),
+        f("disease_status_source_value", DataType::Utf8, true),
+    ];
+    if is_v55 {
+        specimen_fields.push(f("visit_occurrence_id", DataType::Int64, true));
+        specimen_fields.push(f("visit_detail_id", DataType::Int64, true));
+    }
+    write_empty_parquet(&cdm_dir.join("specimen.parquet"), Arc::new(Schema::new(specimen_fields)))?;
     write_empty_parquet(
         &cdm_dir.join("note.parquet"),
         Arc::new(Schema::new(vec![
@@ -943,8 +987,9 @@ pub fn generate_to_parquet(
     let s_cera = schema_condition_era();
     let s_drug = schema_drug_exposure();
     let s_dera = schema_drug_era();
-    let s_meas = schema_measurement();
-    let s_obs = schema_observation();
+    let is_v55 = spec.is_cdm_v55();
+    let s_meas = schema_measurement(is_v55);
+    let s_obs = schema_observation(is_v55);
     let s_proc = schema_procedure_occurrence();
     let s_payer = schema_payer_plan_period();
 
@@ -1023,6 +1068,7 @@ pub fn generate_to_parquet(
         // Flush this chunk into Parquet writers in parallel with deterministic sequential IDs
         let mut do_flush = || {
             flush_chunk(
+                is_v55,
                 &chunk_persons,
                 &mut seq,
                 &mut stats,
@@ -1085,6 +1131,7 @@ pub fn generate_to_parquet(
 
 #[allow(clippy::too_many_arguments)]
 fn flush_chunk(
+    is_v55: bool,
     persons: &[ObservedPerson],
     seq: &mut SeqIds,
     stats: &mut GenerationStats,
@@ -1292,6 +1339,7 @@ fn flush_chunk(
     let mut m_usrc = StringBuilder::with_capacity(n_m, n_m * 6);
     let mut m_usrc_id = Int32Builder::with_capacity(n_m);
     let mut m_vsrc = StringBuilder::with_capacity(n_m, n_m * 6);
+    let mut m_vsrc_id = Int32Builder::with_capacity(if is_v55 { n_m } else { 0 });
     let mut m_ev_id = Int64Builder::with_capacity(n_m);
     let mut m_ev_fid = Int32Builder::with_capacity(n_m);
 
@@ -1305,6 +1353,7 @@ fn flush_chunk(
     let mut o_vnum = Float64Builder::with_capacity(n_o);
     let mut o_vstr = StringBuilder::with_capacity(n_o, n_o * 12);
     let mut o_vcid = Int32Builder::with_capacity(n_o);
+    let mut o_vdate = Date32Builder::with_capacity(if is_v55 { n_o } else { 0 });
     let mut o_qcid = Int32Builder::with_capacity(n_o);
     let mut o_uid = Int32Builder::with_capacity(n_o);
     let mut o_prov = Int64Builder::with_capacity(n_o);
@@ -1313,8 +1362,10 @@ fn flush_chunk(
     let mut o_src = StringBuilder::with_capacity(n_o, n_o * 10);
     let mut o_src_id = Int32Builder::with_capacity(n_o);
     let mut o_usrc = StringBuilder::with_capacity(n_o, 0);
+    let mut o_usrc_id = Int32Builder::with_capacity(if is_v55 { n_o } else { 0 });
     let mut o_qsrc = StringBuilder::with_capacity(n_o, 0);
     let mut o_vsrc = StringBuilder::with_capacity(n_o, n_o * 12);
+    let mut o_vsrc_id = Int32Builder::with_capacity(if is_v55 { n_o } else { 0 });
     let mut o_ev_id = Int64Builder::with_capacity(n_o);
     let mut o_ev_fid = Int32Builder::with_capacity(n_o);
 
@@ -1622,6 +1673,9 @@ fn flush_chunk(
                 }
                 None => m_vsrc.append_null(),
             }
+            if is_v55 {
+                m_vsrc_id.append_null();
+            }
             m_ev_id.append_null();
             m_ev_fid.append_value(0);
             stats.measurements += 1;
@@ -1638,6 +1692,9 @@ fn flush_chunk(
             o_vnum.append_option(o.value_as_number);
             o_vstr.append_option(o.value_as_string);
             o_vcid.append_null();
+            if is_v55 {
+                o_vdate.append_null();
+            }
             o_qcid.append_null();
             o_uid.append_null();
             o_prov.append_value(o.provider_id);
@@ -1648,8 +1705,14 @@ fn flush_chunk(
             o_src.append_value(&fmt_buf);
             o_src_id.append_value(o.concept_id);
             o_usrc.append_null();
+            if is_v55 {
+                o_usrc_id.append_null();
+            }
             o_qsrc.append_null();
             o_vsrc.append_option(o.value_as_string);
+            if is_v55 {
+                o_vsrc_id.append_null();
+            }
             o_ev_id.append_null();
             o_ev_fid.append_value(0);
             stats.observations += 1;
@@ -1944,65 +2007,75 @@ fn flush_chunk(
         ],
     )?;
 
-    push_job(
-        &mut jobs,
-        meas_out.0,
-        meas_out.1,
-        vec![
-            Arc::new(m_id.finish()),
-            Arc::new(m_pid.finish()),
-            Arc::new(m_cid.finish()),
-            Arc::new(m_d.finish()),
-            Arc::new(m_dt.finish()),
-            Arc::new(m_time.finish()),
-            Arc::new(m_type.finish()),
-            Arc::new(m_op.finish()),
-            Arc::new(m_val.finish()),
-            Arc::new(m_vcid.finish()),
-            Arc::new(m_uid.finish()),
-            Arc::new(m_rl.finish()),
-            Arc::new(m_rh.finish()),
-            Arc::new(m_prov.finish()),
-            Arc::new(m_vo.finish()),
-            Arc::new(m_vd.finish()),
-            Arc::new(m_src.finish()),
-            Arc::new(m_src_id.finish()),
-            Arc::new(m_usrc.finish()),
-            Arc::new(m_usrc_id.finish()),
-            Arc::new(m_vsrc.finish()),
-            Arc::new(m_ev_id.finish()),
-            Arc::new(m_ev_fid.finish()),
-        ],
-    )?;
+    let mut meas_cols: Vec<ArrayRef> = vec![
+        Arc::new(m_id.finish()),
+        Arc::new(m_pid.finish()),
+        Arc::new(m_cid.finish()),
+        Arc::new(m_d.finish()),
+        Arc::new(m_dt.finish()),
+        Arc::new(m_time.finish()),
+        Arc::new(m_type.finish()),
+        Arc::new(m_op.finish()),
+        Arc::new(m_val.finish()),
+        Arc::new(m_vcid.finish()),
+        Arc::new(m_uid.finish()),
+        Arc::new(m_rl.finish()),
+        Arc::new(m_rh.finish()),
+        Arc::new(m_prov.finish()),
+        Arc::new(m_vo.finish()),
+        Arc::new(m_vd.finish()),
+        Arc::new(m_src.finish()),
+        Arc::new(m_src_id.finish()),
+        Arc::new(m_usrc.finish()),
+        Arc::new(m_usrc_id.finish()),
+        Arc::new(m_vsrc.finish()),
+    ];
+    if is_v55 {
+        meas_cols.push(Arc::new(m_vsrc_id.finish()));
+    }
+    meas_cols.push(Arc::new(m_ev_id.finish()));
+    meas_cols.push(Arc::new(m_ev_fid.finish()));
+    push_job(&mut jobs, meas_out.0, meas_out.1, meas_cols)?;
 
-    push_job(
-        &mut jobs,
-        obs_out.0,
-        obs_out.1,
-        vec![
-            Arc::new(o_id.finish()),
-            Arc::new(o_pid.finish()),
-            Arc::new(o_cid.finish()),
-            Arc::new(o_d.finish()),
-            Arc::new(o_dt.finish()),
-            Arc::new(o_type.finish()),
-            Arc::new(o_vnum.finish()),
-            Arc::new(o_vstr.finish()),
-            Arc::new(o_vcid.finish()),
-            Arc::new(o_qcid.finish()),
-            Arc::new(o_uid.finish()),
-            Arc::new(o_prov.finish()),
-            Arc::new(o_vo.finish()),
-            Arc::new(o_vd.finish()),
-            Arc::new(o_src.finish()),
-            Arc::new(o_src_id.finish()),
-            Arc::new(o_usrc.finish()),
-            Arc::new(o_qsrc.finish()),
-            Arc::new(o_vsrc.finish()),
-            Arc::new(o_ev_id.finish()),
-            Arc::new(o_ev_fid.finish()),
-        ],
-    )?;
+    let mut obs_cols: Vec<ArrayRef> = vec![
+        Arc::new(o_id.finish()),
+        Arc::new(o_pid.finish()),
+        Arc::new(o_cid.finish()),
+        Arc::new(o_d.finish()),
+        Arc::new(o_dt.finish()),
+        Arc::new(o_type.finish()),
+        Arc::new(o_vnum.finish()),
+        Arc::new(o_vstr.finish()),
+        Arc::new(o_vcid.finish()),
+    ];
+    if is_v55 {
+        obs_cols.push(Arc::new(o_vdate.finish()));
+    }
+    obs_cols.extend([
+        Arc::new(o_qcid.finish()) as ArrayRef,
+        Arc::new(o_uid.finish()),
+        Arc::new(o_prov.finish()),
+        Arc::new(o_vo.finish()),
+        Arc::new(o_vd.finish()),
+        Arc::new(o_src.finish()),
+        Arc::new(o_src_id.finish()),
+        Arc::new(o_usrc.finish()),
+    ]);
+    if is_v55 {
+        obs_cols.push(Arc::new(o_usrc_id.finish()));
+    }
+    obs_cols.extend([
+        Arc::new(o_qsrc.finish()) as ArrayRef,
+        Arc::new(o_vsrc.finish()),
+    ]);
+    if is_v55 {
+        obs_cols.push(Arc::new(o_vsrc_id.finish()));
+    }
+    obs_cols.extend([
+        Arc::new(o_ev_id.finish()) as ArrayRef,
+        Arc::new(o_ev_fid.finish()),
+    ]);
+    push_job(&mut jobs, obs_out.0, obs_out.1, obs_cols)?;
 
     push_job(
         &mut jobs,

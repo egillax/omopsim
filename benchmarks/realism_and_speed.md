@@ -55,12 +55,12 @@ All four `omopsim` site profiles (`gp`, `claims`, `ehr`, `linked`) were generate
 
 All checks below were executed end-to-end against `omopsim` DuckDB databases built directly with `Simulation(...).generate(...).to_duckdb(...)` using the bundled zero-download `Vocab.core()`.
 
-### OHDSI DataQualityDashboard 2.9.1 (CDM v5.4)
+### OHDSI DataQualityDashboard 2.9.1 (CDM v5.4 and CDM v5.5)
 
-- **`gp`:** `1,357` passed, `0` failed, `0` errors, `1,027` NA (`100.00%` across Plausibility `253/253`, Conformance `786/786`, Completeness `318/318`).
-- **`claims`:** `1,357` passed, `0` failed, `0` errors, `1,027` NA (`100.00%`).
-- **`ehr`:** `1,357` passed, `0` failed, `0` errors, `1,027` NA (`100.00%`).
-- **`linked`:** `1,357` passed, `0` failed, `0` errors, `1,027` NA (`100.00%`).
+- **CDM v5.4 (`cdmVersion = "5.4"`, `cdm_version_concept_id = 756265`):**
+  - `gp`, `claims`, `ehr`, `linked`: **`1,357` passed, `0` failed, `0` errors**, `1,027` NA (**`100.00%`** across Plausibility `253/253`, Conformance `786/786`, Completeness `318/318`).
+- **CDM v5.5 (`cdmVersion = "5.5"`, `cdm_version_concept_id = 902984`, +7 fields & +3 vocabulary tables):**
+  - `gp`, `claims`, `ehr`, `linked`: **`1,369` passed, `0` failed, `0` errors**, `1,040` NA (**`100.00%`** across all four site profiles).
 
 ### OHDSI Achilles 1.7.2 (CDM v5.4)
 

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from omopsim import _native
+from omopsim.io import CdmVersion
 from omopsim.population import Population
 from omopsim.simulation import Simulation
 from omopsim.site import SitePresetName, SiteProfile
@@ -18,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``omopsim`` CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="omopsim",
-        description="Fast, deterministic synthetic OMOP CDM v5.4 generator.",
+        description="Fast, deterministic synthetic OMOP CDM v5.4 / v5.5 generator.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -35,11 +36,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="SiteProfile preset name.",
     )
     spec_cmd.add_argument("--n", type=int, default=10_000, help="Number of patients.")
+    spec_cmd.add_argument(
+        "--cdm-version",
+        choices=("5.4", "5.5"),
+        default="5.4",
+        help="Target OMOP CDM schema version.",
+    )
     spec_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
 
     gen_cmd = sub.add_parser(
         "generate",
-        help="Generate a synthetic OMOP CDM v5.4 Parquet directory (and optional DuckDB).",
+        help="Generate a synthetic OMOP CDM v5.4/v5.5 Parquet directory (and optional DuckDB).",
     )
     gen_cmd.add_argument(
         "--profile",
@@ -48,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="SiteProfile preset name.",
     )
     gen_cmd.add_argument("--n", type=int, default=10_000, help="Number of patients.")
+    gen_cmd.add_argument(
+        "--cdm-version",
+        choices=("5.4", "5.5"),
+        default="5.4",
+        help="Target OMOP CDM schema version.",
+    )
     gen_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
     gen_cmd.add_argument("--out", type=Path, required=True, help="Output Parquet directory.")
     gen_cmd.add_argument(
@@ -100,20 +113,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "inspect-spec":
         profile: SitePresetName = args.profile
+        spec_ver: CdmVersion = args.cdm_version
         sim = Simulation(
             population=Population(n=args.n),
             site=SiteProfile.preset(profile),
+            cdm_version=spec_ver,
             seed=args.seed,
         )
         print(sim.to_spec_json())
         return 0
     if args.command == "generate":
         gen_profile: SitePresetName = args.profile
+        gen_ver: CdmVersion = args.cdm_version
         vocab = Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
         sim = Simulation(
             population=Population(n=args.n),
             site=SiteProfile.preset(gen_profile),
             vocab=vocab,
+            cdm_version=gen_ver,
             seed=args.seed,
         )
         run = sim.generate(

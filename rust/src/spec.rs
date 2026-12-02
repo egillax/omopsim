@@ -4,9 +4,15 @@ use serde::{Deserialize, Serialize};
 
 pub const SPEC_SCHEMA_VERSION: u32 = 1;
 
+fn default_cdm_version() -> String {
+    "5.4".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SimulationSpec {
     pub schema_version: u32,
+    #[serde(default = "default_cdm_version")]
+    pub cdm_version: String,
     pub seed: u64,
     pub chunk_size: usize,
     pub population: PopulationSpec,
@@ -82,12 +88,24 @@ impl SimulationSpec {
         Ok(spec)
     }
 
+    /// Return `true` when targeting OMOP CDM v5.5.
+    #[inline]
+    pub fn is_cdm_v55(&self) -> bool {
+        self.cdm_version == "5.5"
+    }
+
     /// Enforce structural invariants before simulation begins.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != SPEC_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported schema_version {} (expected {})",
                 self.schema_version, SPEC_SCHEMA_VERSION
+            ));
+        }
+        if !matches!(self.cdm_version.as_str(), "5.4" | "5.5") {
+            return Err(format!(
+                "unsupported cdm_version '{}' (expected '5.4' or '5.5')",
+                self.cdm_version
             ));
         }
         if self.chunk_size == 0 {
@@ -166,6 +184,7 @@ mod tests {
     fn sample_spec() -> SimulationSpec {
         SimulationSpec {
             schema_version: SPEC_SCHEMA_VERSION,
+            cdm_version: "5.4".to_string(),
             seed: 42,
             chunk_size: 8192,
             population: PopulationSpec {
@@ -222,6 +241,17 @@ mod tests {
     fn rejects_zero_population() {
         let mut spec = sample_spec();
         spec.population.n = 0;
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn accepts_v55_and_rejects_unknown_cdm_version() {
+        let mut spec = sample_spec();
+        spec.cdm_version = "5.5".to_string();
+        assert!(spec.validate().is_ok());
+        assert!(spec.is_cdm_v55());
+
+        spec.cdm_version = "5.3".to_string();
         assert!(spec.validate().is_err());
     }
 }

@@ -308,6 +308,7 @@ mod tests {
     fn test_spec() -> SimulationSpec {
         SimulationSpec {
             schema_version: SPEC_SCHEMA_VERSION,
+            cdm_version: "5.4".to_string(),
             seed: 42,
             chunk_size: 128,
             population: PopulationSpec {

@@ -1,13 +1,13 @@
 # `omopsim`
 
-Fast, deterministic, zero-PHI synthetic observational health data generator native to **OMOP CDM v5.4**, powered by Rust + Parquet and built for method benchmarking, prediction/causal evaluation, pipeline testing, and multi-site simulation.
+Fast, deterministic, zero-PHI synthetic observational health data generator native to **OMOP CDM v5.4 and v5.5**, powered by Rust + Parquet and built for method benchmarking, prediction/causal evaluation, pipeline testing, and multi-site simulation.
 
 ## Key Capabilities
 
 - **Unified General-Population CDM:** Generate a single coherent 10k–10M patient population and query it directly with standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `prognos`, HADES).
 - **Two-Layer DGP:** Separates latent clinical biology (5-factor Gaussian copula multimorbidity, continuous-time competing risks + Hawkes cascades, Ornstein-Uhlenbeck longitudinal labs, treatment channeling + provider IV + adherence, 25 exact-null negative controls) from healthcare-system observation profiles (`gp`, `claims`, `ehr`, `linked`).
 - **Exact Analytical Ground-Truth Oracle:** Persists compact latent state in an isolated `oracle.*` schema and evaluates exact competing-risk cumulative incidence, counterfactuals, and true hazard ratios on demand using the same single-source-of-truth Rust hazard kernels.
-- **Zero-Friction Standard Vocabulary (`Vocab.core()`):** Ships real standard OMOP `concept_id`s out of the box with zero extra downloads (`100.00%` OHDSI DataQualityDashboard v5.4 pass rate across all 4 site profiles), plus an optional Athena Parquet compiler (`omopsim vocab compile athena.zip`) for full-Athena leaf scattering.
+- **Zero-Friction Standard Vocabulary (`Vocab.core()`):** Ships real standard OMOP `concept_id`s out of the box with zero extra downloads (`100.00%` OHDSI DataQualityDashboard pass rate on both **CDM v5.4** and **CDM v5.5** across all 4 site profiles), plus an optional Athena Parquet compiler (`omopsim vocab compile athena.zip`) for full-Athena leaf scattering.
 - **High-Scale Rust Engine:** Deterministic, thread-invariant, prefix-stable `SplitMix64 -> PCG64` generation with inline era materialization and streaming Parquet, DuckDB, and ADBC PostgreSQL sinks (**1M GP patients / 162M CDM rows in 22.9 s and 1.0 GB peak RSS**).
 
 > **Disclaimer:** `omopsim` generates purely synthetic data for methods benchmarking, software verification, and educational use—never clinical evidence.
@@ -22,6 +22,7 @@ sim = osim.Simulation(
     clinical=osim.ClinicalModel.general_population(),
     site=osim.SiteProfile.preset("gp"),  # "claims" | "gp" | "ehr" | "linked"
     vocab=osim.Vocab.core(),  # or osim.Vocab.athena("/path/to/athena_parquet")
+    cdm_version="5.5",  # "5.4" (default) or "5.5"
     seed=42,
 )
 
@@ -43,8 +44,8 @@ risks = run.oracle.predict_risk(
 ### CLI
 
 ```bash
-# Generate 100k GP patients to Parquet + DuckDB and validate OMOP CDM v5.4 contracts
-omopsim generate --profile gp --n 100000 --seed 42 --out ./gp_100k --duckdb ./gp_100k.duckdb
+# Generate 100k GP patients in OMOP CDM v5.5 to Parquet + DuckDB and validate
+omopsim generate --profile gp --n 100000 --cdm-version 5.5 --seed 42 --out ./gp_100k --duckdb ./gp_100k.duckdb
 omopsim validate ./gp_100k
 
 # Optional Tier-1 full Athena vocabulary compilation (zero bulk redistribution in wheel)

@@ -1,4 +1,4 @@
-"""OMOP CDM v5.4 schema metadata and Parquet / DuckDB / PostgreSQL sinks."""
+"""OMOP CDM v5.4 / v5.5 schema metadata and Parquet / DuckDB / PostgreSQL sinks."""
 
 from __future__ import annotations
 
@@ -6,15 +6,23 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from omopsim._errors import SpecificationError
 from omopsim.io._postgres import load_parquet_into_postgresql as _load_pg
 
+CdmVersion = Literal["5.4", "5.5"]
+
 OMOP_CDM_VERSION: str = "v5.4"
 OMOP_CDM_VERSION_CONCEPT_ID: int = 756265
+OMOP_CDM_VERSIONS: dict[str, tuple[str, int]] = {
+    "5.4": ("v5.4", 756265),
+    "5.5": ("v5.5", 902984),
+}
 
 CLINICAL_TABLES: tuple[str, ...] = (
     "cdm_source",
@@ -48,6 +56,44 @@ VOCABULARY_TABLES: tuple[str, ...] = (
     "drug_strength",
 )
 
+V55_EXTRA_VOCABULARY_TABLES: tuple[str, ...] = (
+    "pack_content",
+    "concept_metadata",
+    "concept_relationship_metadata",
+)
+
+_V55_EMPTY_VOCAB_SCHEMAS: dict[str, pa.Schema] = {
+    "pack_content": pa.schema(
+        [
+            ("pack_concept_id", pa.int32()),
+            ("drug_concept_id", pa.int32()),
+            ("amount", pa.int32()),
+            ("box_size", pa.int32()),
+        ]
+    ),
+    "concept_metadata": pa.schema(
+        [
+            ("concept_id", pa.int32()),
+            ("concept_category", pa.string()),
+            ("reuse_status", pa.string()),
+        ]
+    ),
+    "concept_relationship_metadata": pa.schema(
+        [
+            ("concept_id_1", pa.int32()),
+            ("concept_id_2", pa.int32()),
+            ("relationship_id", pa.string()),
+            ("relationship_predicate_id", pa.string()),
+            ("relationship_group", pa.int32()),
+            ("mapping_source", pa.string()),
+            ("confidence", pa.float64()),
+            ("mapping_tool", pa.string()),
+            ("mapper", pa.string()),
+            ("reviewer", pa.string()),
+        ]
+    ),
+}
+
 STUB_TABLES: tuple[str, ...] = (
     "device_exposure",
     "specimen",
@@ -65,6 +111,9 @@ STUB_TABLES: tuple[str, ...] = (
 )
 
 ALL_CDM_TABLES: tuple[str, ...] = CLINICAL_TABLES + VOCABULARY_TABLES + STUB_TABLES
+ALL_CDM_TABLES_V55: tuple[str, ...] = (
+    CLINICAL_TABLES + VOCABULARY_TABLES + V55_EXTRA_VOCABULARY_TABLES + STUB_TABLES
+)
 
 ORACLE_TABLES: tuple[str, ...] = (
     "oracle_person",
@@ -72,6 +121,36 @@ ORACLE_TABLES: tuple[str, ...] = (
     "oracle_treatment",
     "oracle_metadata",
 )
+
+
+def vocab_tables_for_version(cdm_version: str) -> tuple[str, ...]:
+    """Return the OMOP vocabulary table tuple for ``cdm_version`` (``'5.4'`` or ``'5.5'``)."""
+    if cdm_version == "5.5":
+        return VOCABULARY_TABLES + V55_EXTRA_VOCABULARY_TABLES
+    if cdm_version == "5.4":
+        return VOCABULARY_TABLES
+    raise SpecificationError(f"Unsupported cdm_version {cdm_version!r}; expected '5.4' or '5.5'")
+
+
+def cdm_tables_for_version(cdm_version: str) -> tuple[str, ...]:
+    """Return the full OMOP CDM table tuple for ``cdm_version`` (``'5.4'`` or ``'5.5'``)."""
+    if cdm_version == "5.5":
+        return ALL_CDM_TABLES_V55
+    if cdm_version == "5.4":
+        return ALL_CDM_TABLES
+    raise SpecificationError(f"Unsupported cdm_version {cdm_version!r}; expected '5.4' or '5.5'")
+
+
+def detect_cdm_version_from_parquet(parquet_root: Path) -> CdmVersion:
+    """Detect whether a generated Parquet directory targets OMOP CDM ``'5.4'`` or ``'5.5'``."""
+    cdm_src = parquet_root / "cdm" / "cdm_source.parquet"
+    if cdm_src.is_file():
+        tbl = pq.read_table(cdm_src, columns=["cdm_version"])
+        vals = tbl.column("cdm_version").to_pylist()
+        if vals and isinstance(vals[0], str) and vals[0].lstrip("v") == "5.5":
+            return "5.5"
+    return "5.4"
+
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -87,24 +166,36 @@ def _sql_path_literal(path: Path) -> str:
     return f"'{escaped}'"
 
 
-def copy_vocab_to_cdm(vocab_dir: Path, cdm_dir: Path) -> None:
-    """Attach all 9 OMOP CDM v5.4 vocabulary Parquet files into ``cdm_dir``.
+def copy_vocab_to_cdm(
+    vocab_dir: Path,
+    cdm_dir: Path,
+    *,
+    cdm_version: CdmVersion = "5.4",
+) -> None:
+    """Attach OMOP CDM v5.4 (9) or v5.5 (12) vocabulary Parquet files into ``cdm_dir``.
 
     Uses fast zero-copy hardlinks when on the same filesystem (crucial for large
     compiled Tier-1 Athena caches) and falls back cleanly to file copy otherwise.
+    For OMOP CDM v5.5, optional v5.5 vocabulary tables absent from an older Tier-1
+    Athena cache are materialized as empty schema-compliant Parquet files.
     """
     cdm_dir.mkdir(parents=True, exist_ok=True)
-    for table in VOCABULARY_TABLES:
+    for table in vocab_tables_for_version(cdm_version):
         src = vocab_dir / f"{table}.parquet"
-        if not src.is_file():
-            raise FileNotFoundError(f"Missing required vocabulary Parquet file: {src}")
         dst = cdm_dir / f"{table}.parquet"
         if dst.exists() or dst.is_symlink():
             dst.unlink()
-        try:
-            os.link(src, dst)
-        except OSError:
-            shutil.copy2(src, dst)
+        if src.is_file():
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+        elif table in _V55_EMPTY_VOCAB_SCHEMAS:
+            schema = _V55_EMPTY_VOCAB_SCHEMAS[table]
+            empty = pa.Table.from_pylist([], schema=schema)
+            pq.write_table(empty, dst, compression="zstd")
+        else:
+            raise FileNotFoundError(f"Missing required vocabulary Parquet file: {src}")
 
 
 def load_parquet_into_duckdb(
@@ -165,7 +256,8 @@ def load_parquet_into_duckdb(
 
     kind = "TABLE" if materialize else "VIEW"
     cdm_dir = parquet_root / "cdm"
-    for table in ALL_CDM_TABLES:
+    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+    for table in cdm_tables_for_version(cdm_ver):
         pq_file = cdm_dir / f"{table}.parquet"
         if not pq_file.is_file():
             raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
@@ -222,11 +314,12 @@ def load_parquet_into_postgresql(
     coh_sch = (
         None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
     )
+    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
     return _load_pg(
         parquet_root,
         url,
-        all_cdm_tables=ALL_CDM_TABLES,
-        vocab_tables=VOCABULARY_TABLES,
+        all_cdm_tables=cdm_tables_for_version(cdm_ver),
+        vocab_tables=vocab_tables_for_version(cdm_ver),
         oracle_tables=ORACLE_TABLES,
         cdm_schema=cdm_sch,
         oracle_schema=orc_sch,
