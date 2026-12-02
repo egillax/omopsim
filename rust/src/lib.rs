@@ -7,6 +7,7 @@ pub mod lens;
 pub mod oracle;
 pub mod rng;
 pub mod spec;
+pub mod vocab_index;
 pub mod writer;
 
 #[cfg(feature = "extension-module")]
@@ -49,17 +50,19 @@ mod pybindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (spec_json, spec_sha256, out_dir, oracle=true, num_threads=None))]
+    #[pyo3(signature = (spec_json, spec_sha256, out_dir, vocab_dir=None, oracle=true, num_threads=None))]
     fn generate_parquet(
         py: Python<'_>,
         spec_json: &str,
         spec_sha256: &str,
         out_dir: &str,
+        vocab_dir: Option<&str>,
         oracle: bool,
         num_threads: Option<usize>,
     ) -> PyResult<HashMap<String, u64>> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
         let out_path = Path::new(out_dir).to_path_buf();
+        let vocab_path = vocab_dir.map(|s| Path::new(s).to_path_buf());
         let spec_json_owned = spec_json.to_string();
         let spec_sha_owned = spec_sha256.to_string();
 
@@ -70,6 +73,7 @@ mod pybindings {
                     &spec_json_owned,
                     &spec_sha_owned,
                     &out_path,
+                    vocab_path.as_deref(),
                     oracle,
                     num_threads,
                 )

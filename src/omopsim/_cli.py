@@ -11,6 +11,7 @@ from omopsim.population import Population
 from omopsim.simulation import Simulation
 from omopsim.site import SitePresetName, SiteProfile
 from omopsim.validate import validate_parquet
+from omopsim.vocab import Vocab, compile_athena
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,6 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional DuckDB file path to materialize after generation.",
     )
     gen_cmd.add_argument(
+        "--vocab-athena",
+        type=Path,
+        default=None,
+        help="Optional compiled Tier-1 Athena Parquet vocabulary directory.",
+    )
+    gen_cmd.add_argument(
         "--no-oracle", action="store_true", help="Disable oracle.* sidecar output."
     )
     gen_cmd.add_argument("--threads", type=int, default=None, help="Optional Rayon thread count.")
@@ -65,6 +72,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate an omopsim Parquet directory against OMOP CDM v5.4 contracts.",
     )
     val_cmd.add_argument("path", type=Path, help="Path to generated Parquet output directory.")
+
+    vocab_cmd = sub.add_parser("vocab", help="Manage and compile OMOP vocabulary caches.")
+    vocab_sub = vocab_cmd.add_subparsers(dest="vocab_command", required=True)
+    comp_cmd = vocab_sub.add_parser(
+        "compile",
+        help="Compile a downloaded Athena .zip archive or CSV directory into Parquet.",
+    )
+    comp_cmd.add_argument("source", type=Path, help="Path to Athena .zip file or CSV directory.")
+    comp_cmd.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        required=True,
+        help="Output directory for compiled Athena Parquet cache.",
+    )
 
     return parser
 
@@ -87,9 +109,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "generate":
         gen_profile: SitePresetName = args.profile
+        vocab = Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
         sim = Simulation(
             population=Population(n=args.n),
             site=SiteProfile.preset(gen_profile),
+            vocab=vocab,
             seed=args.seed,
         )
         run = sim.generate(
@@ -112,5 +136,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             status = "PASS" if chk.passed else "FAIL"
             print(f"[{status}] {chk.name} (violations={chk.violations}) {chk.detail}".rstrip())
         return 0 if report.passed else 1
+    if args.command == "vocab" and args.vocab_command == "compile":
+        summary = compile_athena(args.source, args.out)
+        print(
+            f"Compiled Athena vocabulary to {summary.out_dir}: "
+            f"{summary.concept_count:,} concepts, {summary.ancestor_count:,} ancestors, "
+            f"{summary.leaf_mappings_count:,} pathway leaves, "
+            f"{summary.background_concepts_count:,} background concepts"
+        )
+        return 0
     parser.error(f"Unknown command: {args.command}")
     return 2

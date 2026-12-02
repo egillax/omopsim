@@ -4,18 +4,22 @@
 //! (`gp`, `claims`, `ehr`, `linked`), producing strictly FK-valid, temporally consistent
 //! OMOP CDM v5.4 clinical records and inline 30-day persistence `condition_era` / `drug_era`.
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashMap;
 
 use crate::biology::{
-    EventSeverity, LatentPerson, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA, COND_CAD,
-    COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION, COND_DIAB_NEPHRO,
-    COND_DIAB_NEURO, COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA,
-    COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA,
-    COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM, DAYS_PER_YEAR, GENDER_FEMALE,
+    EventSeverity, LatentPerson, BG_COND_BASE_ID, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA,
+    COND_CAD, COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION,
+    COND_DIAB_NEPHRO, COND_DIAB_NEURO, COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID,
+    COND_INFLUENZA, COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_OA, COND_PEPTIC_ULCER,
+    COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM, DAYS_PER_YEAR,
+    GENDER_FEMALE,
 };
 use crate::calendar::ymd_to_days;
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
+use crate::vocab_index::VocabIndex;
 
 // Standard OMOP Visit / Type / Status / Procedure / Observation concept IDs
 pub const VISIT_IP: i32 = 9201;
@@ -172,7 +176,7 @@ pub struct ConditionRec {
     pub visit_local_idx: usize,
     pub visit_detail_local_idx: Option<usize>,
     pub source_concept_id: i32,
-    pub source_value: &'static str,
+    pub source_value: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug)]
@@ -597,6 +601,7 @@ impl OuTracker {
 pub fn project_to_omop(
     latent: LatentPerson,
     spec: &SimulationSpec,
+    vocab: &VocabIndex,
     cal_start: i32,
     cal_end: i32,
     rng: &mut Pcg64,
@@ -790,9 +795,30 @@ pub fn project_to_omop(
             None
         };
 
-        let (src_id, src_val) = condition_source_mapping(c.concept_id, obs_day);
+        let (emitted_cid, src_id, src_val): (i32, i32, Cow<'static, str>) =
+            if c.concept_id >= BG_COND_BASE_ID {
+                let slot = (c.concept_id - BG_COND_BASE_ID) as usize;
+                if let Some((bg_cid, bg_src_id, bg_src_code)) = vocab.resolve_background(slot) {
+                    (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
+                } else {
+                    let (sid, sval) = condition_source_mapping(c.concept_id, obs_day);
+                    (c.concept_id, sid, Cow::Borrowed(sval))
+                }
+            } else if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
+                vocab.scatter_anchor(c.concept_id, obs_day, rng)
+            {
+                if leaf_src_id != 0 {
+                    (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
+                } else {
+                    let (sid, sval) = condition_source_mapping(c.concept_id, obs_day);
+                    (leaf_cid, sid, Cow::Borrowed(sval))
+                }
+            } else {
+                let (sid, sval) = condition_source_mapping(c.concept_id, obs_day);
+                (c.concept_id, sid, Cow::Borrowed(sval))
+            };
         conditions.push(ConditionRec {
-            concept_id: c.concept_id,
+            concept_id: emitted_cid,
             start_day: obs_day,
             end_day: v_end,
             type_concept_id: cond_type,

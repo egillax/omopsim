@@ -10,13 +10,14 @@ from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
 from omopsim.site import EtlQuirks, SiteProfile
 from omopsim.validate import ValidationCheck, ValidationReport, validate_duckdb, validate_parquet
-from omopsim.vocab import Vocab
+from omopsim.vocab import CompiledAthenaSummary, Vocab, compile_athena
 
 __version__: str = _native.native_version()
 
 __all__ = [
     "KNOWN_PATHWAYS",
     "ClinicalModel",
+    "CompiledAthenaSummary",
     "EtlQuirks",
     "OmopsimError",
     "OracleHandle",
@@ -32,6 +33,7 @@ __all__ = [
     "Vocab",
     "VocabularyError",
     "__version__",
+    "compile_athena",
     "validate_duckdb",
     "validate_parquet",
 ]

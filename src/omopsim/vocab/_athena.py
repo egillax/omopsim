@@ -1,0 +1,530 @@
+"""Tier-1 Athena OMOP Standardized Vocabulary -> Parquet compiler.
+
+Compiles a user's legitimately downloaded Athena bundle (``.zip`` archive or
+extracted directory of tab-delimited ``CONCEPT.csv``, ``CONCEPT_ANCESTOR.csv``,
+etc.) into exact-schema OMOP CDM v5.4 Zstd Parquet files plus compact
+``_omopsim_leaf_index.parquet`` and ``_omopsim_background_cloud.parquet`` indices
+for granular SNOMED/ICD leaf scattering in Rust.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import duckdb
+
+from omopsim._errors import VocabularyError
+
+# Required and optional standard Athena vocabulary CSVs (case-insensitive matching)
+_REQUIRED_ATHENA_TABLES: tuple[str, ...] = (
+    "concept",
+    "vocabulary",
+    "domain",
+    "concept_class",
+    "relationship",
+    "concept_relationship",
+    "concept_ancestor",
+)
+_OPTIONAL_ATHENA_TABLES: tuple[str, ...] = (
+    "concept_synonym",
+    "drug_strength",
+)
+
+# Core Layer-1 pathway anchor condition_concept_ids scattered into granular Athena leaf codes
+PATHWAY_ANCHOR_CONDITIONS: tuple[int, ...] = (
+    320128,  # Essential hypertension
+    201826,  # Type 2 diabetes mellitus
+    200687,  # Diabetic nephropathy
+    443732,  # Diabetic retinopathy
+    443730,  # Diabetic neuropathy
+    432867,  # Hyperlipidemia
+    46271022,  # Chronic kidney disease
+    317576,  # Coronary arteriosclerosis
+    312327,  # Acute myocardial infarction
+    316139,  # Heart failure
+    321052,  # Peripheral vascular disease
+    313217,  # Atrial fibrillation
+    443454,  # Cerebral infarction
+    80180,  # Osteoarthritis
+    4027663,  # Peptic ulcer
+    192671,  # Gastrointestinal hemorrhage
+    4152280,  # Major depressive disorder
+    442077,  # Anxiety disorder
+    436962,  # Insomnia
+    255573,  # COPD
+    317009,  # Asthma
+    4266367,  # Influenza
+    37311061,  # COVID-19
+    255848,  # Pneumonia
+    132797,  # Sepsis
+    4182210,  # Dementia
+    443392,  # Malignant neoplasm
+    4212540,  # Chronic liver disease
+    80809,  # Rheumatoid arthritis
+)
+
+_NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
+    139099,
+    133834,
+    374375,
+    28060,
+    81151,
+    377889,
+    140214,
+    257012,
+    134736,
+    380094,
+    194133,
+    260139,
+    40481087,
+    137829,
+    140673,
+    434613,
+    318800,
+    75860,
+    378253,
+    436676,
+    81902,
+    373478,
+    380731,
+    135333,
+    138384,
+)
+
+LEAF_INDEX_FILENAME: str = "_omopsim_leaf_index.parquet"
+BACKGROUND_CLOUD_FILENAME: str = "_omopsim_background_cloud.parquet"
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledAthenaSummary:
+    """Summary metadata produced by ``compile_athena``."""
+
+    out_dir: Path
+    concept_count: int
+    ancestor_count: int
+    relationship_count: int
+    leaf_mappings_count: int
+    background_concepts_count: int
+
+
+def _sql_path(path: Path) -> str:
+    return "'" + str(path.resolve()).replace("'", "''") + "'"
+
+
+def _find_athena_csvs(source_dir: Path) -> dict[str, Path]:
+    """Locate Athena vocabulary CSV files case-insensitively inside ``source_dir``."""
+    found: dict[str, Path] = {}
+    all_names = set(_REQUIRED_ATHENA_TABLES) | set(_OPTIONAL_ATHENA_TABLES)
+    for item in source_dir.rglob("*.csv"):
+        stem = item.stem.lower()
+        if stem in all_names and stem not in found:
+            found[stem] = item
+    missing = [t for t in _REQUIRED_ATHENA_TABLES if t not in found]
+    if missing:
+        raise VocabularyError(
+            f"Athena source {source_dir} is missing required CSV file(s): "
+            + ", ".join(f"{m.upper()}.csv" for m in missing)
+        )
+    return found
+
+
+def _read_athena_csv_sql(csv_path: Path, columns_spec: str) -> str:
+    """Return a DuckDB ``read_csv`` clause tailored to standard Athena TSV files."""
+    return (
+        f"read_csv({_sql_path(csv_path)}, "
+        "delim='\\t', header=true, quote='', escape='', "
+        "nullstr='', strict_mode=false, ignore_errors=false, "
+        f"columns={columns_spec})"
+    )
+
+
+def _parse_date_expr(col: str) -> str:
+    """Parse either Athena compact ``YYYYMMDD`` or ISO ``YYYY-MM-DD`` dates safely."""
+    return (
+        f"COALESCE(TRY_STRPTIME(CAST({col} AS VARCHAR), '%Y%m%d')::DATE, TRY_CAST({col} AS DATE))"
+    )
+
+
+def compile_athena(
+    source: str | Path,
+    out_dir: str | Path,
+    *,
+    max_leaves_per_anchor: int = 24,
+    max_background_concepts: int = 25_000,
+) -> CompiledAthenaSummary:
+    """Compile an Athena ``.zip`` or CSV directory into typed OMOP v5.4 Parquet + Rust indices.
+
+    Args:
+        source: Path to an Athena ``.zip`` archive or extracted directory containing
+            ``CONCEPT.csv``, ``CONCEPT_ANCESTOR.csv``, ``CONCEPT_RELATIONSHIP.csv``, etc.
+        out_dir: Destination directory for the compiled Parquet vocabulary cache.
+        max_leaves_per_anchor: Maximum standard SNOMED leaf descendants kept per clinical
+            pathway anchor in ``_omopsim_leaf_index.parquet``.
+        max_background_concepts: Maximum standard non-pathway SNOMED conditions indexed for
+            the Zipf background code cloud in ``_omopsim_background_cloud.parquet``.
+
+    Returns:
+        ``CompiledAthenaSummary`` with row counts and output path.
+    """
+    src_path = Path(source)
+    dst_dir = Path(out_dir)
+    if not src_path.exists():
+        raise VocabularyError(f"Athena vocabulary source does not exist: {src_path}")
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="omopsim_athena_") as tmp:
+        if src_path.is_file():
+            if not zipfile.is_zipfile(src_path):
+                raise VocabularyError(
+                    f"Athena file source must be a .zip archive or directory, got: {src_path}"
+                )
+            extract_dir = Path(tmp) / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            needed = {f"{t}.csv" for t in (_REQUIRED_ATHENA_TABLES + _OPTIONAL_ATHENA_TABLES)}
+            with zipfile.ZipFile(src_path) as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    base = Path(member.filename).name.lower()
+                    if base in needed:
+                        target_file = extract_dir / base
+                        with zf.open(member) as src_f, target_file.open("wb") as dst_f:
+                            while chunk := src_f.read(1 << 20):
+                                dst_f.write(chunk)
+            csv_map = _find_athena_csvs(extract_dir)
+        elif src_path.is_dir():
+            csv_map = _find_athena_csvs(src_path)
+        else:
+            raise VocabularyError(f"Unsupported Athena source path: {src_path}")
+
+        return _compile_csvs_with_duckdb(
+            csv_map,
+            dst_dir,
+            max_leaves_per_anchor=max_leaves_per_anchor,
+            max_background_concepts=max_background_concepts,
+        )
+
+
+def _compile_csvs_with_duckdb(
+    csv_map: dict[str, Path],
+    dst_dir: Path,
+    *,
+    max_leaves_per_anchor: int,
+    max_background_concepts: int,
+) -> CompiledAthenaSummary:
+    con = duckdb.connect(":memory:")
+    try:
+        # 1. concept
+        c_csv = _read_athena_csv_sql(
+            csv_map["concept"],
+            "{'concept_id': 'INTEGER', 'concept_name': 'VARCHAR', 'domain_id': 'VARCHAR', "
+            "'vocabulary_id': 'VARCHAR', 'concept_class_id': 'VARCHAR', "
+            "'standard_concept': 'VARCHAR', 'concept_code': 'VARCHAR', "
+            "'valid_start_date': 'VARCHAR', 'valid_end_date': 'VARCHAR', "
+            "'invalid_reason': 'VARCHAR'}",
+        )
+        c_out = dst_dir / "concept.parquet"
+        con.execute(
+            f"""
+            COPY (
+                SELECT
+                    concept_id::INTEGER AS concept_id,
+                    concept_name::VARCHAR AS concept_name,
+                    domain_id::VARCHAR AS domain_id,
+                    vocabulary_id::VARCHAR AS vocabulary_id,
+                    concept_class_id::VARCHAR AS concept_class_id,
+                    NULLIF(standard_concept, '')::VARCHAR AS standard_concept,
+                    concept_code::VARCHAR AS concept_code,
+                    {_parse_date_expr("valid_start_date")} AS valid_start_date,
+                    {_parse_date_expr("valid_end_date")} AS valid_end_date,
+                    NULLIF(invalid_reason, '')::VARCHAR AS invalid_reason
+                FROM {c_csv}
+            ) TO {_sql_path(c_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+            """
+        )
+
+        # 2. vocabulary
+        v_csv = _read_athena_csv_sql(
+            csv_map["vocabulary"],
+            "{'vocabulary_id': 'VARCHAR', 'vocabulary_name': 'VARCHAR', "
+            "'vocabulary_reference': 'VARCHAR', 'vocabulary_version': 'VARCHAR', "
+            "'vocabulary_concept_id': 'INTEGER'}",
+        )
+        con.execute(
+            f"COPY (SELECT * FROM {v_csv}) TO {_sql_path(dst_dir / 'vocabulary.parquet')} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+        # 3. domain
+        d_csv = _read_athena_csv_sql(
+            csv_map["domain"],
+            "{'domain_id': 'VARCHAR', 'domain_name': 'VARCHAR', 'domain_concept_id': 'INTEGER'}",
+        )
+        con.execute(
+            f"COPY (SELECT * FROM {d_csv}) TO {_sql_path(dst_dir / 'domain.parquet')} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+        # 4. concept_class
+        cc_csv = _read_athena_csv_sql(
+            csv_map["concept_class"],
+            "{'concept_class_id': 'VARCHAR', 'concept_class_name': 'VARCHAR', "
+            "'concept_class_concept_id': 'INTEGER'}",
+        )
+        con.execute(
+            f"COPY (SELECT * FROM {cc_csv}) TO {_sql_path(dst_dir / 'concept_class.parquet')} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+        # 5. relationship
+        r_csv = _read_athena_csv_sql(
+            csv_map["relationship"],
+            "{'relationship_id': 'VARCHAR', 'relationship_name': 'VARCHAR', "
+            "'is_hierarchical': 'VARCHAR', 'defines_ancestry': 'VARCHAR', "
+            "'reverse_relationship_id': 'VARCHAR', 'relationship_concept_id': 'INTEGER'}",
+        )
+        con.execute(
+            f"COPY (SELECT * FROM {r_csv}) TO {_sql_path(dst_dir / 'relationship.parquet')} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+        # 6. concept_relationship
+        cr_csv = _read_athena_csv_sql(
+            csv_map["concept_relationship"],
+            "{'concept_id_1': 'INTEGER', 'concept_id_2': 'INTEGER', "
+            "'relationship_id': 'VARCHAR', 'valid_start_date': 'VARCHAR', "
+            "'valid_end_date': 'VARCHAR', 'invalid_reason': 'VARCHAR'}",
+        )
+        cr_out = dst_dir / "concept_relationship.parquet"
+        con.execute(
+            f"""
+            COPY (
+                SELECT
+                    concept_id_1::INTEGER AS concept_id_1,
+                    concept_id_2::INTEGER AS concept_id_2,
+                    relationship_id::VARCHAR AS relationship_id,
+                    {_parse_date_expr("valid_start_date")} AS valid_start_date,
+                    {_parse_date_expr("valid_end_date")} AS valid_end_date,
+                    NULLIF(invalid_reason, '')::VARCHAR AS invalid_reason
+                FROM {cr_csv}
+            ) TO {_sql_path(cr_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+            """
+        )
+
+        # 7. concept_ancestor
+        ca_csv = _read_athena_csv_sql(
+            csv_map["concept_ancestor"],
+            "{'ancestor_concept_id': 'INTEGER', 'descendant_concept_id': 'INTEGER', "
+            "'min_levels_of_separation': 'INTEGER', 'max_levels_of_separation': 'INTEGER'}",
+        )
+        ca_out = dst_dir / "concept_ancestor.parquet"
+        con.execute(
+            f"COPY (SELECT * FROM {ca_csv}) TO {_sql_path(ca_out)} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+
+        # 8. concept_synonym (optional -> empty schema-valid table if omitted)
+        cs_out = dst_dir / "concept_synonym.parquet"
+        if "concept_synonym" in csv_map:
+            cs_csv = _read_athena_csv_sql(
+                csv_map["concept_synonym"],
+                "{'concept_id': 'INTEGER', 'concept_synonym_name': 'VARCHAR', "
+                "'language_concept_id': 'INTEGER'}",
+            )
+            con.execute(
+                f"COPY (SELECT * FROM {cs_csv}) TO {_sql_path(cs_out)} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        else:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        CAST(NULL AS INTEGER) AS concept_id,
+                        CAST(NULL AS VARCHAR) AS concept_synonym_name,
+                        CAST(NULL AS INTEGER) AS language_concept_id
+                    WHERE 1 = 0
+                ) TO {_sql_path(cs_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+
+        # 9. drug_strength (optional -> empty schema-valid table if omitted)
+        ds_out = dst_dir / "drug_strength.parquet"
+        if "drug_strength" in csv_map:
+            ds_csv = _read_athena_csv_sql(
+                csv_map["drug_strength"],
+                "{'drug_concept_id': 'INTEGER', 'ingredient_concept_id': 'INTEGER', "
+                "'amount_value': 'DOUBLE', 'amount_unit_concept_id': 'INTEGER', "
+                "'numerator_value': 'DOUBLE', 'numerator_unit_concept_id': 'INTEGER', "
+                "'denominator_value': 'DOUBLE', 'denominator_unit_concept_id': 'INTEGER', "
+                "'box_size': 'INTEGER', 'valid_start_date': 'VARCHAR', "
+                "'valid_end_date': 'VARCHAR', 'invalid_reason': 'VARCHAR'}",
+            )
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        drug_concept_id::INTEGER AS drug_concept_id,
+                        ingredient_concept_id::INTEGER AS ingredient_concept_id,
+                        amount_value::DOUBLE AS amount_value,
+                        amount_unit_concept_id::INTEGER AS amount_unit_concept_id,
+                        numerator_value::DOUBLE AS numerator_value,
+                        numerator_unit_concept_id::INTEGER AS numerator_unit_concept_id,
+                        denominator_value::DOUBLE AS denominator_value,
+                        denominator_unit_concept_id::INTEGER AS denominator_unit_concept_id,
+                        box_size::INTEGER AS box_size,
+                        {_parse_date_expr("valid_start_date")} AS valid_start_date,
+                        {_parse_date_expr("valid_end_date")} AS valid_end_date,
+                        NULLIF(invalid_reason, '')::VARCHAR AS invalid_reason
+                    FROM {ds_csv}
+                ) TO {_sql_path(ds_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+        else:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        CAST(NULL AS INTEGER) AS drug_concept_id,
+                        CAST(NULL AS INTEGER) AS ingredient_concept_id,
+                        CAST(NULL AS DOUBLE) AS amount_value,
+                        CAST(NULL AS INTEGER) AS amount_unit_concept_id,
+                        CAST(NULL AS DOUBLE) AS numerator_value,
+                        CAST(NULL AS INTEGER) AS numerator_unit_concept_id,
+                        CAST(NULL AS DOUBLE) AS denominator_value,
+                        CAST(NULL AS INTEGER) AS denominator_unit_concept_id,
+                        CAST(NULL AS INTEGER) AS box_size,
+                        CAST(NULL AS DATE) AS valid_start_date,
+                        CAST(NULL AS DATE) AS valid_end_date,
+                        CAST(NULL AS VARCHAR) AS invalid_reason
+                    WHERE 1 = 0
+                ) TO {_sql_path(ds_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+                """
+            )
+
+        # Build compact Rust scattering indices directly from the compiled Parquet tables
+        anchors_sql = ", ".join(str(c) for c in PATHWAY_ANCHOR_CONDITIONS)
+        excluded_bg_sql = ", ".join(
+            str(c) for c in (*PATHWAY_ANCHOR_CONDITIONS, *_NEGATIVE_CONTROL_IDS, 441840)
+        )
+        leaf_out = dst_dir / LEAF_INDEX_FILENAME
+        con.execute(
+            f"""
+            COPY (
+                WITH src_icd10 AS (
+                    SELECT
+                        cr.concept_id_2 AS target_id,
+                        MIN(src.concept_id) AS icd10_id,
+                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd10_code
+                    FROM read_parquet({_sql_path(cr_out)}) cr
+                    JOIN read_parquet({_sql_path(c_out)}) src
+                      ON src.concept_id = cr.concept_id_1
+                    WHERE cr.relationship_id = 'Maps to'
+                      AND cr.invalid_reason IS NULL
+                      AND src.vocabulary_id = 'ICD10CM'
+                    GROUP BY cr.concept_id_2
+                ),
+                src_icd9 AS (
+                    SELECT
+                        cr.concept_id_2 AS target_id,
+                        MIN(src.concept_id) AS icd9_id,
+                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd9_code
+                    FROM read_parquet({_sql_path(cr_out)}) cr
+                    JOIN read_parquet({_sql_path(c_out)}) src
+                      ON src.concept_id = cr.concept_id_1
+                    WHERE cr.relationship_id = 'Maps to'
+                      AND cr.invalid_reason IS NULL
+                      AND src.vocabulary_id = 'ICD9CM'
+                    GROUP BY cr.concept_id_2
+                ),
+                ranked AS (
+                    SELECT
+                        ca.ancestor_concept_id AS anchor_concept_id,
+                        ca.descendant_concept_id AS leaf_concept_id,
+                        ca.min_levels_of_separation AS sep,
+                        COALESCE(i10.icd10_id, 0)::INTEGER AS icd10_concept_id,
+                        COALESCE(i10.icd10_code, '')::VARCHAR AS icd10_code,
+                        COALESCE(i9.icd9_id, 0)::INTEGER AS icd9_concept_id,
+                        COALESCE(i9.icd9_code, '')::VARCHAR AS icd9_code,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY ca.ancestor_concept_id
+                            ORDER BY ca.min_levels_of_separation ASC, ca.descendant_concept_id ASC
+                        ) AS rn
+                    FROM read_parquet({_sql_path(ca_out)}) ca
+                    JOIN read_parquet({_sql_path(c_out)}) leaf
+                      ON leaf.concept_id = ca.descendant_concept_id
+                    LEFT JOIN src_icd10 i10 ON i10.target_id = ca.descendant_concept_id
+                    LEFT JOIN src_icd9 i9 ON i9.target_id = ca.descendant_concept_id
+                    WHERE ca.ancestor_concept_id IN ({anchors_sql})
+                      AND ca.min_levels_of_separation <= 3
+                      AND leaf.standard_concept = 'S'
+                      AND leaf.domain_id = 'Condition'
+                      AND leaf.invalid_reason IS NULL
+                )
+                SELECT
+                    anchor_concept_id::INTEGER AS anchor_concept_id,
+                    leaf_concept_id::INTEGER AS leaf_concept_id,
+                    icd10_concept_id,
+                    icd10_code,
+                    icd9_concept_id,
+                    icd9_code,
+                    (1.0 / (1.0 + sep::DOUBLE))::DOUBLE AS weight
+                FROM ranked
+                WHERE rn <= {int(max_leaves_per_anchor)}
+                ORDER BY anchor_concept_id, rn
+            ) TO {_sql_path(leaf_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+            """
+        )
+
+        bg_out = dst_dir / BACKGROUND_CLOUD_FILENAME
+        con.execute(
+            f"""
+            COPY (
+                WITH src_icd10 AS (
+                    SELECT
+                        cr.concept_id_2 AS target_id,
+                        MIN(src.concept_id) AS icd10_id,
+                        FIRST(src.concept_code ORDER BY src.concept_id) AS icd10_code
+                    FROM read_parquet({_sql_path(cr_out)}) cr
+                    JOIN read_parquet({_sql_path(c_out)}) src
+                      ON src.concept_id = cr.concept_id_1
+                    WHERE cr.relationship_id = 'Maps to'
+                      AND cr.invalid_reason IS NULL
+                      AND src.vocabulary_id = 'ICD10CM'
+                    GROUP BY cr.concept_id_2
+                )
+                SELECT
+                    c.concept_id::INTEGER AS concept_id,
+                    COALESCE(i10.icd10_id, 0)::INTEGER AS icd10_concept_id,
+                    COALESCE(i10.icd10_code, '')::VARCHAR AS icd10_code
+                FROM read_parquet({_sql_path(c_out)}) c
+                LEFT JOIN src_icd10 i10 ON i10.target_id = c.concept_id
+                WHERE c.standard_concept = 'S'
+                  AND c.domain_id = 'Condition'
+                  AND c.vocabulary_id = 'SNOMED'
+                  AND c.invalid_reason IS NULL
+                  AND c.concept_id NOT IN ({excluded_bg_sql})
+                ORDER BY c.concept_id
+                LIMIT {int(max_background_concepts)}
+            ) TO {_sql_path(bg_out)} (FORMAT PARQUET, COMPRESSION ZSTD)
+            """
+        )
+
+        def _cnt(p: Path) -> int:
+            row = con.execute(f"SELECT COUNT(*) FROM read_parquet({_sql_path(p)})").fetchone()
+            return 0 if row is None else int(row[0])
+
+        return CompiledAthenaSummary(
+            out_dir=dst_dir,
+            concept_count=_cnt(c_out),
+            ancestor_count=_cnt(ca_out),
+            relationship_count=_cnt(cr_out),
+            leaf_mappings_count=_cnt(leaf_out),
+            background_concepts_count=_cnt(bg_out),
+        )
+    finally:
+        con.close()

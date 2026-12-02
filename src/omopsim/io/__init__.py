@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
 from omopsim._errors import SpecificationError
+from omopsim.io._postgres import load_parquet_into_postgresql as _load_pg
 
 OMOP_CDM_VERSION: str = "v5.4"
 OMOP_CDM_VERSION_CONCEPT_ID: int = 756265
@@ -83,13 +86,23 @@ def _sql_path_literal(path: Path) -> str:
 
 
 def copy_vocab_to_cdm(vocab_dir: Path, cdm_dir: Path) -> None:
-    """Copy all 9 OMOP CDM v5.4 vocabulary Parquet files into ``cdm_dir``."""
+    """Attach all 9 OMOP CDM v5.4 vocabulary Parquet files into ``cdm_dir``.
+
+    Uses fast zero-copy hardlinks when on the same filesystem (crucial for large
+    compiled Tier-1 Athena caches) and falls back cleanly to file copy otherwise.
+    """
     cdm_dir.mkdir(parents=True, exist_ok=True)
     for table in VOCABULARY_TABLES:
         src = vocab_dir / f"{table}.parquet"
         if not src.is_file():
             raise FileNotFoundError(f"Missing required vocabulary Parquet file: {src}")
-        shutil.copy2(src, cdm_dir / f"{table}.parquet")
+        dst = cdm_dir / f"{table}.parquet"
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
 
 
 def load_parquet_into_duckdb(
@@ -163,3 +176,45 @@ def load_parquet_into_duckdb(
                 )
 
     return con
+
+
+def load_parquet_into_postgresql(
+    parquet_root: Path,
+    url: str,
+    *,
+    cdm_schema: str = "cdm",
+    oracle_schema: str = "oracle",
+    cohort_schema: str | None = "results",
+    include_vocab: bool = True,
+    include_oracle: bool = True,
+    create_indexes: bool = True,
+    overwrite: bool = True,
+    batch_size: int = 131_072,
+    dbapi_module: Any | None = None,  # noqa: ANN401
+) -> dict[str, int]:
+    """Validate schemas and stream an ``omopsim`` Parquet directory into PostgreSQL."""
+    cdm_sch = _validate_identifier(cdm_schema, "cdm_schema")
+    orc_sch = _validate_identifier(oracle_schema, "oracle_schema")
+    if cdm_sch == orc_sch:
+        raise SpecificationError(
+            "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP v5.4"
+        )
+    coh_sch = (
+        None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
+    )
+    return _load_pg(
+        parquet_root,
+        url,
+        all_cdm_tables=ALL_CDM_TABLES,
+        vocab_tables=VOCABULARY_TABLES,
+        oracle_tables=ORACLE_TABLES,
+        cdm_schema=cdm_sch,
+        oracle_schema=orc_sch,
+        cohort_schema=coh_sch,
+        include_vocab=include_vocab,
+        include_oracle=include_oracle,
+        create_indexes=create_indexes,
+        overwrite=overwrite,
+        batch_size=batch_size,
+        dbapi_module=dbapi_module,
+    )
