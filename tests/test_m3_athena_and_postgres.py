@@ -141,6 +141,56 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                             "20991231",
                             "",
                         ),
+                        # Non-obstetric SNOMED leaf whose ONLY ICD mappings are obstetric
+                        # (real Athena 2026-10b pattern: 4063043 <- O24.13 / 648.01)
+                        (
+                            4063043,
+                            "Pre-existing type 2 diabetes mellitus",
+                            "Condition",
+                            "SNOMED",
+                            "Clinical Finding",
+                            "S",
+                            "ATH_LEAF_PREEX",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            45582458,
+                            "Pre-existing type 2 diabetes mellitus, in the puerperium",
+                            "Condition",
+                            "ICD10CM",
+                            "6-char billing code",
+                            "",
+                            "O24.13",
+                            "20151001",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            44830001,
+                            "Diabetes mellitus complicating pregnancy",
+                            "Condition",
+                            "ICD9CM",
+                            "5-dig billing code",
+                            "",
+                            "648.01",
+                            "19700101",
+                            "20991231",
+                            "",
+                        ),
+                        (
+                            45589999,
+                            "Congenital malformation, unspecified",
+                            "Condition",
+                            "ICD10CM",
+                            "4-char billing code",
+                            "",
+                            "Q89.9",
+                            "20151001",
+                            "20991231",
+                            "",
+                        ),
                     ]
                     # 40 realistic Athena SNOMED background conditions
                     for idx in range(40):
@@ -196,6 +246,8 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                         (40_009_002, 40_009_002, 0, 0),
                         (40_009_003, 201826, 1, 1),
                         (40_009_003, 40_009_003, 0, 0),
+                        (201826, 4063043, 1, 1),
+                        (4063043, 4063043, 0, 0),
                     ]
                     for idx in range(40):
                         cid = 40_000_001 + idx
@@ -224,6 +276,9 @@ def _build_mock_athena_zip(zip_path: Path) -> None:
                     extra_rel = [
                         (35206888, 4099651, "Maps to", "20151001", "20991231", ""),
                         (35208467, 4318535, "Maps to", "20151001", "20991231", ""),
+                        (45582458, 4063043, "Maps to", "20151001", "20991231", ""),
+                        (44830001, 4063043, "Maps to", "19700101", "20991231", ""),
+                        (45589999, 40_000_001, "Maps to", "20151001", "20991231", ""),
                     ]
                     header = (
                         "concept_id_1\tconcept_id_2\trelationship_id\t"
@@ -264,12 +319,17 @@ def test_athena_compile_and_granular_leaf_scattering_e2e(tmp_path: Path) -> None
         assert (cache_dir / f"{tbl}.parquet").is_file()
     assert (cache_dir / LEAF_INDEX_FILENAME).is_file()
     assert (cache_dir / BACKGROUND_CLOUD_FILENAME).is_file()
-    # Verify Pass-2 Tier-1 filters: no pregnancy leaves, no NC overlap leaves, no pathway ancestors
-    leaf_ids = set(pq.read_table(cache_dir / LEAF_INDEX_FILENAME)["leaf_concept_id"].to_pylist())
-    bg_ids = set(pq.read_table(cache_dir / BACKGROUND_CLOUD_FILENAME)["concept_id"].to_pylist())
+    # Verify Tier-1 filters: no pregnancy/NC leaves, no pathway ancestors, no O/P/Q or obstetric ICD
+    leaf_tbl = pq.read_table(cache_dir / LEAF_INDEX_FILENAME)
+    bg_tbl = pq.read_table(cache_dir / BACKGROUND_CLOUD_FILENAME)
+    leaf_ids = set(leaf_tbl["leaf_concept_id"].to_pylist())
+    bg_ids = set(bg_tbl["concept_id"].to_pylist())
     assert 40_009_001 not in leaf_ids, "Pregnancy leaf leaked into Tier-1 leaf index"
     assert 40_009_002 not in leaf_ids, "NC-overlapping leaf leaked into Tier-1 leaf index"
     assert 40_009_003 not in bg_ids, "Pathway parent ancestor leaked into Tier-1 background cloud"
+    assert "O24.13" not in set(leaf_tbl["icd10_code"].to_pylist())
+    assert "648.01" not in set(leaf_tbl["icd9_code"].to_pylist())
+    assert "Q89.9" not in set(bg_tbl["icd10_code"].to_pylist())
 
     pop = osim.Population(n=1_000, calendar=("2016-01-01", "2024-12-31"))
     clin = osim.ClinicalModel.general_population(background_cloud_size=40)
