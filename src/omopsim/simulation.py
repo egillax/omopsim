@@ -52,8 +52,13 @@ class SimulationRun:
         self.close()
 
     def to_parquet(self, path: str | Path, *, overwrite: bool = False) -> Path:
-        """Export the complete ``cdm/`` (and optional ``oracle/``) Parquet directory."""
-        dst = Path(path).resolve()
+        """Atomically export the complete ``cdm/`` (and optional ``oracle/``) Parquet directory."""
+        raw_dst = Path(path)
+        if raw_dst.is_symlink():
+            raise SpecificationError(
+                f"Refusing to export onto symlink path {raw_dst}; pass a real directory path."
+            )
+        dst = raw_dst.resolve()
         src = self.parquet_dir.resolve()
         if dst == src:
             return dst
@@ -66,12 +71,30 @@ class SimulationRun:
                 raise FileExistsError(
                     f"Destination {dst} already exists; pass overwrite=True to replace it."
                 )
-            if not dst.is_dir() or dst.is_symlink():
+            if not dst.is_dir():
                 raise SpecificationError(
                     f"Refusing to overwrite non-directory path {dst}; pass a directory path."
                 )
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # Stage full copy into a sibling temp directory BEFORE replacing an existing export
+        stage = Path(tempfile.mkdtemp(prefix=f".{dst.name}_stage_", dir=dst.parent))
+        backup: Path | None = None
+        try:
+            shutil.copytree(src, stage, dirs_exist_ok=True)
+            if dst.exists():
+                backup = Path(tempfile.mkdtemp(prefix=f".{dst.name}_bak_", dir=dst.parent))
+                backup.rmdir()
+                dst.rename(backup)
+            stage.rename(dst)
+            if backup is not None and backup.exists():
+                shutil.rmtree(backup)
+        except Exception:
+            if not dst.exists() and backup is not None and backup.exists():
+                backup.rename(dst)
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
         return dst
 
     def to_duckdb(
@@ -156,10 +179,16 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if isinstance(self.seed, bool) or self.seed < 0 or self.seed >= (1 << 64):
+        if (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, int)
+            or self.seed < 0
+            or self.seed >= (1 << 64)
+        ):
             raise SpecificationError(f"Simulation.seed must be a u64 integer, got {self.seed!r}")
         if (
             isinstance(self.chunk_size, bool)
+            or not isinstance(self.chunk_size, int)
             or self.chunk_size < 1
             or self.chunk_size > _MAX_CHUNK_SIZE
         ):
@@ -208,6 +237,7 @@ class Simulation:
         out_dir: str | Path | None = None,
         *,
         oracle: bool = True,
+        overwrite: bool = True,
         num_threads: int | None = None,
     ) -> SimulationRun:
         """Run the Rust chunk-parallel DGP and stream OMOP CDM v5.4/v5.5 Parquet tables.
@@ -216,6 +246,8 @@ class Simulation:
             out_dir: Optional destination directory for ``cdm/`` (and ``oracle/``). When
                 omitted, streams into a managed temporary directory.
             oracle: Whether to emit isolated ``oracle/`` latent ground-truth tables.
+            overwrite: If ``False`` and ``out_dir`` already exists with ``cdm/`` or ``oracle/``
+                content, raise ``FileExistsError``.
             num_threads: Optional explicit Rayon thread count (output is bit-for-bit
                 identical across all thread counts).
 
@@ -228,38 +260,115 @@ class Simulation:
         spec_json = self.to_spec_json()
         digest = spec_sha256(spec_json)
         vocab_dir = self._resolve_vocab_dir()
+        native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
 
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         if out_dir is None:
             temp_dir = tempfile.TemporaryDirectory(prefix="omopsim_")
             target_dir = Path(temp_dir.name)
-        else:
-            target_dir = Path(out_dir)
-            target_dir.mkdir(parents=True, exist_ok=True)
-
-        native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
-        try:
             try:
-                row_counts = _native.generate_parquet(
-                    spec_json,
-                    digest,
-                    str(target_dir),
-                    vocab_dir=native_vocab_dir,
-                    oracle=oracle,
-                    num_threads=num_threads,
+                try:
+                    row_counts = _native.generate_parquet(
+                        spec_json,
+                        digest,
+                        str(target_dir),
+                        vocab_dir=native_vocab_dir,
+                        oracle=oracle,
+                        num_threads=num_threads,
+                    )
+                except ValueError as exc:
+                    raise SpecificationError(str(exc)) from exc
+                copy_vocab_to_cdm(
+                    vocab_dir,
+                    target_dir / "cdm",
+                    cdm_version=self.cdm_version,
+                    allow_hardlink=(self.vocab.tier != "core"),
                 )
-            except ValueError as exc:
-                raise SpecificationError(str(exc)) from exc
-            copy_vocab_to_cdm(
-                vocab_dir,
-                target_dir / "cdm",
-                cdm_version=self.cdm_version,
-                allow_hardlink=(self.vocab.tier != "core"),
-            )
-        except Exception:
-            if temp_dir is not None:
+            except Exception:
                 temp_dir.cleanup()
-            raise
+                raise
+        else:
+            raw_target = Path(out_dir)
+            if raw_target.is_symlink():
+                raise SpecificationError(
+                    f"Refusing to generate into symlink path {raw_target}; "
+                    "pass a real directory path."
+                )
+            target_dir = raw_target
+            if target_dir.exists():
+                if not target_dir.is_dir():
+                    raise SpecificationError(
+                        f"Refusing to overwrite non-directory path {target_dir}"
+                    )
+                has_existing = (target_dir / "cdm").exists() or (target_dir / "oracle").exists()
+                if not overwrite and has_existing:
+                    raise FileExistsError(
+                        f"Output directory {target_dir} already contains simulation outputs; "
+                        "pass overwrite=True to replace."
+                    )
+
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            stage_dir = Path(
+                tempfile.mkdtemp(prefix=f".{target_dir.name}_stage_", dir=target_dir.parent)
+            )
+            try:
+                try:
+                    row_counts = _native.generate_parquet(
+                        spec_json,
+                        digest,
+                        str(stage_dir),
+                        vocab_dir=native_vocab_dir,
+                        oracle=oracle,
+                        num_threads=num_threads,
+                    )
+                except ValueError as exc:
+                    raise SpecificationError(str(exc)) from exc
+                copy_vocab_to_cdm(
+                    vocab_dir,
+                    stage_dir / "cdm",
+                    cdm_version=self.cdm_version,
+                    allow_hardlink=(self.vocab.tier != "core"),
+                )
+
+                if not target_dir.exists():
+                    stage_dir.rename(target_dir)
+                else:
+                    # Swap only managed cdm/ and oracle/ subdirectories atomically
+                    cdm_dst = target_dir / "cdm"
+                    cdm_bak: Path | None = None
+                    if cdm_dst.exists():
+                        cdm_bak = target_dir / f".cdm_bak_{stage_dir.name}"
+                        cdm_dst.rename(cdm_bak)
+                    try:
+                        (stage_dir / "cdm").rename(cdm_dst)
+                    except Exception:
+                        if not cdm_dst.exists() and cdm_bak is not None and cdm_bak.exists():
+                            cdm_bak.rename(cdm_dst)
+                        raise
+                    if cdm_bak is not None and cdm_bak.exists():
+                        shutil.rmtree(cdm_bak)
+
+                    orc_dst = target_dir / "oracle"
+                    if oracle:
+                        orc_bak: Path | None = None
+                        if orc_dst.exists():
+                            orc_bak = target_dir / f".oracle_bak_{stage_dir.name}"
+                            orc_dst.rename(orc_bak)
+                        try:
+                            (stage_dir / "oracle").rename(orc_dst)
+                        except Exception:
+                            if not orc_dst.exists() and orc_bak is not None and orc_bak.exists():
+                                orc_bak.rename(orc_dst)
+                            raise
+                        if orc_bak is not None and orc_bak.exists():
+                            shutil.rmtree(orc_bak)
+                    elif (orc_dst / "oracle_metadata.parquet").is_file():
+                        shutil.rmtree(orc_dst)
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+            except Exception:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
 
         oracle_handle = (
             OracleHandle(path=target_dir / "oracle", spec_sha256=digest) if oracle else None

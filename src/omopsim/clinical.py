@@ -41,18 +41,40 @@ class PathwayOverride:
             raise SpecificationError(
                 f"Unknown pathway {self.pathway!r}; expected one of {sorted(KNOWN_PATHWAYS)}"
             )
-        if not math.isfinite(self.prevalence_multiplier) or self.prevalence_multiplier <= 0.0:
-            raise SpecificationError(
-                f"prevalence_multiplier must be finite and > 0, got {self.prevalence_multiplier}"
-            )
-        if self.true_log_hr is not None and not math.isfinite(self.true_log_hr):
-            raise SpecificationError(f"true_log_hr must be finite, got {self.true_log_hr}")
-        if self.confounding_strength is not None and (
-            not math.isfinite(self.confounding_strength) or self.confounding_strength < 0.0
+        if (
+            not math.isfinite(self.prevalence_multiplier)
+            or self.prevalence_multiplier <= 0.0
+            or self.prevalence_multiplier > 100.0
         ):
             raise SpecificationError(
-                f"confounding_strength must be finite and >= 0, got {self.confounding_strength}"
+                f"prevalence_multiplier must be finite and in (0, 100], "
+                f"got {self.prevalence_multiplier}"
             )
+        supports_causal = self.pathway in {"oa_nsaid_gibleed", "afib_stroke"}
+        if self.true_log_hr is not None:
+            if not supports_causal:
+                raise SpecificationError(
+                    f"true_log_hr is only supported for causal pathways "
+                    f"'oa_nsaid_gibleed' and 'afib_stroke', got {self.pathway!r}"
+                )
+            if not math.isfinite(self.true_log_hr) or not -15.0 <= self.true_log_hr <= 15.0:
+                raise SpecificationError(
+                    f"true_log_hr must be finite and in [-15, 15], got {self.true_log_hr}"
+                )
+        if self.confounding_strength is not None:
+            if not supports_causal:
+                raise SpecificationError(
+                    f"confounding_strength is only supported for causal pathways "
+                    f"'oa_nsaid_gibleed' and 'afib_stroke', got {self.pathway!r}"
+                )
+            if (
+                not math.isfinite(self.confounding_strength)
+                or not 0.0 <= self.confounding_strength <= 15.0
+            ):
+                raise SpecificationError(
+                    f"confounding_strength must be finite and in [0, 15], "
+                    f"got {self.confounding_strength}"
+                )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``PathwayOverrideSpec`` dictionary."""
@@ -94,17 +116,29 @@ class ClinicalModel:
             raise SpecificationError(
                 f"Unknown clinical model {self.model!r}; expected 'general_population'"
             )
-        if not math.isfinite(self.unmeasured_confounding) or self.unmeasured_confounding < 0.0:
+        if (
+            not math.isfinite(self.unmeasured_confounding)
+            or not 0.0 <= self.unmeasured_confounding <= 15.0
+        ):
             raise SpecificationError(
-                f"unmeasured_confounding must be finite and >= 0, got {self.unmeasured_confounding}"
+                f"unmeasured_confounding must be finite and in [0, 15], "
+                f"got {self.unmeasured_confounding}"
             )
-        if isinstance(self.negative_control_count, bool) or self.negative_control_count < 0:
+        if (
+            isinstance(self.negative_control_count, bool)
+            or not isinstance(self.negative_control_count, int)
+            or self.negative_control_count < 0
+        ):
             raise SpecificationError(
-                f"negative_control_count must be >= 0, got {self.negative_control_count}"
+                f"negative_control_count must be an integer >= 0, got {self.negative_control_count}"
             )
-        if isinstance(self.background_cloud_size, bool) or self.background_cloud_size < 0:
+        if (
+            isinstance(self.background_cloud_size, bool)
+            or not isinstance(self.background_cloud_size, int)
+            or self.background_cloud_size < 0
+        ):
             raise SpecificationError(
-                f"background_cloud_size must be >= 0, got {self.background_cloud_size}"
+                f"background_cloud_size must be an integer >= 0, got {self.background_cloud_size}"
             )
         seen: set[str] = set()
         for ov in self.overrides:

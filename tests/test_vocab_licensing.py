@@ -61,7 +61,7 @@ def test_core_vocab_contains_no_forbidden_proprietary_vocabularies() -> None:
         }
         assert vocabs.isdisjoint(_FORBIDDEN_VOCABS)
 
-        # Clean-room SNOMED rows must never embed raw proprietary SNOMED CT numeric codes
+        # Clean-room SNOMED rows must never embed raw SNOMED CT numeric codes or verbatim labels
         raw_snomed_codes = con.execute(
             """
             SELECT COUNT(*) FROM concept
@@ -70,6 +70,15 @@ def test_core_vocab_contains_no_forbidden_proprietary_vocabularies() -> None:
             """
         ).fetchone()
         assert raw_snomed_codes is not None and raw_snomed_codes[0] == 0
+
+        non_synthetic_snomed_names = con.execute(
+            """
+            SELECT COUNT(*) FROM concept
+            WHERE vocabulary_id = 'SNOMED'
+              AND NOT starts_with(concept_name, 'Synthetic ')
+            """
+        ).fetchone()
+        assert non_synthetic_snomed_names is not None and non_synthetic_snomed_names[0] == 0
 
         # Synthetic 2B+ background concepts must NOT be mislabeled as SNOMED
         bg_as_snomed = con.execute(
@@ -80,14 +89,28 @@ def test_core_vocab_contains_no_forbidden_proprietary_vocabularies() -> None:
         ).fetchone()
         assert bg_as_snomed is not None and bg_as_snomed[0] == 0
 
-        # CDM v5.4 (756265) and v5.5 (902984) match real Athena with standard_concept IS NULL
+        # CDM v5.4 (756265) and v5.5 (902984) match Athena 2026-10b with standard_concept = 'S'
         cdm_std = con.execute(
             """
             SELECT COUNT(*) FROM concept
-            WHERE concept_id IN (756265, 902984) AND standard_concept IS NOT NULL
+            WHERE concept_id IN (756265, 902984) AND standard_concept = 'S'
             """
         ).fetchone()
-        assert cdm_std is not None and cdm_std[0] == 0
+        assert cdm_std is not None and cdm_std[0] == 2
+
+        # Race-free CKD-EPI 2021 eGFR (1619025, LOINC 98979-8) & hs-Troponin I (36306105)
+        modern_labs = con.execute(
+            """
+            SELECT COUNT(*) FROM concept
+            WHERE (concept_id = 1619025 AND concept_code = '98979-8' AND standard_concept = 'S')
+               OR (concept_id = 36306105 AND concept_code = '89579-7' AND standard_concept = 'S')
+            """
+        ).fetchone()
+        assert modern_labs is not None and modern_labs[0] == 2
+
+        # v5.5 concept_metadata.concept_id must be NOT NULL per OMOP CDM v5.5 DDL
+        cm_schema = pq.read_schema(core_vocab_dir() / "concept_metadata.parquet")
+        assert cm_schema.field("concept_id").nullable is False
     finally:
         con.close()
 
@@ -188,25 +211,26 @@ def test_core_vocab_satisfies_prognos_featureextraction_and_dcsi_contracts() -> 
         ).fetchone()
         assert ing_groups is not None and ing_groups[0] >= 30
 
-        # 4. FeatureExtraction DomainConcept inpatient Visit concept_ancestor rows exist
+        # 4. FeatureExtraction DomainConcept inpatient Visit concept_ancestor rows (Athena exact)
         ip_visit_anc = con.execute(
             """
             SELECT COUNT(*) FROM concept_ancestor
-            WHERE ancestor_concept_id = 9201 AND descendant_concept_id IN (9201, 262, 32037)
+            WHERE ancestor_concept_id = 9201 AND descendant_concept_id IN (9201, 32037)
             """
         ).fetchone()
-        assert ip_visit_anc is not None and ip_visit_anc[0] == 3
+        assert ip_visit_anc is not None and ip_visit_anc[0] == 2
 
-        # 5. Exact DCSI ICD9CM -> SNOMED Maps to links (including exact '250.4' for Dcsi.sql)
+        # 5. Exact Athena DCSI ICD9CM '250.4' -> SNOMED 192279 -> concept_ancestor -> 443731
         dcsi_exact_2504 = con.execute(
             """
             SELECT COUNT(*) FROM concept_relationship cr
             JOIN concept src ON src.concept_id = cr.concept_id_1
-            JOIN concept tgt ON tgt.concept_id = cr.concept_id_2
+            JOIN concept_ancestor ca ON ca.ancestor_concept_id = cr.concept_id_2
             WHERE cr.relationship_id = 'Maps to'
               AND src.vocabulary_id = 'ICD9CM'
               AND src.concept_code = '250.4'
-              AND tgt.concept_id = 443731
+              AND cr.concept_id_2 = 192279
+              AND ca.descendant_concept_id = 443731
             """
         ).fetchone()
         assert dcsi_exact_2504 is not None and dcsi_exact_2504[0] == 1

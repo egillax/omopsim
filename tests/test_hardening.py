@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import math
 import sys
@@ -13,7 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import omopsim as osim
-from omopsim.io import load_parquet_into_postgresql
+from omopsim.io import load_parquet_into_duckdb, load_parquet_into_postgresql
 from omopsim.io._postgres import create_table_ddl, index_ddl_statements
 from omopsim.vocab import core_vocab_dir
 
@@ -289,7 +290,7 @@ def test_true_within_person_ou_residuals_and_biomarker_coherence(tmp_path: Path)
             # demeaned lag-1 correlation (~ -0.18), verified directly via a within-person shuffle!
             for cid, label, min_r in (
                 (3038553, "BMI", 0.20),
-                (3049187, "eGFR", 0.20),
+                (1619025, "eGFR", 0.20),
                 (3016723, "Creatinine", 0.15),
                 (3004410, "HbA1c", 0.10),
             ):
@@ -359,7 +360,7 @@ def test_true_within_person_ou_residuals_and_biomarker_coherence(tmp_path: Path)
                   ON c.person_id = e.person_id
                  AND c.visit_occurrence_id = e.visit_occurrence_id
                  AND c.measurement_date = e.measurement_date
-                WHERE e.measurement_concept_id = 3049187
+                WHERE e.measurement_concept_id = 1619025
                   AND c.measurement_concept_id = 3016723
                   AND e.value_as_number IS NOT NULL AND c.value_as_number IS NOT NULL
                 """
@@ -524,3 +525,270 @@ def test_security_validation_packaging_quirks_and_edge_cases(tmp_path: Path) -> 
             c = {"person_id": [1, 2, 3], "cohort_start_date": ["2020-01-01"] * 3}
             risks = r.oracle.predict_risk(c, outcome="gi_bleed", horizon_days=730)
             assert risks.num_rows == 3
+            assert "true_risk_se" in risks.column_names
+
+
+def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
+    tmp_path: Path,
+) -> None:
+    """Pass-2 regression suite covering every P0/P1 finding from the 3-reviewer re-audit."""
+    # 1. Zero pre-death Rx days_supply truncation & zero obs_start death dependence
+    for prof in ("gp", "claims", "linked"):
+        with osim.Simulation(
+            population=osim.Population(n=1_500, calendar=("2016-01-01", "2024-12-31")),
+            clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+            site=osim.SiteProfile.preset(prof),
+            seed=2027,
+        ).generate(tmp_path / f"leak_{prof}", oracle=True) as run:
+            rep = osim.validate_parquet(tmp_path / f"leak_{prof}")
+            assert rep.passed, f"{prof} failed validation: {rep.failed_checks()}"
+            con = run.to_duckdb(":memory:", materialize=False)
+            try:
+                # Every Rx dispense must have nominal days_supply in {10, 30, 60} (0 truncated!)
+                bad_supply = con.execute(
+                    """
+                    SELECT COUNT(*) FROM drug_exposure
+                    WHERE days_supply NOT IN (10, 30, 60)
+                       OR quantity <> days_supply
+                       OR DATE_DIFF('day', drug_exposure_start_date, drug_exposure_end_date)
+                          <> days_supply - 1
+                    """
+                ).fetchone()
+                assert bad_supply is not None and bad_supply[0] == 0
+
+                # Spell 1 start date must NOT depend on true_death_date (no backward clamping!)
+                early_starts = con.execute(
+                    """
+                    WITH first_op AS (
+                        SELECT person_id, MIN(observation_period_start_date) AS s0
+                        FROM observation_period GROUP BY person_id
+                    )
+                    SELECT
+                        AVG(CASE WHEN p.true_death_date IS NOT NULL
+                                  AND p.true_death_date < DATE '2019-01-01'
+                            THEN DATE_DIFF('day', DATE '2016-01-01', f.s0) END) AS s_early_dead,
+                        AVG(CASE WHEN p.true_death_date IS NULL
+                            THEN DATE_DIFF('day', DATE '2016-01-01', f.s0) END) AS s_alive
+                    FROM oracle.oracle_person p
+                    JOIN first_op f ON f.person_id = p.person_id
+                    """
+                ).fetchone()
+                assert early_starts is not None
+                if early_starts[0] is not None and early_starts[1] is not None:
+                    # On GP/Linked both are ~0; on Claims both draw independently from same prior
+                    assert abs(float(early_starts[0]) - float(early_starts[1])) < 45.0
+
+                # Post-AMI drugs must NEVER precede AMI IP visit_start_date (lag stays on cond_day)
+                pre_ami_rx = con.execute(
+                    """
+                    WITH ami_v AS (
+                        SELECT c.person_id, MIN(v.visit_start_date) AS admit_d
+                        FROM condition_occurrence c
+                        JOIN visit_occurrence v ON v.visit_occurrence_id = c.visit_occurrence_id
+                        WHERE c.condition_concept_id = 312327
+                          AND v.visit_concept_id = 9201
+                        GROUP BY c.person_id
+                    )
+                    SELECT COUNT(*) FROM ami_v a
+                    JOIN oracle.oracle_treatment t
+                      ON t.person_id = a.person_id AND t.pathway = 'cad_ami'
+                    WHERE t.index_date < a.admit_d
+                    """
+                ).fetchone()
+                assert pre_ami_rx is not None and pre_ami_rx[0] == 0
+
+                # oracle_treatment.true_propensity: (0,1) causal, (0,1] pathway, NULL background
+                bad_prop = con.execute(
+                    """
+                    SELECT COUNT(*) FROM oracle.oracle_treatment
+                    WHERE (
+                        pathway IN ('oa_nsaid_gibleed', 'afib_stroke')
+                        AND (true_propensity IS NULL OR true_propensity <= 0.0
+                             OR true_propensity >= 1.0)
+                    ) OR (
+                        pathway = 'background' AND true_propensity IS NOT NULL
+                    ) OR (
+                        pathway <> 'background'
+                        AND (true_propensity IS NULL OR true_propensity <= 0.0
+                             OR true_propensity > 1.0)
+                    )
+                    """
+                ).fetchone()
+                assert bad_prop is not None and bad_prop[0] == 0
+            finally:
+                con.close()
+
+    # 2. Oracle recurrent GI cap (3 bleeds -> 0 risk), inclusive cal_end parity, and true_risk_se
+    with osim.Simulation(
+        population=osim.Population(n=5_000, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=0).with_override(
+            "oa_nsaid_gibleed", prevalence_multiplier=4.0
+        ),
+        site=osim.SiteProfile.preset("gp"),
+        seed=909,
+    ).generate(tmp_path / "orc_caps", oracle=True) as run_c:
+        assert run_c.oracle is not None
+        con = run_c.to_duckdb(":memory:", materialize=False)
+        try:
+            capped_pids = [
+                int(r[0])
+                for r in con.execute(
+                    """
+                    SELECT person_id FROM oracle.oracle_disease_onset
+                    WHERE condition_concept_id = 192671
+                      AND true_onset_date <= DATE '2022-01-01'
+                    GROUP BY person_id HAVING COUNT(*) >= 3
+                    """
+                ).fetchall()
+            ]
+            assert len(capped_pids) > 0, "Expected patients reaching 3-bleed GI cap"
+            pred_cap = run_c.oracle.predict_risk(
+                {"person_id": capped_pids, "cohort_start_date": ["2022-01-01"] * len(capped_pids)},
+                "gi_bleed",
+                horizon_days=730,
+            )
+            assert np.all(pred_cap["true_risk"].to_numpy() == 0.0)
+            assert np.all(pred_cap["true_risk_se"].to_numpy() == 0.0)
+
+            # Inclusive cal_end parity: at t0 = cal_end -> 0.0; at t0 = cal_end - 1 -> positive!
+            alive_end = [
+                int(r[0])
+                for r in con.execute(
+                    """
+                    SELECT person_id FROM oracle.oracle_person
+                    WHERE true_death_date IS NULL
+                    LIMIT 50
+                    """
+                ).fetchall()
+            ]
+            p_at_end = run_c.oracle.predict_risk(
+                {"person_id": alive_end, "cohort_start_date": ["2024-12-31"] * len(alive_end)},
+                "death",
+                horizon_days=1,
+            )
+            p_before_end = run_c.oracle.predict_risk(
+                {"person_id": alive_end, "cohort_start_date": ["2024-12-30"] * len(alive_end)},
+                "death",
+                horizon_days=1,
+            )
+            assert np.all(p_at_end["true_risk"].to_numpy() == 0.0)
+            assert np.all(p_before_end["true_risk"].to_numpy() > 0.0)
+        finally:
+            con.close()
+
+    # 3. day0_outcome_leakage_prob=1.0 genuinely produces Day-0 outcomes even on GP (14d lag)
+    with osim.Simulation(
+        population=osim.Population(n=4_000, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+        site=osim.SiteProfile.preset("gp").with_quirks(
+            osim.EtlQuirks(day0_outcome_leakage_prob=1.0)
+        ),
+        seed=515,
+    ).generate(tmp_path / "day0_gp", oracle=False) as run_d0:
+        con = run_d0.to_duckdb(":memory:", materialize=False)
+        try:
+            day0_hits = con.execute(
+                """
+                SELECT COUNT(*) FROM condition_occurrence c
+                JOIN drug_exposure d
+                  ON d.person_id = c.person_id
+                 AND d.drug_exposure_start_date = c.condition_start_date
+                WHERE c.condition_concept_id IN (192671, 312327, 443454)
+                """
+            ).fetchone()
+            assert day0_hits is not None and day0_hits[0] > 0
+        finally:
+            con.close()
+
+    # 4. Distinct us_adult vs eu_gp age distributions
+    age_means: dict[str, float] = {}
+    for ad in ("us_adult", "eu_gp"):
+        with osim.Simulation(
+            population=osim.Population(n=3_000, age_dist=ad),
+            clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+            seed=71,
+        ).generate(tmp_path / f"age_{ad}", oracle=False) as r_age:
+            con = r_age.to_duckdb(":memory:", materialize=False)
+            try:
+                val = con.execute("SELECT AVG(2016 - year_of_birth) FROM person").fetchone()
+                assert val is not None
+                age_means[ad] = float(val[0])
+            finally:
+                con.close()
+    assert age_means["eu_gp"] > age_means["us_adult"] + 3.0
+
+    # 5. Spec bounds, non-causal override rejection, and strict int type guards
+    with pytest.raises(osim.SpecificationError):
+        osim.ClinicalModel.general_population().with_override(
+            "oa_nsaid_gibleed", true_log_hr=1000.0
+        )
+    with pytest.raises(osim.SpecificationError):
+        osim.ClinicalModel.general_population().with_override(
+            "respiratory_infection", true_log_hr=-0.5
+        )
+    with pytest.raises(osim.SpecificationError):
+        osim.Population(n=10.5)  # type: ignore[arg-type]
+    with pytest.raises(osim.SpecificationError):
+        osim.EtlQuirks(truncate_lookback_days=30.5)  # type: ignore[arg-type]
+    with pytest.raises(osim.SpecificationError):
+        dataclasses.replace(osim.SiteProfile.preset("gp"), median_obs_years=1e6)
+
+    # 6. Atomic overwrite=False guards + DuckDB SQL keyword schema quoting + validator corruption
+    out_dir = tmp_path / "atomic_test"
+    sim_small = osim.Simulation(
+        population=osim.Population(n=200, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+        seed=88,
+    )
+    sim_small.generate(out_dir, oracle=False).close()
+    with pytest.raises(FileExistsError):
+        sim_small.generate(out_dir, oracle=False, overwrite=False)
+
+    db_file = tmp_path / "atomic.duckdb"
+    con_kw = load_parquet_into_duckdb(out_dir, db_file, cdm_schema="select", materialize=True)
+    try:
+        rep_kw = osim.validate_duckdb(con_kw, cdm_schema="select")
+        assert rep_kw.passed, f"Quoted keyword schema failed: {rep_kw.failed_checks()}"
+    finally:
+        con_kw.close()
+
+    with pytest.raises(FileExistsError):
+        load_parquet_into_duckdb(out_dir, db_file, overwrite=False)
+
+    # Negative/corruption validator tests: verify each new validator catches real corruption!
+    for label, corrupt_sql, expected_failed in (
+        (
+            "dangling_preceding_visit",
+            "UPDATE visit_occurrence SET preceding_visit_occurrence_id = 999999999 "
+            "WHERE visit_occurrence_id = (SELECT MIN(visit_occurrence_id) FROM visit_occurrence)",
+            "chronological_preceding_visits",
+        ),
+        (
+            "out_of_visit_measurement",
+            "UPDATE measurement SET measurement_datetime = TIMESTAMP '1999-01-01 00:00:00' "
+            "WHERE measurement_id = (SELECT MIN(measurement_id) FROM measurement)",
+            "events_within_linked_visit",
+        ),
+        (
+            "bad_numeric_measurement",
+            "UPDATE measurement SET unit_concept_id = NULL "
+            "WHERE measurement_id = (SELECT MIN(measurement_id) FROM measurement "
+            "WHERE value_as_number IS NOT NULL)",
+            "numeric_measurements_with_ranges",
+        ),
+        (
+            "duplicate_pk",
+            "INSERT INTO person SELECT * FROM person LIMIT 1",
+            "primary_key_uniqueness",
+        ),
+    ):
+        con_bad = load_parquet_into_duckdb(out_dir, ":memory:", materialize=True)
+        try:
+            con_bad.execute(corrupt_sql)
+            rep_bad = osim.validate_duckdb(con_bad)
+            failed_names = {c.name for c in rep_bad.failed_checks()}
+            assert not rep_bad.passed and expected_failed in failed_names, (
+                f"Validator missed {label}: failed={failed_names}"
+            )
+        finally:
+            con_bad.close()

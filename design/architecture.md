@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Positioning
 
-`omopsim` is a standalone Apache-2.0 Python + Rust library and CLI that generates **realistic, multi-modality synthetic observational health data natively in OMOP CDM v5.4** at **100k–10M patient scale in seconds** on CPU, with:
+`omopsim` is a standalone Apache-2.0 Python + Rust library and CLI that generates **realistic, multi-modality synthetic observational health data natively in OMOP CDM v5.4 and v5.5** at **100k–10M patient scale in seconds** on CPU, with:
 
 - **Zero real patient data** (no PHI, no DUA, no GPU training, zero memorization/privacy risk).
 - **One unified general-population database** queried by standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `CohortGenerator`, `prognos`, HADES) rather than one-off per-task toy tables.
@@ -21,15 +21,15 @@
 - **Rationale:** Self-documenting, PyPI-available, clear searchability in OHDSI/Python ecosystems.
 
 ### ADR-002: Rust-from-Day-One Core Engine (Mirroring `prognos`)
-- **Decision:** Implement the simulation, RNG, inline era builder, analytical oracle hazard kernels, Parquet streaming writer, and Athena compiler in Rust (`rust/`, PyO3 0.30 with `abi3-py311`, `parquet 55`, `rayon 1.12`, `maturin`). Keep Python strictly for declarative configuration specs, presets, vocabulary management, DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
+- **Decision:** Implement the simulation, RNG, inline era builder, forward-conditioned oracle hazard kernels, and Parquet streaming writer in Rust (`rust/`, PyO3 0.25 with `abi3-py311`, `parquet 55`, `rayon`, `maturin`). Keep Python strictly for declarative configuration specs, presets, DuckDB-backed Athena vocabulary compilation (`vocab/_athena.py`), DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
 - **Rationale:** Reuses the proven `prognos` build/packaging toolchain, hits the 1M-patient `<30s` / `<2 GB RSS` target without a rewrite, and guarantees **single-source-of-truth hazard math** between event generation and oracle evaluation.
 
 ### ADR-003: Unified General-Population Database + Optional Pathway Overrides
 - **Decision:** Generate a single coherent general-population database (`gp`, `claims`, `ehr`, or `linked`) in which all major chronic/acute clinical pathways coexist inside the same patients via a shared 5-factor multimorbidity copula and Zipf background code cloud. Downstream prediction/causal tasks are selected by standard OHDSI cohort definitions (Circe JSON / SQL). Support optional pathway overrides (prevalence, `true_log_hr`, `confounding_strength`) for small CI fixtures or causal stress tests.
 - **Rationale:** Mirrors real OHDSI databases and avoids the Synthea trap of brittle per-disease toy modules.
 
-### ADR-004: Zero-Friction 3-Tier BYOV Vocabulary Architecture
-- **Decision:** Default `Vocab.core()` is bundled inside the wheel (<1 MB Parquet) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM), and clean-room labels + minimal grouping DAG for SNOMED condition/visit ancestors (zero WHO ATC, SNOMED CT, CPT-4, or MedDRA redistribution). Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
+### ADR-004: Zero-Friction 2-Tier BYOV Vocabulary Architecture
+- **Decision:** Default `Vocab.core()` is bundled inside the wheel (~0.3 MB Parquet) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM), and clean-room `Synthetic ...` labels + Athena-verified minimal grouping DAG for SNOMED condition/visit ancestors (zero WHO ATC, SNOMED CT, CPT-4, or MedDRA redistribution). Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
 - **Rationale:** Zero network/registration friction out of the box, 100% Apache-2.0 clean, and full compatibility with `prognos`, `FeatureExtraction`, `RiskScore`, `Circe`, `DQD`, and `Achilles`.
 
 ### ADR-005: Deterministic Parallelism & `int32`-Safe Sequential Primary Keys
@@ -43,9 +43,9 @@
   - **Cross-site biological coupling:** running the same `(population, clinical, seed)` under `gp`, `claims`, and `ehr` produces the *exact same latent patients and biological timelines*, isolating the observation lens $\mathcal{O}_s$.
   - **HADES / R `int32` safety:** sequential IDs remain `< 2^31 - 1` up to ~10M patients, avoiding silent 32-bit integer overflows in legacy R / `Andromeda` tools.
 
-### ADR-006: Compact Oracle State + On-Demand Exact Rust Evaluation
-- **Decision:** Persist compact per-person latent state in an isolated `oracle/` directory (or `oracle` database schema) and compute exact cause-specific cumulative incidence $p^*_{i,k}(t_0, h)$, survival $S^*_{i,k}(h)$, and counterfactuals $Y(0), Y(1)$ on demand via Rust kernels for any downstream cohort & time-at-risk. Defer specialized calibration-decomposition / grouping-loss helpers until needed.
-- **Rationale:** Avoids disk explosion (`N × outcomes × horizons`) at 1M–10M scale while keeping `cdm.*` 100% pure OMOP CDM v5.4.
+### ADR-006: Compact Oracle State + On-Demand Rao-Blackwellized Rust Evaluation
+- **Decision:** Persist compact per-person latent state in an isolated `oracle/` directory (or `oracle` database schema) and compute forward-conditioned competing-risk cumulative incidence $p^*_{i,k}(t_0, h)$ (with Monte Carlo standard error `true_risk_se`), survival $S^*_{i,k}(h)$, exact structural hazard ratios `true_hr`, and counterfactuals $Y(0), Y(1)$ on demand via Rust kernels sharing `hazards.rs` directly with `biology.rs`. Defer specialized calibration-decomposition / grouping-loss helpers until needed.
+- **Rationale:** Avoids disk explosion (`N × outcomes × horizons`) at 1M–10M scale while keeping `cdm.*` 100% pure OMOP CDM v5.4/v5.5.
 
 ---
 
@@ -77,10 +77,10 @@ Layer 0 (Core / Native):     omopsim._spec, omopsim._errors, omopsim._native
 | `rng.rs` | `SplitMix64` key derivation + NumPy-compatible `PCG64` (`bio` & `site` streams) + standard Normal / Exponential / Gamma / Zipf / Poisson samplers |
 | `spec.rs` | `serde` structs for `SimulationSpec`, parameter validation, and compact in-memory `VocabIndex` |
 | `biology.rs` | Layer 1: demographics, 5-factor Gaussian copula + $U^{\text{unobs}}$, piecewise-Weibull/Gompertz + Ogata thinning competing risks, Hawkes cascades, OU biomarkers, treatment & PDC, negative controls |
-| `oracle.rs` | Exact analytical/numerical hazard, survival $S^*$, CIF $p^*$, and counterfactual evaluation shared directly with `biology.rs` |
-| `lens.rs` | Layer 2: `SiteProfile` observation projection (`claims`, `gp`, `ehr`, `linked`), visit generation, MNAR lab ordering, inline per-patient `condition_era` & `drug_era` (30-day persistence) |
-| `writer.rs` | Chunked Rayon pool → SoA Arrow/Parquet buffers → sequential ID prefix sums → Zstd/LZ4 Parquet files |
-| `vocab_compiler.rs` | Streaming Tier-1 Athena TSV/ZIP → compiled Parquet + `concept_ancestor` / leaf-scattering tables |
+| `hazards.rs` | Single-source-of-truth piecewise-constant / Gompertz / seasonal-Hawkes hazard & competing-risk kernels shared by `biology.rs` and `oracle.rs` |
+| `oracle.rs` | Rao-Blackwellized forward-conditioned competing-risk CIF $p^*$ (+ `true_risk_se`), survival $S^*$, structural `true_hr`, and counterfactuals |
+| `lens.rs` | Layer 2: `SiteProfile` observation projection (`claims`, `gp`, `ehr`, `linked`), visit generation, causal MNAR lab ordering, inline per-patient `condition_era` & `drug_era` (30-day persistence) |
+| `writer.rs` | Chunked Rayon pool → SoA Arrow/Parquet buffers → sequential ID prefix sums → Zstd Parquet files (CDM v5.4 & v5.5) |
 
 ---
 

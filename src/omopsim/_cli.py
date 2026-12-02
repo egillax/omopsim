@@ -173,7 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{summary.background_concepts_count:,} background concepts"
             )
             return 0
-    except (OmopsimError, FileNotFoundError) as exc:
+    except (OmopsimError, FileNotFoundError, FileExistsError) as exc:
         print(f"omopsim error: {exc}", file=sys.stderr)
         return 2
     parser.error(f"Unknown command: {args.command}")

@@ -4,46 +4,116 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import platform
 import resource
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 import omopsim as osim
+from omopsim.io import load_parquet_into_duckdb
 
 
 def _peak_rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports ru_maxrss in bytes; Linux reports KiB
+    return raw / (1024.0 * 1024.0) if sys.platform == "darwin" else raw / 1024.0
+
+
+def _hardware_banner() -> str:
+    cpu = platform.processor() or platform.machine()
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    mem_gb = ""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                mem_gb = f", {kb / (1024 * 1024):.1f} GB RAM"
+                break
+    except OSError:
+        pass
+    return f"{platform.system()} {platform.release()} | {cpu} ({os.cpu_count()} vCPUs{mem_gb})"
+
+
+def _run_worker_parquet(n: int, out_dir: Path) -> None:
+    sim = osim.Simulation(
+        population=osim.Population(n=n, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(),
+        site=osim.SiteProfile.preset("gp"),
+        cdm_version="5.5",
+        seed=42,
+    )
+    t0 = time.perf_counter()
+    run = sim.generate(out_dir, oracle=True)
+    t_pq = time.perf_counter() - t0
+    total_rows = sum(run.row_counts.values())
+    pq_mb = sum(p.stat().st_size for p in out_dir.rglob("*.parquet")) / (1024 * 1024)
+    run.close()
+    print(
+        json.dumps(
+            {
+                "rows": total_rows,
+                "t_pq": t_pq,
+                "pq_mb": pq_mb,
+                "pq_rss_mb": _peak_rss_mb(),
+            }
+        )
+    )
+
+
+def _run_worker_duckdb(pq_dir: Path, db_path: Path) -> None:
+    t0 = time.perf_counter()
+    con = load_parquet_into_duckdb(pq_dir, db_path, materialize=True)
+    con.close()
+    t_ddb = time.perf_counter() - t0
+    ddb_mb = db_path.stat().st_size / (1024 * 1024)
+    print(
+        json.dumps(
+            {
+                "t_ddb": t_ddb,
+                "ddb_mb": ddb_mb,
+                "ddb_rss_mb": _peak_rss_mb(),
+            }
+        )
+    )
 
 
 def benchmark_scaling(sizes: tuple[int, ...], work_dir: Path) -> None:
-    """Measure Parquet streaming + DuckDB materialization wall time and peak RSS."""
-    print("=== Scaling Benchmark (GP profile, CDM v5.5, oracle=True) ===")
+    """Measure isolated-process Parquet streaming & DuckDB materialization time and peak RSS."""
+    print(
+        f"=== Scaling Benchmark (GP profile, CDM v5.5, oracle=True) ===\nHost: {_hardware_banner()}"
+    )
     for n in sizes:
         out = work_dir / f"scale_{n}"
-        sim = osim.Simulation(
-            population=osim.Population(n=n, calendar=("2016-01-01", "2024-12-31")),
-            clinical=osim.ClinicalModel.general_population(),
-            site=osim.SiteProfile.preset("gp"),
-            cdm_version="5.5",
-            seed=42,
-        )
-        t0 = time.perf_counter()
-        run = sim.generate(out, oracle=True)
-        t_pq = time.perf_counter() - t0
-        total_rows = sum(run.row_counts.values())
-        pq_mb = sum(p.stat().st_size for p in out.rglob("*.parquet")) / (1024 * 1024)
-
-        t1 = time.perf_counter()
         db_path = work_dir / f"scale_{n}.duckdb"
-        con = run.to_duckdb(db_path, materialize=True)
-        con.close()
-        t_ddb = time.perf_counter() - t1
-        ddb_mb = db_path.stat().st_size / (1024 * 1024)
-        run.close()
+        p1 = subprocess.run(
+            [sys.executable, __file__, "--worker-parquet", str(n), str(out)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        m1 = json.loads(p1.stdout.strip().splitlines()[-1])
+        p2 = subprocess.run(
+            [sys.executable, __file__, "--worker-duckdb", str(out), str(db_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        m2 = json.loads(p2.stdout.strip().splitlines()[-1])
         print(
-            f"N={n:>9,d} | rows={total_rows:>11,d} | Parquet={t_pq:6.2f}s ({pq_mb:6.1f} MB) | "
-            f"DuckDB={t_ddb:6.2f}s ({ddb_mb:7.1f} MB) | PeakRSS={_peak_rss_mb():6.1f} MB"
+            f"N={n:>9,d} | rows={m1['rows']:>11,d} | "
+            f"Parquet={m1['t_pq']:6.2f}s ({m1['pq_mb']:6.1f} MB, RSS={m1['pq_rss_mb']:6.1f} MB) | "
+            f"DuckDB={m2['t_ddb']:6.2f}s ({m2['ddb_mb']:7.1f} MB, RSS={m2['ddb_rss_mb']:6.1f} MB)"
         )
 
 
@@ -105,7 +175,15 @@ def main() -> None:
         default=[10_000, 100_000, 1_000_000],
         help="Population sizes for scaling benchmark.",
     )
+    parser.add_argument("--worker-parquet", nargs=2, metavar=("N", "OUT_DIR"))
+    parser.add_argument("--worker-duckdb", nargs=2, metavar=("PQ_DIR", "DB_PATH"))
     args = parser.parse_args()
+    if args.worker_parquet is not None:
+        _run_worker_parquet(int(args.worker_parquet[0]), Path(args.worker_parquet[1]))
+        return
+    if args.worker_duckdb is not None:
+        _run_worker_duckdb(Path(args.worker_duckdb[0]), Path(args.worker_duckdb[1]))
+        return
     with tempfile.TemporaryDirectory(prefix="omopsim_bench_") as td:
         work = Path(td)
         benchmark_site_profiles(work)

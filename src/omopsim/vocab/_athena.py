@@ -190,7 +190,8 @@ def compile_athena(
 
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="omopsim_athena_") as tmp:
+    # Extract multi-GB Athena archives under dst_dir rather than RAM-backed /tmp
+    with tempfile.TemporaryDirectory(prefix=".omopsim_athena_", dir=dst_dir) as tmp:
         if src_path.is_file():
             if not zipfile.is_zipfile(src_path):
                 raise VocabularyError(
@@ -514,10 +515,25 @@ def _compile_csvs_with_duckdb(
 
         # Build compact Rust scattering indices directly from the compiled Parquet tables
         anchors_sql = ", ".join(str(c) for c in PATHWAY_ANCHOR_CONDITIONS)
+        nc_ids_sql = ", ".join(str(c) for c in _NEGATIVE_CONTROL_IDS)
         excluded_roots_sql = ", ".join(
             str(c) for c in (*PATHWAY_ANCHOR_CONDITIONS, *_NEGATIVE_CONTROL_IDS)
         )
+        sex_pregnancy_regex = (
+            "'(pregnan|obstetric|maternal|puerper|postpartum|antenatal|perinatal|"
+            "neonat|fetal|fetus|placenta|uterus|uterine|ovary|ovarian|cervix|"
+            "cervical|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|"
+            "prostat|testis|testic|scrot|penis|penile|epididym|spermat|gyneco|"
+            "ectopic|miscarriage|abortion|gestational|labor|delivery|cesarean)'"
+        )
         leaf_out = dst_dir / LEAF_INDEX_FILENAME
+        # Prevent cross-contamination in leaf scattering:
+        # 1. Exclude ALL descendants of any Negative Control anchor (so pathway leaves never
+        #    roll up into any NC phenotype).
+        # 2. For each anchor `a`, exclude descendants of any *other* pathway anchor `a2`
+        #    (so e.g. T2DM never scatters into diabetic nephropathy/retinopathy/neuropathy).
+        # 3. Exclude sex-/pregnancy-/neonatal-restricted descendants (`sep > 0`) so DQD
+        #    plausibleGender / age checks stay clean across all patients.
         con.execute(
             f"""
             COPY (
@@ -547,6 +563,20 @@ def _compile_csvs_with_duckdb(
                       AND src.vocabulary_id = 'ICD9CM'
                     GROUP BY cr.concept_id_2
                 ),
+                nc_descendants AS (
+                    SELECT DISTINCT descendant_concept_id AS cid
+                    FROM read_parquet({_sql_path(ca_out)})
+                    WHERE ancestor_concept_id IN ({nc_ids_sql})
+                    UNION
+                    SELECT UNNEST([{nc_ids_sql}])::INTEGER AS cid
+                ),
+                anchor_descendants AS (
+                    SELECT DISTINCT
+                        ancestor_concept_id AS other_anchor,
+                        descendant_concept_id AS cid
+                    FROM read_parquet({_sql_path(ca_out)})
+                    WHERE ancestor_concept_id IN ({anchors_sql})
+                ),
                 ranked AS (
                     SELECT
                         ca.ancestor_concept_id AS anchor_concept_id,
@@ -565,11 +595,27 @@ def _compile_csvs_with_duckdb(
                       ON leaf.concept_id = ca.descendant_concept_id
                     LEFT JOIN src_icd10 i10 ON i10.target_id = ca.descendant_concept_id
                     LEFT JOIN src_icd9 i9 ON i9.target_id = ca.descendant_concept_id
+                    LEFT JOIN nc_descendants ncd ON ncd.cid = ca.descendant_concept_id
                     WHERE ca.ancestor_concept_id IN ({anchors_sql})
                       AND ca.min_levels_of_separation <= 3
                       AND leaf.standard_concept = 'S'
                       AND leaf.domain_id = 'Condition'
                       AND leaf.invalid_reason IS NULL
+                      AND ncd.cid IS NULL
+                      AND (
+                          ca.min_levels_of_separation = 0
+                          OR (
+                              NOT EXISTS (
+                                  SELECT 1
+                                  FROM anchor_descendants ad
+                                  WHERE ad.cid = ca.descendant_concept_id
+                                    AND ad.other_anchor != ca.ancestor_concept_id
+                              )
+                              AND NOT regexp_matches(
+                                  lower(leaf.concept_name), {sex_pregnancy_regex}
+                              )
+                          )
+                      )
                 )
                 SELECT
                     anchor_concept_id::INTEGER AS anchor_concept_id,
@@ -587,9 +633,9 @@ def _compile_csvs_with_duckdb(
         )
 
         bg_out = dst_dir / BACKGROUND_CLOUD_FILENAME
-        # Exclude ALL descendants of pathway anchors & negative controls plus sex-/pregnancy-
-        # /neonatal-specific terms so random background codes never contaminate target outcomes,
-        # negative controls, or DQD plausibleGender checks.
+        # Exclude ALL descendants AND ancestors of pathway anchors & negative controls plus
+        # sex-/pregnancy-/neonatal-specific terms so random background codes never contaminate
+        # target outcomes, Charlson/CHADS2/DCSI ancestors, negative controls, or DQD checks.
         con.execute(
             f"""
             COPY (
@@ -606,10 +652,14 @@ def _compile_csvs_with_duckdb(
                       AND src.vocabulary_id = 'ICD10CM'
                     GROUP BY cr.concept_id_2
                 ),
-                excluded_descendants AS (
+                excluded_concepts AS (
                     SELECT DISTINCT descendant_concept_id AS cid
                     FROM read_parquet({_sql_path(ca_out)})
                     WHERE ancestor_concept_id IN ({excluded_roots_sql})
+                    UNION
+                    SELECT DISTINCT ancestor_concept_id AS cid
+                    FROM read_parquet({_sql_path(ca_out)})
+                    WHERE descendant_concept_id IN ({excluded_roots_sql})
                     UNION
                     SELECT UNNEST([{excluded_roots_sql}, 441840])::INTEGER AS cid
                 )
@@ -619,20 +669,13 @@ def _compile_csvs_with_duckdb(
                     COALESCE(i10.icd10_code, '')::VARCHAR AS icd10_code
                 FROM read_parquet({_sql_path(c_out)}) c
                 LEFT JOIN src_icd10 i10 ON i10.target_id = c.concept_id
-                LEFT JOIN excluded_descendants ex ON ex.cid = c.concept_id
+                LEFT JOIN excluded_concepts ex ON ex.cid = c.concept_id
                 WHERE c.standard_concept = 'S'
                   AND c.domain_id = 'Condition'
                   AND c.vocabulary_id = 'SNOMED'
                   AND c.invalid_reason IS NULL
                   AND ex.cid IS NULL
-                  AND NOT regexp_matches(
-                      lower(c.concept_name),
-                      '(pregnan|obstetric|maternal|puerper|postpartum|antenatal|perinatal|'
-                      || 'neonat|fetal|fetus|placenta|uterus|uterine|ovary|ovarian|cervix|'
-                      || 'cervical|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|'
-                      || 'prostat|testis|testic|scrot|penis|penile|epididym|spermat|gyneco|'
-                      || 'ectopic|miscarriage|abortion|gestational|labor|delivery|cesarean)'
-                  )
+                  AND NOT regexp_matches(lower(c.concept_name), {sex_pregnancy_regex})
                 ORDER BY c.concept_id
                 LIMIT {int(max_background_concepts)}
             ) TO {_sql_path(bg_out)} (FORMAT PARQUET, COMPRESSION ZSTD)

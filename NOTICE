@@ -1,31 +1,40 @@
 omopsim
-Copyright 2026 The omopsim authors
-
+Copyright 2026 omopsim contributors
 Licensed under the Apache License, Version 2.0.
 
-Third-party terminology and specification notices:
+This product includes open-licensed biomedical terminology subsets bundled in the
+Tier-0 `Vocab.core()` vocabulary (`src/omopsim/vocab/_core/*.parquet`):
 
-- OMOP Common Data Model v5.4 / v5.5 and OHDSI Structural Vocabularies
-  Observational Health Data Sciences and Informatics (https://www.ohdsi.org/),
-  licensed under the Apache License, Version 2.0.
+1. OHDSI OMOP Common Data Model Structural Vocabularies (OMOP CDM v5.4 / v5.5)
+   Licensed under the Apache License, Version 2.0 (https://github.com/OHDSI/CommonDataModel).
 
-- LOINC
-  This material contains content from LOINC (http://loinc.org). LOINC is
-  copyright © 1995-2026, Regenstrief Institute, Inc. and the Logical
-  Observation Identifiers Names and Codes (LOINC) Committee and is available
-  at no cost under the license at http://loinc.org/license. LOINC® is a
-  registered United States trademark of Regenstrief Institute, Inc.
+2. NLM RxNorm Current Prescribable Content (Ingredients, Clinical Drugs, drug_strength)
+   Public domain data distributed by the U.S. National Library of Medicine (NLM).
+   No proprietary FDB, Multum, First Databank, or NDC content is included.
 
-- UCUM (Unified Code for Units of Measure)
-  Copyright © 1999-2026, Regenstrief Institute, Inc. All rights reserved.
-  Available at https://ucum.org/ under the UCUM open license.
+3. ICD-10-CM and ICD-9-CM
+   Public domain classifications maintained by the U.S. Centers for Disease Control and
+   Prevention (CDC / NCHS) and Centers for Medicare & Medicaid Services (CMS).
 
-- NLM RxNorm Current Prescribable Content, ICD-10-CM, and ICD-9-CM
-  Public domain content sourced from the U.S. National Library of Medicine (NLM),
-  National Center for Health Statistics (NCHS), and Centers for Disease Control
-  and Prevention (CDC).
+4. LOINC®
+   This material contains content from LOINC (http://loinc.org). LOINC is copyright ©
+   1995-2026, Regenstrief Institute, Inc. and the Logical Observation Identifiers Names
+   and Codes (LOINC) Committee and is available at no cost under the license at
+   http://loinc.org/license. LOINC® is a registered United States trademark of
+   Regenstrief Institute, Inc.
 
-omopsim does NOT redistribute copyrighted SNOMED CT, WHO ATC, CPT-4, or MedDRA
-source files or terminology strings. Users who require full Athena vocabularies
-may supply their own legitimately licensed Athena download via
-`omopsim vocab compile`.
+5. UCUM
+   This product includes units from the Unified Code for Units of Measure (UCUM),
+   copyright © 1999-2026 Regenstrief Institute, Inc., distributed under the UCUM open
+   license (https://ucum.org/trac/wiki/TermsOfUse).
+
+6. Clean-Room Anchor Layer & Local Background Vocabulary (`omopsim_bg`)
+   Tier-0 `Vocab.core()` bundles zero WHO ATC, CPT-4, or MedDRA content, and zero
+   SNOMED CT source files, SNOMED CT codes, or verbatim SNOMED CT Fully Specified Names /
+   Preferred Terms. Clinical anchor rows reference real OHDSI Apache-2.0 surrogate
+   `concept_id` integers paired with original synthetic clean-room labels (`Synthetic ...`),
+   non-proprietary `CORE_*` placeholder codes, and a minimal anchor-level grouping table
+   covering only the ~80 built-in simulation anchors. Local Zipf background conditions
+   (`concept_id >= 2_000_001_000`) use the custom vocabulary `omopsim_bg`. Users needing
+   full WHO ATC or complete SNOMED CT vocabularies should download Athena directly from
+   https://athena.ohdsi.org/ and compile it locally with `omopsim vocab compile`.

@@ -653,8 +653,14 @@ pub fn negative_control_annual_rate(
     u_unobs: f64,
     spec: &SimulationSpec,
 ) -> f64 {
-    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
-    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let (_, _, oa_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
+    let gamma_u = match (oa_u_ov, afib_u_ov) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => spec.clinical.unmeasured_confounding,
+    };
     let age_std = (age_years - 50.0) / 18.0;
     let base_rate = 0.018 / ((nc_idx as f64) + 1.5).powf(0.65);
     base_rate
@@ -665,23 +671,27 @@ pub fn negative_control_annual_rate(
 // Overflow-proof piecewise-constant & piecewise-Gompertz samplers
 // ---------------------------------------------------------------------------
 
-/// Sample a single continuous-time event from piecewise-constant annual hazard intervals.
+/// Sample a single continuous-time event from piecewise-constant annual hazard intervals
+/// over half-open day segments `[start_day, end_day)` (returning an integer day in
+/// `[start_day, end_day - 1]`).
 ///
-/// Overflow-proof for arbitrarily small (`0.0`, `1e-300`) or large (`1e12`) rates because
-/// we compare `e <= seg_cum` before dividing.
+/// Overflow-proof for arbitrarily small (`0.0`, `1e-300`) or large (`1e12`, `+inf`) rates.
 pub fn sample_piecewise_exp(rng: &mut Pcg64, intervals: &[HazardInterval]) -> Option<i32> {
     let mut e = rng.next_exponential();
     for seg in intervals {
         let span = i64::from(seg.end_day) - i64::from(seg.start_day);
-        if span <= 0 || seg.annual_rate <= 0.0 || !seg.annual_rate.is_finite() {
+        if span <= 0 || seg.annual_rate <= 0.0 || seg.annual_rate.is_nan() {
             continue;
+        }
+        if seg.annual_rate.is_infinite() {
+            return Some(seg.start_day);
         }
         let dt_years = span as f64 / DAYS_PER_YEAR;
         let seg_cum = seg.annual_rate * dt_years;
+        if seg_cum.is_infinite() {
+            return Some(seg.start_day);
+        }
         if !seg_cum.is_finite() || seg_cum <= 0.0 {
-            if seg_cum.is_infinite() && seg.annual_rate > 0.0 {
-                return Some(seg.start_day);
-            }
             continue;
         }
         if e <= seg_cum {
@@ -689,7 +699,7 @@ pub fn sample_piecewise_exp(rng: &mut Pcg64, intervals: &[HazardInterval]) -> Op
             let offset = (frac * span as f64).floor() as i64;
             let day = (i64::from(seg.start_day) + offset).clamp(
                 i64::from(seg.start_day),
-                i64::from(seg.end_day),
+                i64::from(seg.end_day) - 1,
             );
             return Some(day as i32);
         }
@@ -699,7 +709,7 @@ pub fn sample_piecewise_exp(rng: &mut Pcg64, intervals: &[HazardInterval]) -> Op
 }
 
 /// Sample recurrent Poisson events from piecewise-constant annual hazard intervals
-/// with an explicit refractory gap `min_gap_days`. Completely overflow-proof.
+/// over half-open day segments `[start_day, end_day)` with refractory gap `min_gap_days`.
 pub fn sample_piecewise_recurrent(
     rng: &mut Pcg64,
     intervals: &[HazardInterval],
@@ -725,12 +735,16 @@ pub fn sample_piecewise_recurrent(
             }
             let s = seg.start_day.max(cursor);
             let span = i64::from(seg.end_day) - i64::from(s);
-            if span <= 0 || seg.annual_rate <= 0.0 || !seg.annual_rate.is_finite() {
+            if span <= 0 || seg.annual_rate <= 0.0 || seg.annual_rate.is_nan() {
                 seg_idx += 1;
                 continue;
             }
+            if seg.annual_rate.is_infinite() {
+                hit = Some(s);
+                break;
+            }
             let seg_cum = seg.annual_rate * (span as f64 / DAYS_PER_YEAR);
-            if seg_cum.is_infinite() && seg.annual_rate > 0.0 {
+            if seg_cum.is_infinite() {
                 hit = Some(s);
                 break;
             }
@@ -741,7 +755,8 @@ pub fn sample_piecewise_recurrent(
             if e <= seg_cum {
                 let frac = (e / seg_cum).clamp(0.0, 1.0);
                 let offset = (frac * span as f64).floor() as i64;
-                let day = (i64::from(s) + offset).clamp(i64::from(s), i64::from(seg.end_day)) as i32;
+                let day = (i64::from(s) + offset)
+                    .clamp(i64::from(s), i64::from(seg.end_day) - 1) as i32;
                 hit = Some(day);
                 break;
             }
@@ -800,7 +815,7 @@ pub fn sample_seasonal_recurrent(
         let doy = t_cand.rem_euclid(DAYS_PER_YEAR);
         let mult = 1.0 + amp * (TAU * (doy - peak_doy) / DAYS_PER_YEAR).cos();
         if rng.next_uniform_open01() * (1.0 + amp) <= mult {
-            let day = (t_cand.floor() as i32).clamp(start_day, end_day);
+            let day = (t_cand.floor() as i32).clamp(start_day, end_day - 1);
             out.push(day);
             t = f64::from(day) + gap;
         } else {
@@ -811,7 +826,8 @@ pub fn sample_seasonal_recurrent(
 }
 
 /// Exact Ogata thinning sampler for a Hawkes-excited event with time-varying piecewise
-/// baseline rate and time-varying COPD excitation jump at `copd_day`.
+/// baseline rate, optional memoryless pre-index trigger state `initial_trigger_sum_at_ref`,
+/// and time-varying COPD excitation jump at `copd_day`.
 #[allow(clippy::too_many_arguments)]
 pub fn sample_hawkes_events_piecewise(
     rng: &mut Pcg64,
@@ -819,6 +835,8 @@ pub fn sample_hawkes_events_piecewise(
     end_day: i32,
     base_daily_intervals: &[HazardInterval],
     triggers: &[i32],
+    initial_trigger_sum_at_ref: f64,
+    ref_day: i32,
     copd_day: Option<i32>,
     alpha_no_copd: f64,
     alpha_with_copd: f64,
@@ -832,6 +850,7 @@ pub fn sample_hawkes_events_piecewise(
     }
     let mut t = f64::from(start_day);
     let t_end = f64::from(end_day);
+    let ref_f = f64::from(ref_day);
     let copd_f = copd_day.map(f64::from);
 
     let base_at = |x: f64| -> (f64, f64) {
@@ -854,7 +873,11 @@ pub fn sample_hawkes_events_piecewise(
             alpha_no_copd
         };
 
-        let mut exc_now = 0.0;
+        let mut exc_now = if initial_trigger_sum_at_ref > 0.0 && t >= ref_f {
+            alpha_now * initial_trigger_sum_at_ref * (-decay_per_day * (t - ref_f)).exp()
+        } else {
+            0.0
+        };
         let mut next_jump = seg_end.min(t_end);
         if let Some(cd) = copd_f {
             if cd > t && cd < next_jump {
@@ -888,7 +911,11 @@ pub fn sample_hawkes_events_piecewise(
             continue;
         }
         let t_cand = t + (e / lambda_bar);
-        let mut exc_cand = 0.0;
+        let mut exc_cand = if initial_trigger_sum_at_ref > 0.0 && t_cand >= ref_f {
+            alpha_now * initial_trigger_sum_at_ref * (-decay_per_day * (t_cand - ref_f)).exp()
+        } else {
+            0.0
+        };
         for &tr in triggers {
             let tr_f = f64::from(tr);
             if tr_f <= t_cand {
@@ -897,7 +924,7 @@ pub fn sample_hawkes_events_piecewise(
         }
         let lambda_cand = base_now + exc_cand;
         if rng.next_uniform_open01() * lambda_bar <= lambda_cand {
-            let day = (t_cand.floor() as i32).clamp(start_day, end_day);
+            let day = (t_cand.floor() as i32).clamp(start_day, end_day - 1);
             events.push(day);
             t = f64::from(day.saturating_add(min_gap_days.max(1)));
         } else {
@@ -968,7 +995,7 @@ pub fn sample_piecewise_gompertz(
             } else {
                 0
             };
-            let day = (i64::from(s) + offset).clamp(i64::from(s), i64::from(e_day));
+            let day = (i64::from(s) + offset).clamp(i64::from(s), i64::from(e_day) - 1);
             return Some(day as i32);
         }
         e -= seg_h;

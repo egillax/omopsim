@@ -370,34 +370,67 @@ for (gamma_u in c(0.0, 1.0)) {
     test_auc <- eval_tbl$value[eval_tbl$evaluation == "Test" & eval_tbl$metric == "AUROC"]
     cat(sprintf("PLP LassoLogisticRegression Test AUROC (1-yr mortality): %.4f\n", as.numeric(test_auc[1])))
 
-    # Compute Bayes-optimal Oracle AUROC on the exact same cohort for direct ceiling comparison
+    # Export PLP's exact 25% held-out Test split subjectIds so Oracle AUROC is compared on the
+    # EXACT same held-out test split against both observed GP deaths and true biological deaths.
+    test_ids_csv <- file.path(work_dir, "plp_test_subject_ids.csv")
+    test_preds <- plp_res$prediction[plp_res$prediction$evaluationType == "Test", c("subjectId", "outcomeCount")]
+    write.csv(test_preds, test_ids_csv, row.names = FALSE)
+
     run_py(sprintf("
-from pathlib import Path
+import csv
 import duckdb, numpy as np
 import omopsim as osim
+with open('%s', newline='') as fh:
+    test_rows = list(csv.DictReader(fh))
+test_ids = [int(r['subjectId']) for r in test_rows]
 con = duckdb.connect('%s', read_only=True)
 df = con.sql('''
   SELECT c.subject_id AS person_id, c.cohort_start_date,
          CASE WHEN d.death_date IS NOT NULL
                AND d.death_date > c.cohort_start_date
-               AND d.death_date <= c.cohort_start_date + INTERVAL 365 DAY THEN 1 ELSE 0 END AS y_obs
+               AND d.death_date <= c.cohort_start_date + INTERVAL 365 DAY THEN 1 ELSE 0 END AS y_obs,
+         CASE WHEN op.true_death_date IS NOT NULL
+               AND op.true_death_date > c.cohort_start_date
+               AND op.true_death_date <= c.cohort_start_date + INTERVAL 365 DAY THEN 1 ELSE 0 END AS y_true
   FROM results.cohort c
   LEFT JOIN main.death d ON d.person_id = c.subject_id
+  LEFT JOIN oracle.oracle_person op ON op.person_id = c.subject_id
   WHERE c.cohort_definition_id = 10
 ''').to_arrow_table()
 con.close()
 oracle = osim.OracleHandle.open('%s')
 risks = oracle.predict_risk(df.select(['person_id', 'cohort_start_date']), outcome='death', horizon_days=365)
+pids = np.asarray(df['person_id'].to_pylist(), dtype=int)
 p = np.asarray(risks['true_risk'].to_pylist(), dtype=float)
 y_obs = np.asarray(df['y_obs'].to_pylist(), dtype=int)
+y_true = np.asarray(df['y_true'].to_pylist(), dtype=int)
 def auroc(scores, labels):
-    order = np.argsort(scores)
+    order = np.argsort(scores, kind='mergesort')
+    s_sorted = scores[order]
     ranks = np.empty_like(order, dtype=float)
-    ranks[order] = np.arange(1, len(scores) + 1)
+    n = len(s_sorted)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and s_sorted[j] == s_sorted[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + 1 + j)
+        i = j
     n1 = int(labels.sum()); n0 = len(labels) - n1
     return (ranks[labels == 1].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0)
-print(f'Oracle Bayes-optimal AUROC vs observed GP death (exact same cohort): {auroc(p, y_obs):.4f} (O_obs={int(y_obs.sum())}, E_bio={p.sum():.1f})')
-", cm_db, cm_pq))
+test_set = set(test_ids)
+mask = np.array([int(pid) in test_set for pid in pids], dtype=bool)
+print(
+    f'Oracle Bayes-optimal AUROC (exact 25%% PLP Test split, n={int(mask.sum())}): '
+    f'vs observed GP death={auroc(p[mask], y_obs[mask]):.4f} (O_obs={int(y_obs[mask].sum())}), '
+    f'vs true bio death={auroc(p[mask], y_true[mask]):.4f} (O_true={int(y_true[mask].sum())}, E_bio={p[mask].sum():.1f})'
+)
+print(
+    f'Oracle Bayes-optimal AUROC (full landmark cohort, n={len(pids)}): '
+    f'vs observed GP death={auroc(p, y_obs):.4f} (O_obs={int(y_obs.sum())}), '
+    f'vs true bio death={auroc(p, y_true):.4f} (O_true={int(y_true.sum())}, E_bio={p.sum():.1f})'
+)
+", test_ids_csv, cm_db, cm_pq))
   }
 }
 cat("\n=== DONE ===\n")

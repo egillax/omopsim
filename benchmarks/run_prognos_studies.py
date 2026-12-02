@@ -62,40 +62,115 @@ def main() -> None:
                 FROM main.death
                 """
             )
-            co = "SELECT COUNT(DISTINCT person_id) FROM condition_occurrence"
-            de = "SELECT COUNT(DISTINCT person_id) FROM drug_era"
-            queries = {
-                "T2DM -> Diabetic complications": (
-                    f"{co} WHERE condition_concept_id = 201826",
-                    f"{co} WHERE condition_concept_id IN (443731, 4226121, 37016354)",
-                ),
-                "AFib -> Ischemic Stroke": (
-                    f"{co} WHERE condition_concept_id = 313217",
-                    f"{co} WHERE condition_concept_id = 443454",
-                ),
-                "OA/NSAID -> GI Hemorrhage": (
-                    f"{de} WHERE drug_concept_id IN (1118084, 1124300, 1115008, 1177480)",
-                    f"{co} WHERE condition_concept_id = 192671",
-                ),
-                "Depression/SSRI -> Nausea": (
-                    f"{de} WHERE drug_concept_id IN (739138, 755695, 797617, 743670)",
-                    f"{co} WHERE condition_concept_id = 31967",
-                ),
-                "COVID-19 -> Pneumonia": (
-                    f"{co} WHERE condition_concept_id = 37311061",
-                    f"{co} WHERE condition_concept_id = 255848",
-                ),
-                "Elderly (65+) -> Dementia": (
-                    "SELECT COUNT(*) FROM person WHERE 2016 - year_of_birth >= 65",
-                    f"{co} WHERE condition_concept_id = 4182210",
-                ),
+            # Genuine person-level time-at-risk cohort summaries across 6 clinical pathways
+            tar_queries = {
+                "T2DM -> Diabetic complications (3y)": """
+                    WITH t AS (
+                        SELECT person_id, MIN(condition_start_date) AS idx
+                        FROM condition_occurrence WHERE condition_concept_id = 201826
+                        GROUP BY person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id IN (443731, 4226121, 37016354)
+                                 AND o.condition_start_date > t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 1095 DAY
+                           )) AS n_o
+                    FROM t
+                """,
+                "AFib -> Ischemic Stroke (2y)": """
+                    WITH t AS (
+                        SELECT person_id, MIN(condition_start_date) AS idx
+                        FROM condition_occurrence WHERE condition_concept_id = 313217
+                        GROUP BY person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id = 443454
+                                 AND o.condition_start_date > t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 730 DAY
+                           )) AS n_o
+                    FROM t
+                """,
+                "OA/NSAID -> GI Hemorrhage (1y)": """
+                    WITH t AS (
+                        SELECT person_id, MIN(drug_era_start_date) AS idx
+                        FROM drug_era
+                        WHERE drug_concept_id IN (1118084, 1124300, 1115008, 1177480)
+                        GROUP BY person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id = 192671
+                                 AND o.condition_start_date > t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 365 DAY
+                           )) AS n_o
+                    FROM t
+                """,
+                "Depression/SSRI -> Nausea (1y)": """
+                    WITH t AS (
+                        SELECT person_id, MIN(drug_era_start_date) AS idx
+                        FROM drug_era
+                        WHERE drug_concept_id IN (739138, 755695, 797617, 743670)
+                        GROUP BY person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id = 31967
+                                 AND o.condition_start_date > t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 365 DAY
+                           )) AS n_o
+                    FROM t
+                """,
+                "COVID-19 -> Pneumonia (30d)": """
+                    WITH t AS (
+                        SELECT person_id, MIN(condition_start_date) AS idx
+                        FROM condition_occurrence WHERE condition_concept_id = 37311061
+                        GROUP BY person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id = 255848
+                                 AND o.condition_start_date >= t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 30 DAY
+                           )) AS n_o
+                    FROM t
+                """,
+                "Elderly (65+) -> Dementia (5y)": """
+                    WITH t AS (
+                        SELECT p.person_id, MIN(op.observation_period_start_date) AS idx
+                        FROM person p
+                        JOIN observation_period op ON op.person_id = p.person_id
+                        WHERE 2016 - p.year_of_birth >= 65
+                        GROUP BY p.person_id
+                    )
+                    SELECT COUNT(*) AS n_t,
+                           COUNT(*) FILTER (WHERE EXISTS (
+                               SELECT 1 FROM condition_occurrence o
+                               WHERE o.person_id = t.person_id
+                                 AND o.condition_concept_id = 4182210
+                                 AND o.condition_start_date > t.idx
+                                 AND o.condition_start_date <= t.idx + INTERVAL 1825 DAY
+                           )) AS n_o
+                    FROM t
+                """,
             }
-            for study, (q_t, q_o) in queries.items():
-                r_t = con.execute(q_t).fetchone()
-                r_o = con.execute(q_o).fetchone()
-                nt = 0 if r_t is None else int(r_t[0])
-                no = 0 if r_o is None else int(r_o[0])
-                print(f"  {study:32s} | target_n={nt:6,d} | outcome_n={no:5,d}")
+            for study, sql in tar_queries.items():
+                row = con.execute(sql).fetchone()
+                nt = 0 if row is None else int(row[0])
+                no = 0 if row is None else int(row[1])
+                pct = 100.0 * no / max(nt, 1)
+                print(f"  {study:36s} | target_n={nt:6,d} | incident_n={no:5,d} ({pct:4.2f}%)")
         finally:
             con.close()
 

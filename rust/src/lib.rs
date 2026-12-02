@@ -61,6 +61,11 @@ mod pybindings {
         num_threads: Option<usize>,
     ) -> PyResult<HashMap<String, u64>> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        if spec.vocab.tier == "athena" && vocab_dir.is_none() {
+            return Err(PyValueError::new_err(
+                "vocab.tier 'athena' requires an explicit compiled vocab_dir path",
+            ));
+        }
         let out_path = Path::new(out_dir).to_path_buf();
         let vocab_path = vocab_dir.map(|s| Path::new(s).to_path_buf());
         let spec_json_owned = spec_json.to_string();
@@ -126,7 +131,10 @@ mod pybindings {
         last_stroke_days,
         last_sepsis_days,
         last_covid_days,
-        last_inf_days,
+        last_flu_days,
+        last_pneum_days,
+        prior_counts,
+        hawkes_trigger_sum,
         peer_intervention=None
     ))]
     fn oracle_evaluate_risk<'py>(
@@ -157,9 +165,13 @@ mod pybindings {
         last_stroke_days: PyReadonlyArray1<'py, i32>,
         last_sepsis_days: PyReadonlyArray1<'py, i32>,
         last_covid_days: PyReadonlyArray1<'py, i32>,
-        last_inf_days: PyReadonlyArray1<'py, i32>,
+        last_flu_days: PyReadonlyArray1<'py, i32>,
+        last_pneum_days: PyReadonlyArray1<'py, i32>,
+        prior_counts: PyReadonlyArray1<'py, u32>,
+        hawkes_trigger_sum: PyReadonlyArray1<'py, f64>,
         peer_intervention: Option<&str>,
     ) -> PyResult<(
+        Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -189,7 +201,10 @@ mod pybindings {
             last_stroke_days: last_stroke_days.as_slice()?,
             last_sepsis_days: last_sepsis_days.as_slice()?,
             last_covid_days: last_covid_days.as_slice()?,
-            last_inf_days: last_inf_days.as_slice()?,
+            last_flu_days: last_flu_days.as_slice()?,
+            last_pneum_days: last_pneum_days.as_slice()?,
+            prior_counts: prior_counts.as_slice()?,
+            hawkes_trigger_sum: hawkes_trigger_sum.as_slice()?,
         };
         let res = py
             .detach(|| {
@@ -206,6 +221,7 @@ mod pybindings {
 
         Ok((
             PyArray1::from_vec(py, res.true_risk),
+            PyArray1::from_vec(py, res.true_risk_se),
             PyArray1::from_vec(py, res.true_survival),
             PyArray1::from_vec(py, res.true_competing_death_risk),
             PyArray1::from_vec(py, res.true_annual_hazard),

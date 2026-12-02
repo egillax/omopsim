@@ -56,7 +56,7 @@ pub const FLAG_HAS_PRIOR_TARGET_NC: u32 = 1 << 18;
 pub const NO_DAY: i32 = i32::MIN;
 
 /// Number of Rao-Blackwellized forward trajectories per person (with O(1) no-jump cache).
-const RB_TRAJECTORIES: usize = 64;
+const RB_TRAJECTORIES: usize = 128;
 
 /// Supported exact-oracle target outcomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +210,15 @@ pub struct OracleCohortView<'a> {
     pub last_stroke_days: &'a [i32],
     pub last_sepsis_days: &'a [i32],
     pub last_covid_days: &'a [i32],
-    pub last_inf_days: &'a [i32],
+    pub last_flu_days: &'a [i32],
+    pub last_pneum_days: &'a [i32],
+    /// Bit-packed recurrent event counts strictly at `<= t0`:
+    /// bits `0..8` = GI bleed (max 3), `8..16` = Flu (max 3),
+    /// `16..24` = COVID (max 2), `24..32` = Pneumonia (max 3).
+    pub prior_counts: &'a [u32],
+    /// Exact memoryless Hawkes trigger sum at `t0`:
+    /// `sum_{d in flu U covid, d <= t0} exp(-0.14 * (t0 - d))`.
+    pub hawkes_trigger_sum: &'a [f64],
 }
 
 impl<'a> OracleCohortView<'a> {
@@ -246,7 +254,10 @@ impl<'a> OracleCohortView<'a> {
             self.last_stroke_days.len(),
             self.last_sepsis_days.len(),
             self.last_covid_days.len(),
-            self.last_inf_days.len(),
+            self.last_flu_days.len(),
+            self.last_pneum_days.len(),
+            self.prior_counts.len(),
+            self.hawkes_trigger_sum.len(),
         ];
         if all.iter().any(|&l| l != n) {
             return Err(
@@ -260,6 +271,7 @@ impl<'a> OracleCohortView<'a> {
 /// Output arrays from `evaluate_risk_batch`.
 pub struct OracleRiskResult {
     pub true_risk: Vec<f64>,
+    pub true_risk_se: Vec<f64>,
     pub true_survival: Vec<f64>,
     pub true_competing_death_risk: Vec<f64>,
     pub true_annual_hazard: Vec<f64>,
@@ -320,7 +332,7 @@ struct ForwardState {
 #[allow(clippy::too_many_arguments)]
 fn integrate_trajectory(
     state: &ForwardState,
-    t0: i32,
+    win_start: i32,
     t_end_f: f64,
     cal_start: i32,
     birth_day: i32,
@@ -334,7 +346,7 @@ fn integrate_trajectory(
     initial_event_rate: f64,
     spec: &SimulationSpec,
 ) -> CompetingRiskSummary {
-    let eff_start_f = f64::from(t0).max(f64::from(cal_start));
+    let eff_start_f = f64::from(win_start).max(f64::from(cal_start));
     if t_end_f <= eff_start_f {
         return CompetingRiskSummary {
             true_risk: 0.0,
@@ -546,15 +558,18 @@ fn eval_one(
     outcome: OracleOutcome,
     horizon_days: f64,
     intervention: TreatmentIntervention,
-) -> Result<CompetingRiskSummary, String> {
+) -> Result<(CompetingRiskSummary, f64), String> {
     let flags = cohort.state_flags[idx];
     if (flags & FLAG_DEAD_AT_INDEX) != 0 {
-        return Ok(CompetingRiskSummary {
-            true_risk: 0.0,
-            true_survival: 0.0,
-            true_competing_death_risk: 0.0,
-            true_annual_hazard: 0.0,
-        });
+        return Ok((
+            CompetingRiskSummary {
+                true_risk: 0.0,
+                true_survival: 0.0,
+                true_competing_death_risk: 0.0,
+                true_annual_hazard: 0.0,
+            },
+            0.0,
+        ));
     }
 
     let person_id = cohort.person_ids[idx];
@@ -598,23 +613,37 @@ fn eval_one(
     let last_stroke_day = cohort.last_stroke_days[idx];
     let last_sepsis_day = cohort.last_sepsis_days[idx];
     let last_covid_day = cohort.last_covid_days[idx];
-    let last_inf_day = cohort.last_inf_days[idx];
+    let last_flu_day = cohort.last_flu_days[idx];
+    let last_pneum_day = cohort.last_pneum_days[idx];
+    let pc = cohort.prior_counts[idx];
+    let prior_gi_count = (pc & 0xFF) as usize;
+    let prior_flu_count = ((pc >> 8) & 0xFF) as usize;
+    let prior_covid_count = ((pc >> 16) & 0xFF) as usize;
+    let prior_pneum_count = ((pc >> 24) & 0xFF) as usize;
+    let hawkes_trigger_sum = cohort.hawkes_trigger_sum[idx].max(0.0);
 
     let init_nsaid = NsaidArm::from_i32(cohort.nsaid_arm[idx])?;
     let init_anticoag = AnticoagArm::from_i32(cohort.anticoag_arm[idx])?;
 
-    let t_end_f = (f64::from(t0) + horizon_days).min(f64::from(cal_end));
-    let t_end = (t_end_f.ceil() as i32).min(cal_end);
-    let eff_t0 = t0.max(cal_start);
+    // Strict half-open forward risk window `[win_start, t_end_f)` matching Layer-1 continuous time:
+    // History includes `<= t0`; forward horizon covers `(t0, min(t0 + horizon_days, cal_end)]`
+    // which in half-open day units is `[t0 + 1, min(t0 + 1 + horizon_days, cal_end + 1))`.
+    let cal_end_excl = cal_end.saturating_add(1);
+    let win_start = t0.saturating_add(1).max(cal_start);
+    let t_end_f = (f64::from(t0) + 1.0 + horizon_days).min(f64::from(cal_end_excl));
+    let t_end = (t_end_f.ceil() as i32).min(cal_end_excl);
+    let eff_t0 = win_start;
 
-    // Check if single-event target already occurred at <= t0 or NC is disabled in spec
+    // Check if single-event target already occurred at <= t0, GI 3-event lifetime cap was reached,
+    // or NC is disabled in spec.
     let target_blocked = match outcome {
         OracleOutcome::Ami => has_ami,
         OracleOutcome::Stroke => has_stroke,
+        OracleOutcome::GiBleed => prior_gi_count >= 3,
         OracleOutcome::NegativeControl(nc_idx) => {
             has_prior_nc || nc_idx >= spec.clinical.negative_control_count
         }
-        OracleOutcome::GiBleed | OracleOutcome::Death => false,
+        OracleOutcome::Death => false,
     };
 
     // Baseline death modifiers strictly known at <= t0
@@ -623,28 +652,28 @@ fn eval_one(
     if has_chf {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end,
+            end_day: cal_end_excl,
             log_hr: DEATH_SHIFT_CHF,
         });
     }
     if has_malig {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end,
+            end_day: cal_end_excl,
             log_hr: DEATH_SHIFT_MALIG,
         });
     }
     if has_dementia {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end,
+            end_day: cal_end_excl,
             log_hr: DEATH_SHIFT_DEMENTIA,
         });
     }
     if has_ckd {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end,
+            end_day: cal_end_excl,
             log_hr: DEATH_SHIFT_CKD,
         });
     }
@@ -656,10 +685,10 @@ fn eval_one(
         (last_gi_day, DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_GIBLEED),
     ] {
         if d != NO_DAY {
-            let exp_end = d.saturating_add(win).min(cal_end);
-            if exp_end > t0 {
+            let exp_end = d.saturating_add(win).min(cal_end_excl);
+            if exp_end > win_start {
                 base_death_mods.push(DeathModifier {
-                    start_day: d.min(t0),
+                    start_day: d.min(win_start),
                     end_day: exp_end,
                     log_hr: shift,
                 });
@@ -668,13 +697,14 @@ fn eval_one(
     }
 
     // Resolve initial (baseline) treatment arms under `intervention`
+    // (Controlled direct effect holding other medication classes at their natural/baseline process.)
     let (base_nsaid_arm, base_nsaid_win) = match intervention {
         TreatmentIntervention::Nsaid(a) => (
             a,
             if a == NsaidArm::None {
                 None
             } else {
-                Some((t0, cal_end + 1))
+                Some((t0, cal_end_excl))
             },
         ),
         _ => (
@@ -682,7 +712,7 @@ fn eval_one(
             if init_nsaid == NsaidArm::None {
                 None
             } else {
-                Some((t0, cal_end + 1))
+                Some((t0, cal_end_excl))
             },
         ),
     };
@@ -692,7 +722,7 @@ fn eval_one(
             if a == AnticoagArm::None {
                 None
             } else {
-                Some((t0, cal_end + 1))
+                Some((t0, cal_end_excl))
             },
         ),
         _ => (
@@ -700,26 +730,26 @@ fn eval_one(
             if init_anticoag == AnticoagArm::None {
                 None
             } else {
-                Some((t0, cal_end + 1))
+                Some((t0, cal_end_excl))
             },
         ),
     };
     let base_ppi_win = match intervention {
-        TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, cal_end + 1)),
+        TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, cal_end_excl)),
         TreatmentIntervention::Ppi(PpiArm::None) => None,
         _ => {
             if init_on_ppi {
-                Some((t0, cal_end + 1))
+                Some((t0, cal_end_excl))
             } else {
                 None
             }
         }
     };
 
-    // Exact instantaneous annual event hazard at t0 (zero MC noise)
+    // Exact instantaneous annual event hazard at `win_start` (zero MC noise)
     let age_t0 = year_bin_age(eff_t0, cal_start, birth_day);
     let age25_d = age_gate_day(birth_day, 25.0);
-    let initial_event_rate = if target_blocked || t0 >= cal_end {
+    let initial_event_rate = if target_blocked || win_start >= cal_end_excl {
         0.0
     } else {
         match outcome {
@@ -776,17 +806,20 @@ fn eval_one(
         }
     };
 
-    if horizon_days == 0.0 || t_end_f <= f64::from(eff_t0) {
-        return Ok(CompetingRiskSummary {
-            true_risk: 0.0,
-            true_survival: 1.0,
-            true_competing_death_risk: 0.0,
-            true_annual_hazard: initial_event_rate,
-        });
+    if horizon_days == 0.0 || t_end_f <= f64::from(win_start) {
+        return Ok((
+            CompetingRiskSummary {
+                true_risk: 0.0,
+                true_survival: 1.0,
+                true_competing_death_risk: 0.0,
+                true_annual_hazard: initial_event_rate,
+            },
+            0.0,
+        ));
     }
 
     // Precompute no-future-jump baseline summary ONCE (reused in O(1) whenever a trajectory has
-    // zero upstream state transitions in (t0, t_end]!)
+    // zero upstream state transitions in `(t0, t_end]`)
     let base_state = ForwardState {
         htn_day: if has_htn { Some(t0) } else { None },
         t2dm_day: if has_t2dm { Some(t0) } else { None },
@@ -802,7 +835,7 @@ fn eval_one(
     };
     let base_summary = integrate_trajectory(
         &base_state,
-        t0,
+        win_start,
         t_end_f,
         cal_start,
         birth_day,
@@ -817,9 +850,9 @@ fn eval_one(
         spec,
     );
 
-    // Rao-Blackwellized forward conditioning over strictly future upstream transitions in (t0, t_end]
-    // with exact Common Random Numbers (CRN) across counterfactual interventions!
-    let f_start = eff_t0.saturating_add(1).min(t_end);
+    // Rao-Blackwellized forward conditioning over strictly future upstream transitions in
+    // `[win_start, t_end)` with exact Common Random Numbers (CRN) across counterfactuals!
+    let f_start = win_start;
     let adult_f_start = f_start.max(age_gate_day(birth_day, 18.0));
     let age25_f_start = f_start.max(age25_d);
     let age55_f_start = f_start.max(age_gate_day(birth_day, 55.0));
@@ -829,6 +862,7 @@ fn eval_one(
     let covid_start = ymd_to_days(2020, 3, 1).max(f_start);
 
     let mut sum_risk = 0.0;
+    let mut sum_risk_sq = 0.0;
     let mut sum_surv = 0.0;
     let mut sum_death = 0.0;
     let seed_mix = spec.seed ^ (t0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -1322,8 +1356,9 @@ fn eval_one(
             }
         }
 
-        // Future GI Bleed -> acute death spike (when target is not GiBleed)
-        if outcome != OracleOutcome::GiBleed {
+        // Future GI Bleed -> acute death spike (respecting lifetime 3-bleed cap & refractory gap!)
+        let rem_gi = 3_usize.saturating_sub(prior_gi_count);
+        if outcome != OracleOutcome::GiBleed && rem_gi > 0 {
             let gi_start = if last_gi_day != NO_DAY {
                 f_start.max(last_gi_day.saturating_add(GI_BLEED_REFRACTORY_DAYS))
             } else {
@@ -1371,13 +1406,16 @@ fn eval_one(
                         ),
                     });
                 }
-                for bd in
-                    sample_piecewise_recurrent(&mut trng, &gi_ints, GI_BLEED_REFRACTORY_DAYS, 3)
-                {
+                for bd in sample_piecewise_recurrent(
+                    &mut trng,
+                    &gi_ints,
+                    GI_BLEED_REFRACTORY_DAYS,
+                    rem_gi,
+                ) {
                     changed = true;
                     death_mods.push(DeathModifier {
                         start_day: bd,
-                        end_day: bd.saturating_add(DEATH_SPIKE_GIBLEED_DAYS).min(cal_end),
+                        end_day: bd.saturating_add(DEATH_SPIKE_GIBLEED_DAYS).min(cal_end_excl),
                         log_hr: DEATH_SPIKE_GIBLEED,
                     });
                 }
@@ -1385,69 +1423,102 @@ fn eval_one(
         }
 
         // Future Flu / COVID -> Hawkes Pneumonia -> Sepsis acute death spikes
+        // (Carrying exact pre-index caps, refractory periods, and memoryless Hawkes trigger sum!)
+        let rem_flu = 3_usize.saturating_sub(prior_flu_count);
+        let flu_start = if last_flu_day != NO_DAY {
+            f_start.max(last_flu_day.saturating_add(120))
+        } else {
+            f_start
+        };
         let flu_rate = 0.045 * resp_mult * (0.30 * u[3]).exp();
-        let mut triggers =
-            sample_seasonal_recurrent(&mut trng, f_start, t_end, flu_rate, 0.65, 15.0, 120, 3);
-        if last_inf_day != NO_DAY && t0 - last_inf_day <= 30 {
-            triggers.push(last_inf_day);
-        }
-        if covid_start < t_end {
+        let mut triggers = if rem_flu > 0 && flu_start < t_end {
+            sample_seasonal_recurrent(&mut trng, flu_start, t_end, flu_rate, 0.65, 15.0, 120, rem_flu)
+        } else {
+            Vec::new()
+        };
+        let rem_covid = 2_usize.saturating_sub(prior_covid_count);
+        let eff_covid_start = if last_covid_day != NO_DAY {
+            covid_start.max(last_covid_day.saturating_add(180))
+        } else {
+            covid_start
+        };
+        if rem_covid > 0 && eff_covid_start < t_end {
             let covid_rate = 0.065 * resp_mult * (0.25 * u[3] + 0.15 * deprivation).exp();
-            for cd in
-                sample_seasonal_recurrent(&mut trng, covid_start, t_end, covid_rate, 0.40, 340.0, 180, 2)
-            {
+            for cd in sample_seasonal_recurrent(
+                &mut trng,
+                eff_covid_start,
+                t_end,
+                covid_rate,
+                0.40,
+                340.0,
+                180,
+                rem_covid,
+            ) {
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: cd,
-                    end_day: cd.saturating_add(DEATH_SPIKE_COVID_DAYS).min(cal_end),
+                    end_day: cd.saturating_add(DEATH_SPIKE_COVID_DAYS).min(cal_end_excl),
                     log_hr: DEATH_SPIKE_COVID,
                 });
                 triggers.push(cd);
             }
         }
         triggers.sort_unstable();
-        let p_cuts: Vec<i32> = copd_day.into_iter().collect();
-        let p_pts = build_breakpoints(f_start, t_end, cal_start, &p_cuts);
-        let mut p_base = Vec::with_capacity(p_pts.len());
-        for win in p_pts.windows(2) {
-            let s = win[0];
-            let e = win[1];
-            let age = year_bin_age(s, cal_start, birth_day);
-            p_base.push(HazardInterval {
-                start_day: s,
-                end_day: e,
-                annual_rate: pneumonia_base_daily_rate(
-                    u,
-                    age,
-                    copd_day.is_some_and(|x| s >= x),
-                    spec,
-                ),
-            });
-        }
-        let p_days = sample_hawkes_events_piecewise(
-            &mut trng,
-            f_start,
-            t_end,
-            &p_base,
-            &triggers,
-            copd_day,
-            pneumonia_alpha_daily(u, age_at_start, false),
-            pneumonia_alpha_daily(u, age_at_start, true),
-            0.14,
-            30,
-            3,
-        );
-        for pd in p_days {
-            let age_p = ((i64::from(pd) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR - 50.0) / 18.0;
-            let is_ip = trng.next_bernoulli(sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]));
-            if is_ip && trng.next_bernoulli(sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p)) {
-                let sd = (pd + 1 + (trng.next_uniform_open01() * 4.0) as i32).min(cal_end);
-                changed = true;
-                death_mods.push(DeathModifier {
-                    start_day: sd,
-                    end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(cal_end),
-                    log_hr: DEATH_SPIKE_SEPSIS,
+        let rem_pneum = 3_usize.saturating_sub(prior_pneum_count);
+        let pneum_start = if last_pneum_day != NO_DAY {
+            f_start.max(last_pneum_day.saturating_add(30))
+        } else {
+            f_start
+        };
+        if rem_pneum > 0 && pneum_start < t_end {
+            let p_cuts: Vec<i32> = copd_day.into_iter().collect();
+            let p_pts = build_breakpoints(pneum_start, t_end, cal_start, &p_cuts);
+            let mut p_base = Vec::with_capacity(p_pts.len());
+            for win in p_pts.windows(2) {
+                let s = win[0];
+                let e = win[1];
+                let age = year_bin_age(s, cal_start, birth_day);
+                p_base.push(HazardInterval {
+                    start_day: s,
+                    end_day: e,
+                    annual_rate: pneumonia_base_daily_rate(
+                        u,
+                        age,
+                        copd_day.is_some_and(|x| s >= x),
+                        spec,
+                    ),
                 });
+            }
+            let p_days = sample_hawkes_events_piecewise(
+                &mut trng,
+                pneum_start,
+                t_end,
+                &p_base,
+                &triggers,
+                hawkes_trigger_sum,
+                t0,
+                copd_day,
+                pneumonia_alpha_daily(u, age_at_start, false),
+                pneumonia_alpha_daily(u, age_at_start, true),
+                0.14,
+                30,
+                rem_pneum,
+            );
+            for pd in p_days {
+                let age_p =
+                    ((i64::from(pd) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR - 50.0) / 18.0;
+                let is_ip = trng.next_bernoulli(sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]));
+                if is_ip && trng.next_bernoulli(sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p)) {
+                    let sd = pd + 1 + (trng.next_uniform_open01() * 4.0) as i32;
+                    if sd <= cal_end {
+                        changed = true;
+                        death_mods.push(DeathModifier {
+                            start_day: sd,
+                            end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(cal_end_excl),
+                            log_hr: DEATH_SPIKE_SEPSIS,
+                        });
+                    }
+                }
             }
         }
 
@@ -1469,7 +1540,7 @@ fn eval_one(
             };
             integrate_trajectory(
                 &st,
-                t0,
+                win_start,
                 t_end_f,
                 cal_start,
                 birth_day,
@@ -1486,20 +1557,28 @@ fn eval_one(
         };
 
         sum_risk += traj_summary.true_risk;
+        sum_risk_sq += traj_summary.true_risk * traj_summary.true_risk;
         sum_surv += traj_summary.true_survival;
         sum_death += traj_summary.true_competing_death_risk;
     }
 
-    let inv_m = 1.0 / RB_TRAJECTORIES as f64;
-    Ok(CompetingRiskSummary {
-        true_risk: (sum_risk * inv_m).clamp(0.0, 1.0),
-        true_survival: (sum_surv * inv_m).clamp(0.0, 1.0),
-        true_competing_death_risk: (sum_death * inv_m).clamp(0.0, 1.0),
-        true_annual_hazard: initial_event_rate,
-    })
+    let m_f = RB_TRAJECTORIES as f64;
+    let inv_m = 1.0 / m_f;
+    let mean_risk = (sum_risk * inv_m).clamp(0.0, 1.0);
+    let var_num = (sum_risk_sq - m_f * mean_risk * mean_risk).max(0.0);
+    let se_risk = (var_num / (m_f * (m_f - 1.0))).sqrt();
+    Ok((
+        CompetingRiskSummary {
+            true_risk: mean_risk,
+            true_survival: (sum_surv * inv_m).clamp(0.0, 1.0),
+            true_competing_death_risk: (sum_death * inv_m).clamp(0.0, 1.0),
+            true_annual_hazard: initial_event_rate,
+        },
+        se_risk,
+    ))
 }
 
-/// Evaluate exact analytical oracle risk for every cohort entry in Rayon parallel.
+/// Evaluate Rao-Blackwellized forward-conditioned oracle risk for every cohort entry in parallel.
 pub fn evaluate_risk_batch(
     spec: &SimulationSpec,
     cohort: &OracleCohortView<'_>,
@@ -1524,7 +1603,7 @@ pub fn evaluate_risk_batch(
     let intervention = TreatmentIntervention::parse_for_context(intervention_name, outcome, peer)?;
     let n = cohort.len();
 
-    let rows: Result<Vec<CompetingRiskSummary>, String> = (0..n)
+    let rows: Result<Vec<(CompetingRiskSummary, f64)>, String> = (0..n)
         .into_par_iter()
         .map(|i| {
             eval_one(
@@ -1542,17 +1621,20 @@ pub fn evaluate_risk_batch(
     let rows = rows?;
 
     let mut true_risk = Vec::with_capacity(n);
+    let mut true_risk_se = Vec::with_capacity(n);
     let mut true_survival = Vec::with_capacity(n);
     let mut true_competing_death_risk = Vec::with_capacity(n);
     let mut true_annual_hazard = Vec::with_capacity(n);
-    for r in rows {
+    for (r, se) in rows {
         true_risk.push(r.true_risk);
+        true_risk_se.push(se);
         true_survival.push(r.true_survival);
         true_competing_death_risk.push(r.true_competing_death_risk);
         true_annual_hazard.push(r.true_annual_hazard);
     }
     Ok(OracleRiskResult {
         true_risk,
+        true_risk_se,
         true_survival,
         true_competing_death_risk,
         true_annual_hazard,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -161,6 +162,10 @@ def _validate_identifier(name: str, label: str) -> str:
     return name
 
 
+def _quote_identifier(name: str, label: str) -> str:
+    return f'"{_validate_identifier(name, label)}"'
+
+
 def _sql_path_literal(path: Path) -> str:
     escaped = str(path.resolve()).replace("'", "''")
     return f"'{escaped}'"
@@ -248,61 +253,94 @@ def load_parquet_into_duckdb(
     if coh_sch is not None and coh_sch.lower() == orc_sch.lower():
         raise SpecificationError("cohort_schema and oracle_schema must be distinct")
 
-    db_target: str
-    if str(db_path) == ":memory:":
-        db_target = ":memory:"
-    else:
-        resolved = Path(db_path)
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        if overwrite and resolved.exists():
-            resolved.unlink()
-            wal = resolved.with_suffix(resolved.suffix + ".wal")
-            if wal.exists():
-                wal.unlink()
-        db_target = str(resolved)
+    q_cdm = _quote_identifier(cdm_sch, "cdm_schema")
+    q_orc = _quote_identifier(orc_sch, "oracle_schema")
+    q_coh = None if coh_sch is None else _quote_identifier(coh_sch, "cohort_schema")
 
-    con = duckdb.connect(db_target)
-    try:
+    # Validate all required source Parquet files BEFORE creating or mutating any target DB file
+    cdm_dir = parquet_root / "cdm"
+    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+    tables = cdm_tables_for_version(cdm_ver)
+    for table in tables:
+        pq_file = cdm_dir / f"{table}.parquet"
+        if not pq_file.is_file():
+            raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+
+    def _populate(con: duckdb.DuckDBPyConnection) -> None:
         if cdm_sch.lower() != "main":
-            con.execute(f"CREATE SCHEMA IF NOT EXISTS {cdm_sch}")
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {q_cdm}")
 
         kind = "TABLE" if materialize else "VIEW"
-        cdm_dir = parquet_root / "cdm"
-        cdm_ver = detect_cdm_version_from_parquet(parquet_root)
-        for table in cdm_tables_for_version(cdm_ver):
+        for table in tables:
             pq_file = cdm_dir / f"{table}.parquet"
-            if not pq_file.is_file():
-                raise FileNotFoundError(f"Expected OMOP Parquet table not found: {pq_file}")
+            q_tbl = _quote_identifier(table, "table")
             con.execute(
-                f"CREATE OR REPLACE {kind} {cdm_sch}.{table} AS "
+                f"CREATE OR REPLACE {kind} {q_cdm}.{q_tbl} AS "
                 f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
             )
 
-        if coh_sch is not None and coh_sch.lower() != cdm_sch.lower():
-            con.execute(f"CREATE SCHEMA IF NOT EXISTS {coh_sch}")
+        if q_coh is not None and coh_sch is not None and coh_sch.lower() != cdm_sch.lower():
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {q_coh}")
             for res_tbl in ("cohort", "cohort_definition"):
                 pq_file = cdm_dir / f"{res_tbl}.parquet"
                 if pq_file.is_file():
+                    q_res = _quote_identifier(res_tbl, "table")
                     con.execute(
-                        f"CREATE OR REPLACE TABLE {coh_sch}.{res_tbl} AS "
+                        f"CREATE OR REPLACE TABLE {q_coh}.{q_res} AS "
                         f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
                     )
 
         oracle_dir = parquet_root / "oracle"
         if oracle_dir.is_dir():
-            con.execute(f"CREATE SCHEMA IF NOT EXISTS {orc_sch}")
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {q_orc}")
             for table in ORACLE_TABLES:
                 pq_file = oracle_dir / f"{table}.parquet"
                 if pq_file.is_file():
+                    q_tbl = _quote_identifier(table, "table")
                     con.execute(
-                        f"CREATE OR REPLACE {kind} {orc_sch}.{table} AS "
+                        f"CREATE OR REPLACE {kind} {q_orc}.{q_tbl} AS "
                         f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
                     )
+
+    if str(db_path) == ":memory:":
+        con = duckdb.connect(":memory:")
+        try:
+            _populate(con)
+        except Exception:
+            con.close()
+            raise
+        return con
+
+    resolved = Path(db_path)
+    if resolved.is_dir():
+        raise IsADirectoryError(f"DuckDB target path is a directory: {resolved}")
+    if not overwrite and resolved.exists():
+        raise FileExistsError(
+            f"DuckDB database already exists: {resolved}; pass overwrite=True to replace it."
+        )
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+
+    # Atomic sibling-file build + os.replace() so a failed load never corrupts an existing DB
+    tmp_db = resolved.parent / f".{resolved.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.duckdb"
+    tmp_wal = tmp_db.with_suffix(tmp_db.suffix + ".wal")
+    con = duckdb.connect(str(tmp_db))
+    try:
+        _populate(con)
+        con.close()
     except Exception:
         con.close()
+        for stray in (tmp_db, tmp_wal):
+            if stray.exists():
+                stray.unlink()
         raise
 
-    return con
+    if tmp_wal.exists():
+        tmp_wal.unlink()
+    os.replace(tmp_db, resolved)
+    stale_wal = resolved.with_suffix(resolved.suffix + ".wal")
+    if stale_wal.exists():
+        stale_wal.unlink()
+    return duckdb.connect(str(resolved))
 
 
 def load_parquet_into_postgresql(

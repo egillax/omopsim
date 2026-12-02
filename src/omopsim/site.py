@@ -31,11 +31,12 @@ class EtlQuirks:
         if self.truncate_lookback_days is not None:
             if (
                 isinstance(self.truncate_lookback_days, bool)
+                or not isinstance(self.truncate_lookback_days, int)
                 or self.truncate_lookback_days < 0
                 or self.truncate_lookback_days > _MAX_U32
             ):
                 raise SpecificationError(
-                    f"truncate_lookback_days must be in 0..={_MAX_U32}, "
+                    f"truncate_lookback_days must be an integer in 0..={_MAX_U32}, "
                     f"got {self.truncate_lookback_days!r}"
                 )
         if (
@@ -98,9 +99,10 @@ class SiteProfile:
                 f"Unknown observation_mode {self.observation_mode!r}; "
                 f"expected one of {sorted(_VALID_OBS_MODES)}"
             )
-        if not math.isfinite(self.median_obs_years) or self.median_obs_years <= 0.0:
+        if not math.isfinite(self.median_obs_years) or not 0.05 <= self.median_obs_years <= 200.0:
             raise SpecificationError(
-                f"SiteProfile.median_obs_years must be finite and > 0, got {self.median_obs_years}"
+                f"SiteProfile.median_obs_years must be finite and in [0.05, 200], "
+                f"got {self.median_obs_years}"
             )
         for field_name, val in (
             ("lab_value_completeness", self.lab_value_completeness),
@@ -119,16 +121,20 @@ class SiteProfile:
                 f"discharge_coding_lag_days must be finite and >= 0, "
                 f"got {self.discharge_coding_lag_days}"
             )
-        if not math.isfinite(self.ltfu_frailty_slope):
+        if (
+            not math.isfinite(self.ltfu_frailty_slope)
+            or not -15.0 <= self.ltfu_frailty_slope <= 15.0
+        ):
             raise SpecificationError(
-                f"ltfu_frailty_slope must be finite, got {self.ltfu_frailty_slope}"
+                f"ltfu_frailty_slope must be finite and in [-15, 15], got {self.ltfu_frailty_slope}"
             )
         if (
             not math.isfinite(self.baseline_hazard_multiplier)
             or self.baseline_hazard_multiplier <= 0.0
+            or self.baseline_hazard_multiplier > 100.0
         ):
             raise SpecificationError(
-                f"baseline_hazard_multiplier must be finite and > 0, "
+                f"baseline_hazard_multiplier must be finite and in (0, 100], "
                 f"got {self.baseline_hazard_multiplier}"
             )
 

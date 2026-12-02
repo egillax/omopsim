@@ -249,9 +249,38 @@ class OracleHandle:
                         MAX(CASE WHEN d.condition_concept_id = 37311061
                                  THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
                                  ELSE NULL END) AS last_covid_day,
-                        MAX(CASE WHEN d.condition_concept_id IN (4266367, 37311061)
+                        MAX(CASE WHEN d.condition_concept_id = 4266367
                                  THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_inf_day
+                                 ELSE NULL END) AS last_flu_day,
+                        MAX(CASE WHEN d.condition_concept_id = 255848
+                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
+                                 ELSE NULL END) AS last_pneum_day,
+                        LEAST(
+                            SUM(CASE WHEN d.condition_concept_id = 192671 THEN 1 ELSE 0 END),
+                            255
+                        )::INTEGER AS prior_gi_count,
+                        LEAST(
+                            SUM(CASE WHEN d.condition_concept_id = 4266367 THEN 1 ELSE 0 END),
+                            255
+                        )::INTEGER AS prior_flu_count,
+                        LEAST(
+                            SUM(CASE WHEN d.condition_concept_id = 37311061 THEN 1 ELSE 0 END),
+                            255
+                        )::INTEGER AS prior_covid_count,
+                        LEAST(
+                            SUM(CASE WHEN d.condition_concept_id = 255848 THEN 1 ELSE 0 END),
+                            255
+                        )::INTEGER AS prior_pneum_count,
+                        SUM(CASE
+                            WHEN d.condition_concept_id IN (4266367, 37311061)
+                            THEN EXP(
+                                -0.14 * CAST(
+                                    DATE_DIFF('day', d.true_onset_date, c.cohort_start_date)
+                                    AS DOUBLE
+                                )
+                            )
+                            ELSE 0.0
+                        END)::DOUBLE AS hawkes_trigger_sum
                     FROM _cohort_in c
                     LEFT JOIN read_parquet({d_path}) d
                       ON d.person_id = c.person_id
@@ -335,7 +364,15 @@ class OracleHandle:
                     COALESCE(cf.last_stroke_day, {_NO_DAY})::INTEGER AS last_stroke_day,
                     COALESCE(cf.last_sepsis_day, {_NO_DAY})::INTEGER AS last_sepsis_day,
                     COALESCE(cf.last_covid_day, {_NO_DAY})::INTEGER AS last_covid_day,
-                    COALESCE(cf.last_inf_day, {_NO_DAY})::INTEGER AS last_inf_day
+                    COALESCE(cf.last_flu_day, {_NO_DAY})::INTEGER AS last_flu_day,
+                    COALESCE(cf.last_pneum_day, {_NO_DAY})::INTEGER AS last_pneum_day,
+                    (
+                        (COALESCE(cf.prior_gi_count, 0) & 255)
+                        | ((COALESCE(cf.prior_flu_count, 0) & 255) * 256)
+                        | ((COALESCE(cf.prior_covid_count, 0) & 255) * 65536)
+                        | ((COALESCE(cf.prior_pneum_count, 0) & 255) * 16777216)
+                    )::UINTEGER AS prior_counts,
+                    COALESCE(cf.hawkes_trigger_sum, 0.0)::DOUBLE AS hawkes_trigger_sum
                 FROM _cohort_in c
                 JOIN read_parquet({p_path}) p ON p.person_id = c.person_id
                 LEFT JOIN cond_at_idx cf ON cf.row_idx = c.row_idx
@@ -391,8 +428,17 @@ class OracleHandle:
             "last_covid_days": np.ascontiguousarray(
                 joined["last_covid_day"].to_numpy(), dtype=np.int32
             ),
-            "last_inf_days": np.ascontiguousarray(
-                joined["last_inf_day"].to_numpy(), dtype=np.int32
+            "last_flu_days": np.ascontiguousarray(
+                joined["last_flu_day"].to_numpy(), dtype=np.int32
+            ),
+            "last_pneum_days": np.ascontiguousarray(
+                joined["last_pneum_day"].to_numpy(), dtype=np.int32
+            ),
+            "prior_counts": np.ascontiguousarray(
+                joined["prior_counts"].to_numpy(), dtype=np.uint32
+            ),
+            "hawkes_trigger_sum": np.ascontiguousarray(
+                joined["hawkes_trigger_sum"].to_numpy(), dtype=np.float64
             ),
         }
         return joined, arrays
@@ -407,6 +453,7 @@ class OracleHandle:
         *,
         peer_intervention: str | None = None,
     ) -> tuple[
+        NDArray[np.float64],
         NDArray[np.float64],
         NDArray[np.float64],
         NDArray[np.float64],
@@ -439,7 +486,10 @@ class OracleHandle:
             arr["last_stroke_days"],
             arr["last_sepsis_days"],
             arr["last_covid_days"],
-            arr["last_inf_days"],
+            arr["last_flu_days"],
+            arr["last_pneum_days"],
+            arr["prior_counts"],
+            arr["hawkes_trigger_sum"],
             peer_intervention,
         )
 
@@ -451,13 +501,21 @@ class OracleHandle:
         horizon_days: float = 365.0,
         intervention: str = "observed",
     ) -> pa.Table:
-        """Compute exact analytical cause-specific risk and survival for every cohort row.
+        """Compute Rao-Blackwellized forward-conditioned risk and survival for every cohort row.
+
+        Integrates competing-risk hazards with 16-point adaptive Gauss-Legendre quadrature
+        conditioned strictly on history ``<= cohort_start_date`` and averaged across 128
+        Rao-Blackwellized forward trajectories (with exact Monte Carlo standard error
+        reported in ``true_risk_se``). Counterfactual interventions hold other medication
+        classes at their natural/baseline process (controlled direct effect).
 
         Args:
             cohort: Table or dict with ``(person_id | subject_id, cohort_start_date | index_date)``.
             outcome: Target outcome (``"gi_bleed"``, ``"stroke"``, ``"ami"``, ``"death"``,
                 ``"negative_control:<0..24>"``, or a standard concept ID string).
-            horizon_days: Prediction horizon in days (default ``365.0``).
+            horizon_days: Prediction horizon in days (default ``365.0``), covering the
+                forward window
+                ``(cohort_start_date, min(cohort_start_date + horizon_days, cal_end)]``.
             intervention: ``"observed"`` (factual history at index) or a sustained
                 counterfactual intervention (``"celecoxib"``, ``"non_selective_nsaid"``,
                 ``"no_nsaid"``, ``"doac"``, ``"warfarin"``, ``"no_anticoag"``,
@@ -465,12 +523,13 @@ class OracleHandle:
 
         Returns:
             PyArrow table with ``person_id``, ``cohort_start_date``, ``true_risk``,
-            ``true_survival``, ``true_competing_death_risk``, and ``true_annual_hazard``.
+            ``true_risk_se``, ``true_survival``, ``true_competing_death_risk``,
+            and ``true_annual_hazard``.
         """
         joined, arr = self._prepare_cohort_features(cohort, outcome)
         spec_json = self.spec_json()
         try:
-            risk, surv, death_risk, rate = self._call_native_risk(
+            risk, risk_se, surv, death_risk, rate = self._call_native_risk(
                 spec_json, outcome, horizon_days, intervention, arr
             )
         except ValueError as exc:
@@ -481,6 +540,7 @@ class OracleHandle:
                 "person_id": joined["person_id"],
                 "cohort_start_date": joined["cohort_start_date"],
                 "true_risk": pa.array(risk, type=pa.float64()),
+                "true_risk_se": pa.array(risk_se, type=pa.float64()),
                 "true_survival": pa.array(surv, type=pa.float64()),
                 "true_competing_death_risk": pa.array(death_risk, type=pa.float64()),
                 "true_annual_hazard": pa.array(rate, type=pa.float64()),
@@ -508,7 +568,7 @@ class OracleHandle:
                 hr = float("nan")
             else:
                 hr = float(_native_mod().oracle_structural_hr(spec_json, outcome, treat_1, treat_0))
-            r1, s1, _, _ = self._call_native_risk(
+            r1, _, s1, _, _ = self._call_native_risk(
                 spec_json,
                 outcome,
                 horizon_days,
@@ -516,7 +576,7 @@ class OracleHandle:
                 arr,
                 peer_intervention=treat_0,
             )
-            r0, s0, _, _ = self._call_native_risk(
+            r0, _, s0, _, _ = self._call_native_risk(
                 spec_json,
                 outcome,
                 horizon_days,
