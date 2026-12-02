@@ -172,16 +172,25 @@ def main() -> None:
                         SELECT person_id, MIN(condition_start_date) AS idx
                         FROM condition_occurrence WHERE condition_concept_id = 37311061
                         GROUP BY person_id
+                    ),
+                    elig AS (
+                        SELECT t.person_id, t.idx FROM t
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM condition_occurrence p
+                            WHERE p.person_id = t.person_id
+                              AND p.condition_concept_id = 255848
+                              AND p.condition_start_date <= t.idx
+                        )
                     )
                     SELECT COUNT(*) AS n_t,
                            COUNT(*) FILTER (WHERE EXISTS (
                                SELECT 1 FROM condition_occurrence o
-                               WHERE o.person_id = t.person_id
+                               WHERE o.person_id = elig.person_id
                                  AND o.condition_concept_id = 255848
-                                 AND o.condition_start_date >= t.idx
-                                 AND o.condition_start_date <= t.idx + INTERVAL 30 DAY
+                                 AND o.condition_start_date > elig.idx
+                                 AND o.condition_start_date <= elig.idx + INTERVAL 30 DAY
                            )) AS n_o
-                    FROM t
+                    FROM elig
                 """,
                 "Elderly (65+) -> Dementia (5y)": """
                     WITH t AS (

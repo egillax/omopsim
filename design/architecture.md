@@ -22,7 +22,7 @@
 
 ### ADR-002: Rust-from-Day-One Core Engine (Mirroring `prognos`)
 - **Decision:** Implement the simulation, RNG, inline era builder, forward-conditioned oracle hazard kernels, and Parquet streaming writer in Rust (`rust/`, PyO3 0.30 with `abi3-py311`, `parquet 55`, `rayon`, `maturin`). Keep Python strictly for declarative configuration specs, presets, DuckDB-backed Athena vocabulary compilation (`vocab/_athena.py`), DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
-- **Rationale:** Reuses the proven `prognos` build/packaging toolchain, hits the 1M-patient `<30s` / `<2 GB RSS` target without a rewrite, and guarantees **single-source-of-truth hazard math** between event generation and oracle evaluation.
+- **Rationale:** Reuses the proven `prognos` build/packaging toolchain, hits the 1M-patient `~30–40s` / `<2 GB` streaming RSS target without a rewrite, and guarantees **single-source-of-truth hazard math** between event generation and oracle evaluation.
 
 ### ADR-003: Unified General-Population Database + Optional Pathway Overrides
 - **Decision:** Generate a single coherent general-population database (`gp`, `claims`, `ehr`, or `linked`) in which all major chronic/acute clinical pathways coexist inside the same patients via a shared 5-factor multimorbidity copula and Zipf background code cloud. Downstream prediction/causal tasks are selected by standard OHDSI cohort definitions (Circe JSON / SQL). Support optional pathway overrides (prevalence, `true_log_hr`, `confounding_strength`) for small CI fixtures or causal stress tests.

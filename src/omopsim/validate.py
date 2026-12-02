@@ -464,8 +464,13 @@ def validate_duckdb(
                )
                OR (
                    t.{edt_col} IS NOT NULL
+                   AND v.visit_start_datetime IS NOT NULL
                    AND v.visit_end_datetime IS NOT NULL
-                   AND t.{edt_col} > v.visit_end_datetime
+                   AND (
+                       t.{edt_col} < v.visit_start_datetime
+                       OR t.{edt_col} > v.visit_end_datetime
+                       OR (t.{sdt_col} IS NOT NULL AND t.{edt_col} < t.{sdt_col})
+                   )
                )
             """,
         )

@@ -253,6 +253,20 @@ def load_parquet_into_postgresql(
             pq_file = oracle_dir / f"{table}.parquet"
             if not pq_file.is_file():
                 raise FileNotFoundError(f"Expected oracle Parquet table not found: {pq_file}")
+        cdm_src_path = cdm_dir / "cdm_source.parquet"
+        if cdm_src_path.is_file():
+            orc_meta = pq.read_table(
+                oracle_dir / "oracle_metadata.parquet", columns=["spec_sha256"]
+            )
+            cdm_src = pq.read_table(cdm_src_path, columns=["source_description"])
+            shas = orc_meta.column("spec_sha256").to_pylist()
+            descs = cdm_src.column("source_description").to_pylist()
+            if shas and descs and isinstance(descs[0], str) and "sha256=" in descs[0]:
+                if f"sha256={shas[0]}" not in descs[0]:
+                    raise SpecificationError(
+                        f"Mismatched cdm/ and oracle/ directories under {parquet_root}: "
+                        f"oracle sha256={shas[0]} does not match cdm_source.source_description"
+                    )
 
     con = driver.connect(url)
     try:

@@ -352,16 +352,20 @@ class Simulation:
                         elif (orc_dst / "oracle_metadata.parquet").is_file():
                             orc_bak = target_dir / f".oracle_bak_{stage_dir.name}"
                             orc_dst.rename(orc_bak)
-                    except Exception:
-                        # Roll back both oracle/ and cdm/ cleanly on any failure
+                    except BaseException:
+                        # Roll back both oracle/ and cdm/ cleanly on any failure or interrupt
                         if orc_bak is not None and orc_bak.exists():
                             if orc_dst.exists():
                                 shutil.rmtree(orc_dst, ignore_errors=True)
                             orc_bak.rename(orc_dst)
+                        elif oracle and orc_dst.exists():
+                            shutil.rmtree(orc_dst, ignore_errors=True)
                         if cdm_bak is not None and cdm_bak.exists():
                             if cdm_dst.exists():
                                 shutil.rmtree(cdm_dst, ignore_errors=True)
                             cdm_bak.rename(cdm_dst)
+                        elif cdm_dst.exists():
+                            shutil.rmtree(cdm_dst, ignore_errors=True)
                         raise
                     if cdm_bak is not None and cdm_bak.exists():
                         shutil.rmtree(cdm_bak)

@@ -314,10 +314,6 @@ struct PendingLab {
     day: i32,
     time_of_day_sec: i32,
     visit_local_idx: usize,
-    is_acute_ip: bool,
-    has_gibleed_acute: bool,
-    has_ami_acute: bool,
-    has_inf_acute: bool,
 }
 
 /// Check whether `day` falls inside any observation period, returning its `(start, end)`.
@@ -577,11 +573,12 @@ fn det_standard_normal(seed: u64, person_id: i64, tag: u64, day: i32) -> f64 {
 ///
 /// Pre-generates exact stationary continuous-time OU trajectories on a fixed 30-day biological
 /// knot grid using strictly the biological RNG stream (`bio_lab_rng`) independent of any site's
-/// visit or lab-ordering schedule, then evaluates arbitrary observation days via the exact
-/// stationary OU Brownian bridge. Consequently, projecting the same latent patient through `gp`,
+/// visit or lab-ordering schedule, then evaluates in-between days via conditionally independent
+/// stationary OU Brownian bridges. Consequently, projecting the same latent patient through `gp`,
 /// `claims`, `ehr`, and `linked` yields the **exact same underlying biological biomarker value**
-/// on any shared `(person_id, lab_concept_id, day)`, while preserving continuous-time OU
-/// autocorrelation `Cov(R(t), R(s)) = sd_stat^2 * exp(-theta * |t - s|)`.
+/// on any shared `(person_id, lab_concept_id, day)` (including acute inflammatory/cardiac/anemia
+/// shifts driven purely by latent clinical state at `day`), with exact stationary OU marginals
+/// and cross-knot covariance `sd_stat^2 * exp(-theta * |t - s|)`.
 struct BioOuField {
     seed: u64,
     person_id: i64,
@@ -716,7 +713,6 @@ impl BioOuField {
         lab: LabMeta,
         latent: &LatentPerson,
         day: i32,
-        is_acute_ip: bool,
         has_htn: bool,
         has_t2dm: bool,
         has_ckd: bool,
@@ -731,19 +727,20 @@ impl BioOuField {
         let age = ((i64::from(day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
         let female = latent.gender_concept_id == GENDER_FEMALE;
 
-        // Acute positive-skewed inflammatory/cardiac biomarkers (site-invariant per day)
+        // Acute positive-skewed inflammatory/cardiac biomarkers (site-invariant per day,
+        // driven purely by latent clinical onset state rather than encounter ordering flags)
         if lab.concept_id == LAB_CRP.concept_id {
             let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
             let base = 1.5
                 + 1.2 * latent.u[3].max(0.0)
-                + if has_inf && is_acute_ip { 68.0 } else { 0.0 };
+                + if has_inf { 68.0 } else { 0.0 };
             let raw = (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0);
             return (raw * 100.0).round() / 100.0;
         }
         if lab.concept_id == LAB_TROPONIN.concept_id {
             // High-sensitivity Troponin I in ng/L (LOINC 89579-7; normal 0-19 ng/L; AMI 180-3500 ng/L)
             let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
-            let raw = if has_ami && is_acute_ip {
+            let raw = if has_ami {
                 450.0 + 380.0 * z.abs()
             } else {
                 5.0 + 4.5 * z.abs()
@@ -794,7 +791,7 @@ impl BioOuField {
             3000963 => {
                 let mu = (if female { 13.3 } else { 14.8 })
                     - 0.45 * latent.u[4]
-                    - if has_gibleed && is_acute_ip { 3.8 } else { 0.0 };
+                    - if has_gibleed { 3.8 } else { 0.0 };
                 mu + resid
             }
             _ => 0.5 * (lab.range_low + lab.range_high) + resid,
@@ -1177,20 +1174,12 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: true,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: true,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
                 procedures.push(ProcedureRec {
                     concept_id: PROC_ENDOSCOPY,
@@ -1207,20 +1196,12 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: false,
-                    has_ami_acute: true,
-                    has_inf_acute: false,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: false,
-                    has_ami_acute: true,
-                    has_inf_acute: false,
                 });
                 procedures.push(ProcedureRec {
                     concept_id: PROC_ECG,
@@ -1247,20 +1228,12 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: true,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: is_ip_or_er,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: true,
                 });
             }
             _ => {}
@@ -1414,10 +1387,6 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
             }
             if has_t2dm || rng.next_bernoulli(0.35) {
@@ -1426,10 +1395,6 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
             }
             if has_ckd || has_htn || has_t2dm || rng.next_bernoulli(0.45) {
@@ -1438,20 +1403,12 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
             }
             if rng.next_bernoulli(0.50) {
@@ -1460,20 +1417,12 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_HGB,
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
-                    is_acute_ip: false,
-                    has_gibleed_acute: false,
-                    has_ami_acute: false,
-                    has_inf_acute: false,
                 });
             }
 
@@ -1594,10 +1543,6 @@ pub fn project_to_omop(
                         day: cur,
                         time_of_day_sec: t_sec,
                         visit_local_idx: v_idx,
-                        is_acute_ip: is_er,
-                        has_gibleed_acute: false,
-                        has_ami_acute: false,
-                        has_inf_acute: false,
                     });
                 }
                 n_mnar += 1;
@@ -1705,18 +1650,30 @@ pub fn project_to_omop(
             on_ing_at(DRUG_EMPAGLIFLOZIN.1, pl.day) || on_ing_at(DRUG_GLIPIZIDE.1, pl.day);
         let on_statin = on_ing_at(DRUG_ATORVASTATIN.1, pl.day);
 
-        // Evaluate site-invariant biological OU physiology, then apply site completeness lens
+        // Evaluate site-invariant biological OU physiology from latent clinical state at `pl.day`
+        let acute_gibleed = latent
+            .conditions
+            .iter()
+            .any(|c| c.concept_id == COND_GIBLEED && c.onset_day <= pl.day && pl.day - c.onset_day <= 3);
+        let acute_ami = latent
+            .conditions
+            .iter()
+            .any(|c| c.concept_id == COND_AMI && c.onset_day <= pl.day && pl.day - c.onset_day <= 3);
+        let acute_inf = latent.conditions.iter().any(|c| {
+            matches!(c.concept_id, COND_PNEUMONIA | COND_SEPSIS)
+                && c.onset_day <= pl.day
+                && pl.day - c.onset_day <= 7
+        });
         let bio_val = ou_field.sample(
             pl.lab,
             &latent,
             pl.day,
-            pl.is_acute_ip,
             has_htn,
             has_t2dm,
             has_ckd,
-            pl.has_gibleed_acute,
-            pl.has_ami_acute,
-            pl.has_inf_acute,
+            acute_gibleed,
+            acute_ami,
+            acute_inf,
             on_bp,
             on_met,
             on_dm2,

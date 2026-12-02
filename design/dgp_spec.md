@@ -118,7 +118,7 @@ The oracle lives strictly in `oracle/` (Parquet) or the `oracle` schema (DuckDB/
 
 - **`oracle_person`**: `person_id`, `gender_concept_id`, `true_birth_date`, `true_death_date`, `u1..u5`, `u_unobs`, `deprivation`, `care_seeking`, `adherence_pdc`, `provider_id`, `provider_iv`, `provider_iv_anticoag`, `provider_iv_dm`.
 - **`oracle_disease_onset`**: `person_id`, `pathway`, `condition_concept_id`, `true_onset_date`, `first_observed_date` (nullable if missed by $\mathcal{O}_s$).
-- **`oracle_treatment`**: `person_id`, `pathway`, `drug_concept_id`, `ingredient_concept_id`, `index_date`, `stop_day`, `true_propensity` (nullable for background drugs), `true_log_hr`.
+- **`oracle_treatment`**: `person_id`, `pathway`, `drug_concept_id`, `ingredient_concept_id`, `index_date`, `stop_date`, `true_propensity` (nullable for background drugs), `true_log_hr`.
 - **`oracle_metadata`**: `spec_json`, `spec_sha256`, `seed`, `omopsim_version`, `vocab_tier`.
 
 ### On-Demand Forward-Conditioned Evaluation (`oracle.predict_risk(...)`, `oracle.counterfactuals(...)`, `oracle.true_hr(...)`)

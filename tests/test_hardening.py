@@ -811,6 +811,17 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
             "events_within_linked_visit",
         ),
         (
+            "out_of_visit_procedure_end_datetime",
+            "UPDATE procedure_occurrence "
+            "SET procedure_end_datetime = CAST(procedure_date AS TIMESTAMP) "
+            "WHERE procedure_occurrence_id = ("
+            "  SELECT MIN(p.procedure_occurrence_id) FROM procedure_occurrence p "
+            "  JOIN visit_occurrence v ON v.visit_occurrence_id = p.visit_occurrence_id "
+            "  WHERE v.visit_concept_id = 9202"
+            ")",
+            "events_within_linked_visit",
+        ),
+        (
             "bad_numeric_measurement",
             "UPDATE measurement SET unit_concept_id = NULL "
             "WHERE measurement_id = (SELECT MIN(measurement_id) FROM measurement "
@@ -847,12 +858,12 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
         population=pop_cross, clinical=clin_cross, site=osim.SiteProfile.preset("ehr"), seed=314
     ).generate(ehr_dir, oracle=True).close()
 
-    # Exact site-invariant biological BMI on every shared (person_id, day) between GP and EHR
+    # Exact site-invariant biological values across ALL 10 labs on every shared (person, lab, day)
     con_cmp = duckdb.connect(":memory:")
     try:
         m_gp = str((gp_dir / "cdm" / "measurement.parquet").resolve()).replace("'", "''")
         m_ehr = str((ehr_dir / "cdm" / "measurement.parquet").resolve()).replace("'", "''")
-        bmi_cmp = con_cmp.execute(
+        lab_cmp = con_cmp.execute(
             f"""
             SELECT COUNT(*) AS n_shared,
                    COUNT(*) FILTER (WHERE ABS(g.value_as_number - e.value_as_number) > 1e-9)
@@ -862,12 +873,11 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
               ON e.person_id = g.person_id
              AND e.measurement_concept_id = g.measurement_concept_id
              AND e.measurement_date = g.measurement_date
-            WHERE g.measurement_concept_id = 3038553
-              AND g.value_as_number IS NOT NULL
+            WHERE g.value_as_number IS NOT NULL
               AND e.value_as_number IS NOT NULL
             """
         ).fetchone()
-        assert bmi_cmp is not None and bmi_cmp[0] > 0 and bmi_cmp[1] == 0
+        assert lab_cmp is not None and lab_cmp[0] > 0 and lab_cmp[1] == 0
     finally:
         con_cmp.close()
 
@@ -899,10 +909,12 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
     )
     assert r_now > r_old
 
-    # OracleHandle.open detects mismatched cdm/ vs oracle/ directories
+    # Both OracleHandle.open and load_parquet_into_duckdb reject mismatched cdm/ vs oracle/
     mixed = tmp_path / "mixed_root"
     mixed.mkdir()
     (mixed / "cdm").symlink_to(gp_dir / "cdm")
     (mixed / "oracle").symlink_to(ehr_dir / "oracle")
     with pytest.raises(osim.SpecificationError):
         osim.OracleHandle.open(mixed)
+    with pytest.raises(osim.SpecificationError):
+        load_parquet_into_duckdb(mixed, ":memory:")
