@@ -107,16 +107,23 @@ omopsimCdm <- function(x, writeSchema = NULL, cdmName = NULL, ...) {
 #'
 #' @param x An `omopsim_dataset`, Parquet root directory, or `.duckdb` file path.
 #' @return Named list of data.frames (`oracle_metadata`, `oracle_person`,
-#'   `oracle_disease_onset`, `oracle_treatment`).
+#'   `oracle_disease_onset`, `oracle_treatment`, and `oracle_coded_event` when present).
 #' @export
 omopsimOracleTables <- function(x) {
+  orcTbls <- c(
+    "oracle_metadata",
+    "oracle_person",
+    "oracle_disease_onset",
+    "oracle_treatment",
+    "oracle_coded_event"
+  )
   if (inherits(x, "omopsim_dataset")) {
     pqOrc <- file.path(x$parquet_dir, "oracle")
     if (dir.exists(pqOrc)) {
       con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
       on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
       out <- list()
-      for (tbl in c("oracle_metadata", "oracle_person", "oracle_disease_onset", "oracle_treatment")) {
+      for (tbl in orcTbls) {
         f <- file.path(pqOrc, paste0(tbl, ".parquet"))
         if (file.exists(f)) {
           out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM read_parquet(%s)", .sql_quote_path(f)))
@@ -135,7 +142,7 @@ omopsimOracleTables <- function(x) {
     con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
     on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     out <- list()
-    for (tbl in c("oracle_metadata", "oracle_person", "oracle_disease_onset", "oracle_treatment")) {
+    for (tbl in orcTbls) {
       f <- file.path(orcDir, paste0(tbl, ".parquet"))
       if (file.exists(f)) {
         out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM read_parquet(%s)", .sql_quote_path(f)))
@@ -146,8 +153,12 @@ omopsimOracleTables <- function(x) {
   if (is.character(x) && length(x) == 1L && file.exists(x)) {
     con <- DBI::dbConnect(duckdb::duckdb(), dbdir = x, read_only = TRUE)
     on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+    existing <- DBI::dbGetQuery(
+      con,
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'oracle'"
+    )$table_name
     out <- list()
-    for (tbl in c("oracle_metadata", "oracle_person", "oracle_disease_onset", "oracle_treatment")) {
+    for (tbl in intersect(orcTbls, existing)) {
       out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM oracle.%s", tbl))
     }
     return(out)

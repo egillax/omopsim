@@ -46,6 +46,8 @@ _SQLITE_ORACLE_INDEX_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("idx_oracle_person_pid", "oracle_person", ("person_id",)),
     ("idx_oracle_disease_pid", "oracle_disease_onset", ("person_id",)),
     ("idx_oracle_treatment_pid", "oracle_treatment", ("person_id",)),
+    ("idx_oracle_coded_cid", "oracle_coded_event", ("condition_occurrence_id",)),
+    ("idx_oracle_coded_pid", "oracle_coded_event", ("person_id", "target_anchor_concept_id")),
 )
 
 # Exact Achilles 1.7.2 lowercase results tables (SQLite types)

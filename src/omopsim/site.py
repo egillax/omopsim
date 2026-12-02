@@ -74,6 +74,103 @@ class EtlQuirks:
 
 
 @dataclass(frozen=True, slots=True)
+class MisclassificationProfile:
+    """Strictly causal Layer-2 phenotype coding noise & misclassification lens.
+
+    Controls outpatient/ER rule-out false positives, reverse miscoding of acute events
+    into non-negative-control mimic codes, and ascertainment scaling while leaving
+    Layer-1 biological truth (``bio_spec_sha256``), visits, observation periods, drugs,
+    and labs invariant.
+
+    Attributes:
+        enabled: Master toggle (default ``False`` so baseline sites are unaffected).
+        rule_out_fp_per_visit_prob: Per-visit probability of emitting an outpatient/ER
+            rule-out / diagnostic-workup false-positive condition code.
+        reverse_miscode_prob: Probability a true acute event (GI bleed, AMI, stroke,
+            pneumonia) is miscoded as a non-NC mimic code (Layer-2 false negative).
+        ascertainment_scale: Positive multiplier on condition ascertainment probability
+            in ``[0.05, 2.0]`` (default ``1.0``).
+    """
+
+    enabled: bool = False
+    rule_out_fp_per_visit_prob: float = 0.0
+    reverse_miscode_prob: float = 0.0
+    ascertainment_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.rule_out_fp_per_visit_prob)
+            or not 0.0 <= self.rule_out_fp_per_visit_prob <= 1.0
+        ):
+            raise SpecificationError(
+                f"rule_out_fp_per_visit_prob must be finite and in [0, 1], "
+                f"got {self.rule_out_fp_per_visit_prob}"
+            )
+        if (
+            not math.isfinite(self.reverse_miscode_prob)
+            or not 0.0 <= self.reverse_miscode_prob <= 1.0
+        ):
+            raise SpecificationError(
+                f"reverse_miscode_prob must be finite and in [0, 1], "
+                f"got {self.reverse_miscode_prob}"
+            )
+        if (
+            not math.isfinite(self.ascertainment_scale)
+            or not 0.05 <= self.ascertainment_scale <= 2.0
+        ):
+            raise SpecificationError(
+                f"ascertainment_scale must be finite and in [0.05, 2.0], "
+                f"got {self.ascertainment_scale}"
+            )
+
+    @classmethod
+    def none(cls) -> MisclassificationProfile:
+        """Return a disabled misclassification profile (zero coding noise)."""
+        return cls()
+
+    @classmethod
+    def realistic(cls, site: SitePresetName = "claims") -> MisclassificationProfile:
+        """Return a realistic site-calibrated phenotype misclassification profile."""
+        presets: dict[str, tuple[float, float, float]] = {
+            "claims": (0.045, 0.14, 0.92),
+            "ehr": (0.035, 0.10, 0.95),
+            "gp": (0.025, 0.18, 0.88),
+            "linked": (0.015, 0.05, 0.98),
+        }
+        if site not in presets:
+            raise SpecificationError(
+                f"Unknown site preset {site!r} for MisclassificationProfile.realistic(); "
+                f"expected one of {sorted(presets)}"
+            )
+        fp, rev, asc = presets[site]
+        return cls(
+            enabled=True,
+            rule_out_fp_per_visit_prob=fp,
+            reverse_miscode_prob=rev,
+            ascertainment_scale=asc,
+        )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> MisclassificationProfile:
+        """Reconstruct a validated ``MisclassificationProfile`` from a spec or config dict."""
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            rule_out_fp_per_visit_prob=float(data.get("rule_out_fp_per_visit_prob", 0.0)),
+            reverse_miscode_prob=float(data.get("reverse_miscode_prob", 0.0)),
+            ascertainment_scale=float(data.get("ascertainment_scale", 1.0)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to the canonical Rust ``MisclassificationSpec`` dictionary."""
+        return {
+            "enabled": self.enabled,
+            "rule_out_fp_per_visit_prob": float(self.rule_out_fp_per_visit_prob),
+            "reverse_miscode_prob": float(self.reverse_miscode_prob),
+            "ascertainment_scale": float(self.ascertainment_scale),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SiteProfile:
     """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4/v5.5.
 
@@ -89,6 +186,7 @@ class SiteProfile:
         ltfu_frailty_slope: MNAR loss-to-follow-up log-hazard slope on frailty.
         baseline_hazard_multiplier: Site-level baseline risk shift multiplier.
         quirks: Optional deliberate ETL defects.
+        misclassification: Optional strictly causal Layer-2 phenotype coding noise lens.
     """
 
     name: str
@@ -102,6 +200,7 @@ class SiteProfile:
     ltfu_frailty_slope: float = 0.15
     baseline_hazard_multiplier: float = 1.0
     quirks: EtlQuirks = EtlQuirks()
+    misclassification: MisclassificationProfile = MisclassificationProfile()
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -198,11 +297,18 @@ class SiteProfile:
                     overrides[key] = data[key]
             if "quirks" in data and data["quirks"] is not None:
                 overrides["quirks"] = EtlQuirks.from_spec_dict(data["quirks"])
+            if "misclassification" in data and data["misclassification"] is not None:
+                overrides["misclassification"] = MisclassificationProfile.from_spec_dict(
+                    data["misclassification"]
+                )
             return replace(base, **overrides)
 
         raw_quirks = data.get("quirks") or {}
         if not isinstance(raw_quirks, dict):
             raise SpecificationError("site.quirks must be a mapping")
+        raw_mc = data.get("misclassification") or {}
+        if not isinstance(raw_mc, dict):
+            raise SpecificationError("site.misclassification must be a mapping")
         return cls(
             name=str(data["name"]),
             cdm_source_name=str(data["cdm_source_name"]),
@@ -215,11 +321,16 @@ class SiteProfile:
             ltfu_frailty_slope=float(data.get("ltfu_frailty_slope", 0.15)),
             baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
             quirks=EtlQuirks.from_spec_dict(raw_quirks),
+            misclassification=MisclassificationProfile.from_spec_dict(raw_mc),
         )
 
     def with_quirks(self, quirks: EtlQuirks) -> SiteProfile:
         """Return a copy of this site profile with updated ETL quirk toggles."""
         return replace(self, quirks=quirks)
+
+    def with_misclassification(self, misclassification: MisclassificationProfile) -> SiteProfile:
+        """Return a copy of this site profile with updated phenotype misclassification settings."""
+        return replace(self, misclassification=misclassification)
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``SiteProfileSpec`` dictionary."""
@@ -235,4 +346,5 @@ class SiteProfile:
             "ltfu_frailty_slope": float(self.ltfu_frailty_slope),
             "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
             "quirks": self.quirks.to_spec_dict(),
+            "misclassification": self.misclassification.to_spec_dict(),
         }

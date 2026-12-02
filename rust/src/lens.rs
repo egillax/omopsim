@@ -197,6 +197,14 @@ pub struct ConditionRec {
     pub visit_detail_local_idx: Option<usize>,
     pub source_concept_id: i32,
     pub source_value: Cow<'static, str>,
+    /// Oracle provenance: canonical anchor targeted by this row (`concept_id` for true codes).
+    pub target_anchor_concept_id: i32,
+    /// Oracle provenance: true iff this coded condition corresponds to a genuine biological event.
+    pub is_tp: bool,
+    /// Oracle provenance: biological onset day of the matched true event (`None` for rule-out FPs).
+    pub matched_onset_day: Option<i32>,
+    /// Oracle provenance category (`true_positive`, `chronic_repeat`, `rule_out_fp`, etc.).
+    pub source_kind: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -955,10 +963,12 @@ pub fn project_to_omop(
     // -----------------------------------------------------------------------
     // 1. Project clinical conditions + anchored visits + acute procedures/labs
     // -----------------------------------------------------------------------
+    let mc = &spec.site.misclassification;
     let mut site_cond_rng = mk_site(FeatureTag::SiteConditions);
     let mut site_nc_rng = mk_site(FeatureTag::SiteNegativeControlConditions);
     let mut site_bg_rng = mk_site(FeatureTag::SiteBackgroundConditions);
-    let mut active_chronic_observed: Vec<(i32, i32, i32, Cow<'static, str>)> = Vec::new();
+    let mut site_mc_rng = mk_site(FeatureTag::SiteMisclassification);
+    let mut active_chronic_observed: Vec<(i32, i32, i32, i32, i32, Cow<'static, str>)> = Vec::new();
     for c in &latent.conditions {
         let crng: &mut Pcg64 = if !v2 {
             rng
@@ -969,7 +979,7 @@ pub fn project_to_omop(
         } else {
             &mut site_cond_rng
         };
-        let mut obs_day = c.onset_day;
+        let mut obs_day = c.recognition_day;
 
         // Pre-existing chronic conditions diagnosed before registration are recorded at an early
         // intake visit drawn unconditionally from [0, 90) (NEVER peeking at future obs_end/death;
@@ -1025,11 +1035,16 @@ pub fn project_to_omop(
 
         // Ascertainment probability (care_seeking modulates outpatient/NC ascertainment!)
         let cs_mod = (0.15 * latent.care_seeking).clamp(-0.20, 0.15);
-        let p_obs = match c.severity {
+        let base_p_obs = match c.severity {
             EventSeverity::CriticalIcu | EventSeverity::Inpatient => 0.96,
             EventSeverity::Emergency => 0.90,
             EventSeverity::ChronicOutpatient => (0.88 + 0.5 * cs_mod).clamp(0.70, 0.97),
             EventSeverity::AcuteOutpatient => (0.80 + cs_mod).clamp(0.55, 0.95),
+        };
+        let p_obs = if mc.enabled {
+            (base_p_obs * mc.ascertainment_scale).clamp(0.01, 0.999)
+        } else {
+            base_p_obs
         };
         if !crng.next_bernoulli(p_obs) {
             oracle_onsets.push(OracleOnsetRec {
@@ -1134,11 +1149,43 @@ pub fn project_to_omop(
             (admit_day, v_end, v_idx, vd_idx)
         };
 
+        // Optional reverse miscoding (Layer-2 false negative): true acute event miscoded as a
+        // non-NC mimic background concept (drawn strictly from `SiteMisclassification` substream).
+        let mimic_offset: Option<usize> = if mc.enabled
+            && mc.reverse_miscode_prob > 0.0
+            && matches!(c.concept_id, COND_GIBLEED | COND_AMI | COND_STROKE | COND_PNEUMONIA)
+            && site_mc_rng.next_bernoulli(mc.reverse_miscode_prob)
+        {
+            Some(match c.concept_id {
+                COND_GIBLEED => 0,
+                COND_AMI => 1,
+                COND_STROKE => 2,
+                _ => 3,
+            })
+        } else {
+            None
+        };
+
         // Resolve standard + source concepts (NEVER leak Tier-0 ICD IDs onto external Athena bundles!)
         let (emitted_cid, src_id, src_val): (i32, i32, Cow<'static, str>) =
-            if c.concept_id >= BG_COND_BASE_ID {
+            if let Some(moff) = mimic_offset {
+                if vocab.is_external() && vocab.background_len() > moff {
+                    let slot = vocab.background_len() - 1 - moff;
+                    if let Some((bg_cid, bg_src_id, bg_src_code)) =
+                        vocab.resolve_background_at(slot, cond_day, ymd_to_days(2015, 10, 1))
+                    {
+                        (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
+                    } else {
+                        (c.concept_id, 0, Cow::Borrowed("UNMAPPED"))
+                    }
+                } else {
+                    (BG_COND_BASE_ID + 1190 + moff as i32, 0, Cow::Borrowed("MIMIC_CODE"))
+                }
+            } else if c.concept_id >= BG_COND_BASE_ID {
                 let slot = (c.concept_id - BG_COND_BASE_ID) as usize;
-                if let Some((bg_cid, bg_src_id, bg_src_code)) = vocab.resolve_background(slot) {
+                if let Some((bg_cid, bg_src_id, bg_src_code)) =
+                    vocab.resolve_background_at(slot, cond_day, ymd_to_days(2015, 10, 1))
+                {
                     (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
                 } else {
                     (c.concept_id, 0, Cow::Borrowed("BG_CODE"))
@@ -1161,6 +1208,16 @@ pub fn project_to_omop(
                 (c.concept_id, sid, Cow::Borrowed(sval))
             };
 
+        let (is_tp_rec, src_kind) = if mimic_offset.is_some() {
+            (false, "reverse_miscode_fn")
+        } else if c.pathway == "background_cloud" {
+            (true, "background")
+        } else if c.is_negative_control {
+            (true, "negative_control")
+        } else {
+            (true, "true_positive")
+        };
+
         conditions.push(ConditionRec {
             concept_id: emitted_cid,
             start_day: cond_day,
@@ -1176,15 +1233,26 @@ pub fn project_to_omop(
             visit_detail_local_idx: cond_vd_idx,
             source_concept_id: src_id,
             source_value: src_val.clone(),
+            target_anchor_concept_id: c.concept_id,
+            is_tp: is_tp_rec,
+            matched_onset_day: Some(c.onset_day),
+            source_kind: src_kind,
         });
-        if c.is_chronic {
-            active_chronic_observed.push((cond_day, emitted_cid, src_id, src_val));
+        if c.is_chronic && is_tp_rec {
+            active_chronic_observed.push((
+                cond_day,
+                c.onset_day,
+                c.concept_id,
+                emitted_cid,
+                src_id,
+                src_val,
+            ));
         }
         oracle_onsets.push(OracleOnsetRec {
             pathway: c.pathway,
             concept_id: c.concept_id,
             true_onset_day: c.onset_day,
-            first_observed_day: Some(cond_day),
+            first_observed_day: if is_tp_rec { Some(cond_day) } else { None },
         });
 
         // Acuity-driven diagnostic labs & procedures happen on `admit_day` inside the acute visit
@@ -1304,6 +1372,14 @@ pub fn project_to_omop(
             cur_day = obs_periods[0].start_day.saturating_add(jitter);
         }
 
+        let emitted_drug_cid = if vocab.is_external() {
+            vocab
+                .scatter_drug(t.ingredient_concept_id, trng)
+                .unwrap_or(t.drug_concept_id)
+        } else {
+            t.drug_concept_id
+        };
+
         // Emit full-duration refill series with nominal dispensed `days_supply` (10/30/60)
         // NEVER truncated at future `true_death_day` or `p_end` (zero pre-death future-death leak!).
         let mut fills = 0_usize;
@@ -1343,7 +1419,7 @@ pub fn project_to_omop(
             };
 
             drugs.push(DrugRec {
-                concept_id: t.drug_concept_id,
+                concept_id: emitted_drug_cid,
                 ingredient_concept_id: t.ingredient_concept_id,
                 start_day: cur_day,
                 end_day: exp_end,
@@ -1395,7 +1471,9 @@ pub fn project_to_omop(
                 latent.care_site_id,
             );
             // Re-record active chronic diagnoses across entire follow-up (no 4-year cutoff!)
-            for (first_day, ch_cid, ch_src_id, ch_src_val) in &active_chronic_observed {
+            for (first_day, true_onset, anchor_cid, ch_cid, ch_src_id, ch_src_val) in
+                &active_chronic_observed
+            {
                 if cur > *first_day && rng.next_bernoulli(0.55) {
                     conditions.push(ConditionRec {
                         concept_id: *ch_cid,
@@ -1408,6 +1486,10 @@ pub fn project_to_omop(
                         visit_detail_local_idx: None,
                         source_concept_id: *ch_src_id,
                         source_value: ch_src_val.clone(),
+                        target_anchor_concept_id: *anchor_cid,
+                        is_tp: true,
+                        matched_onset_day: Some(*true_onset),
+                        source_kind: "chronic_repeat",
                     });
                 }
             }
@@ -1585,6 +1667,102 @@ pub fn project_to_omop(
                 }
                 n_mnar += 1;
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3c. Strictly CAUSAL Layer-2 rule-out / diagnostic workup false positives
+    //
+    // Attaches ONLY to existing outpatient/ER visits (never creating new visits so EHR
+    // observation_period denominators remain invariant), conditioned strictly on history
+    // `<= v_day` (NEVER peeking at future `oracle_disease_onset`), drawn purely from
+    // `SiteMisclassification` substream, and never entering `active_chronic_observed`.
+    // -----------------------------------------------------------------------
+    if mc.enabled && mc.rule_out_fp_per_visit_prob > 0.0 {
+        const RULE_OUT_CANDIDATES: [(i32, f64); 8] = [
+            (COND_AMI, 35.0),
+            (COND_STROKE, 35.0),
+            (COND_GIBLEED, 18.0),
+            (COND_AFIB, 40.0),
+            (COND_CHF, 40.0),
+            (COND_T2DM, 18.0),
+            (COND_PNEUMONIA, 18.0),
+            (COND_DEMENTIA, 55.0),
+        ];
+        // Sort visit indices chronologically for deterministic causal processing
+        let mut eligible_visits: Vec<(i32, usize)> = visits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.visit_concept_id == VISIT_OP || v.visit_concept_id == VISIT_ER)
+            .map(|(idx, v)| (v.start_day, idx))
+            .collect();
+        eligible_visits.sort_unstable();
+
+        for (v_day, v_idx) in eligible_visits {
+            if !site_mc_rng.next_bernoulli(mc.rule_out_fp_per_visit_prob) {
+                continue;
+            }
+            let age_now =
+                ((i64::from(v_day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
+            let mut valid_cands: [i32; 8] = [0; 8];
+            let mut n_valid = 0_usize;
+            for &(cand_cid, min_age) in &RULE_OUT_CANDIDATES {
+                if age_now < min_age {
+                    continue;
+                }
+                // STRICTLY CAUSAL: exclude ONLY conditions already present at <= v_day
+                // (NEVER inspect future onset_day > v_day!).
+                let already_present = latent
+                    .conditions
+                    .iter()
+                    .any(|c| c.concept_id == cand_cid && c.onset_day <= v_day)
+                    || conditions
+                        .iter()
+                        .any(|c| c.target_anchor_concept_id == cand_cid && c.start_day <= v_day);
+                if !already_present {
+                    valid_cands[n_valid] = cand_cid;
+                    n_valid += 1;
+                }
+            }
+            if n_valid == 0 {
+                continue;
+            }
+            let pick = (site_mc_rng.next_u64() as usize) % n_valid;
+            let cand_cid = valid_cands[pick];
+            let (fp_cid, fp_src_id, fp_src_val): (i32, i32, Cow<'static, str>) =
+                if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
+                    vocab.scatter_anchor(cand_cid, v_day, &mut site_mc_rng)
+                {
+                    if leaf_src_id != 0 {
+                        (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
+                    } else if vocab.is_external() {
+                        (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
+                    } else {
+                        let (sid, sval) = condition_source_mapping(cand_cid, v_day);
+                        (leaf_cid, sid, Cow::Borrowed(sval))
+                    }
+                } else if vocab.is_external() {
+                    (cand_cid, 0, Cow::Borrowed("UNMAPPED"))
+                } else {
+                    let (sid, sval) = condition_source_mapping(cand_cid, v_day);
+                    (cand_cid, sid, Cow::Borrowed(sval))
+                };
+            conditions.push(ConditionRec {
+                concept_id: fp_cid,
+                start_day: v_day,
+                end_day: v_day,
+                type_concept_id: cond_type,
+                status_concept_id: STATUS_SECONDARY,
+                provider_id: latent.provider_id,
+                visit_local_idx: v_idx,
+                visit_detail_local_idx: None,
+                source_concept_id: fp_src_id,
+                source_value: fp_src_val,
+                target_anchor_concept_id: cand_cid,
+                is_tp: false,
+                matched_onset_day: None,
+                source_kind: "rule_out_fp",
+            });
         }
     }
 

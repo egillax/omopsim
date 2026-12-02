@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 use crate::core_vocab::core_vocab_content_sha256;
 use crate::sha256::sha256_hex;
 use crate::spec::{
-    ClinicalSpec, EtlQuirksSpec, PopulationSpec, SimulationSpec, SiteProfileSpec, VocabSpec,
-    DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
+    ClinicalSpec, EtlQuirksSpec, MisclassificationSpec, PopulationSpec, SimulationSpec,
+    SiteProfileSpec, VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
 };
 
 /// Build one of the 4 built-in healthcare-system `SiteProfileSpec` presets.
@@ -25,6 +25,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             ltfu_frailty_slope: 0.10,
             baseline_hazard_multiplier: 1.0,
             quirks: EtlQuirksSpec::default(),
+            misclassification: MisclassificationSpec::default(),
         },
         "claims" => SiteProfileSpec {
             name: "claims".to_string(),
@@ -38,6 +39,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             ltfu_frailty_slope: 0.25,
             baseline_hazard_multiplier: 1.0,
             quirks: EtlQuirksSpec::default(),
+            misclassification: MisclassificationSpec::default(),
         },
         "ehr" => SiteProfileSpec {
             name: "ehr".to_string(),
@@ -51,6 +53,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             ltfu_frailty_slope: 0.35,
             baseline_hazard_multiplier: 1.0,
             quirks: EtlQuirksSpec::default(),
+            misclassification: MisclassificationSpec::default(),
         },
         "linked" => SiteProfileSpec {
             name: "linked".to_string(),
@@ -64,6 +67,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             ltfu_frailty_slope: 0.05,
             baseline_hazard_multiplier: 1.0,
             quirks: EtlQuirksSpec::default(),
+            misclassification: MisclassificationSpec::default(),
         },
         other => {
             return Err(format!(
@@ -114,6 +118,7 @@ pub fn default_simulation_spec(
             negative_control_count: 25,
             background_cloud_size,
             baseline_hazard_multiplier: 1.0,
+            chronic_recognition_lag_days: 0.0,
             overrides: Vec::new(),
         },
         site: site_preset(site_name, None)?,

@@ -28,6 +28,7 @@ from omopsim.io import (
     ACHILLES_TABLES,
     ALL_CDM_TABLES,
     ALL_CDM_TABLES_V55,
+    OPTIONAL_ORACLE_TABLES,
     ORACLE_TABLES,
     load_parquet_into_duckdb,
     load_parquet_into_sqlite,
@@ -205,7 +206,7 @@ def test_sqlite_materialization_pure_omop_isolated_oracle_and_indexes(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        assert set(ORACLE_TABLES) == orc_tables
+        assert set(ORACLE_TABLES + OPTIONAL_ORACLE_TABLES) == orc_tables
         assert con_orc.execute("SELECT COUNT(*) FROM oracle_person").fetchone()[0] == 150
         meta_sha = con_orc.execute("SELECT spec_sha256 FROM oracle_metadata").fetchone()[0]
         assert meta_sha == sim.fingerprint()

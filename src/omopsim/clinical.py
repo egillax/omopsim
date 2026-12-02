@@ -118,6 +118,8 @@ class ClinicalModel:
         background_cloud_size: Target size of the Zipf background concept universe.
         baseline_hazard_multiplier: Layer-1 baseline risk shift multiplier across primary
             acute/mortality outcomes (default ``1.0``).
+        chronic_recognition_lag_days: Mean exponential lag in days between latent chronic
+            disease onset and clinical recognition / treatment initiation (default ``0.0``).
         overrides: Optional per-pathway parameter overrides.
     """
 
@@ -126,6 +128,7 @@ class ClinicalModel:
     negative_control_count: int = 25
     background_cloud_size: int = 1_500
     baseline_hazard_multiplier: float = 1.0
+    chronic_recognition_lag_days: float = 0.0
     overrides: tuple[PathwayOverride, ...] = ()
 
     def __post_init__(self) -> None:
@@ -167,6 +170,14 @@ class ClinicalModel:
                 f"baseline_hazard_multiplier must be finite and in (0, 100], "
                 f"got {self.baseline_hazard_multiplier}"
             )
+        if (
+            not math.isfinite(self.chronic_recognition_lag_days)
+            or not 0.0 <= self.chronic_recognition_lag_days <= 730.0
+        ):
+            raise SpecificationError(
+                f"chronic_recognition_lag_days must be finite and in [0, 730], "
+                f"got {self.chronic_recognition_lag_days}"
+            )
         seen: set[str] = set()
         for ov in self.overrides:
             if ov.pathway in seen:
@@ -181,6 +192,7 @@ class ClinicalModel:
         negative_control_count: int = 25,
         background_cloud_size: int = 1_500,
         baseline_hazard_multiplier: float = 1.0,
+        chronic_recognition_lag_days: float = 0.0,
     ) -> ClinicalModel:
         """Return the default unified general-population clinical model."""
         return cls(
@@ -189,6 +201,7 @@ class ClinicalModel:
             negative_control_count=negative_control_count,
             background_cloud_size=background_cloud_size,
             baseline_hazard_multiplier=baseline_hazard_multiplier,
+            chronic_recognition_lag_days=chronic_recognition_lag_days,
         )
 
     @classmethod
@@ -204,6 +217,7 @@ class ClinicalModel:
             negative_control_count=data.get("negative_control_count", 25),
             background_cloud_size=data.get("background_cloud_size", 1_500),
             baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
+            chronic_recognition_lag_days=float(data.get("chronic_recognition_lag_days", 0.0)),
             overrides=overrides,
         )
 
@@ -233,5 +247,6 @@ class ClinicalModel:
             "negative_control_count": self.negative_control_count,
             "background_cloud_size": self.background_cloud_size,
             "baseline_hazard_multiplier": float(self.baseline_hazard_multiplier),
+            "chronic_recognition_lag_days": float(self.chronic_recognition_lag_days),
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }

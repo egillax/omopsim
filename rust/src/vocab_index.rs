@@ -17,11 +17,13 @@ use crate::rng::Pcg64;
 
 const LEAF_INDEX_FILE: &str = "_omopsim_leaf_index.parquet";
 const BG_CLOUD_FILE: &str = "_omopsim_background_cloud.parquet";
+const DRUG_LEAF_INDEX_FILE: &str = "_omopsim_drug_leaf_index.parquet";
 const VOCABULARY_FILE: &str = "vocabulary.parquet";
 
 #[derive(Clone, Debug)]
 pub struct LeafTarget {
     pub concept_id: i32,
+    pub sep: i32,
     pub icd10_id: i32,
     pub icd10_code: String,
     pub icd9_id: i32,
@@ -34,6 +36,14 @@ pub struct BgTarget {
     pub concept_id: i32,
     pub icd10_id: i32,
     pub icd10_code: String,
+    pub icd9_id: i32,
+    pub icd9_code: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrugLeafTarget {
+    pub drug_concept_id: i32,
+    pub cum_weight: f64,
 }
 
 /// In-memory scattering index shared read-only across all Rayon worker threads.
@@ -42,6 +52,7 @@ pub struct VocabIndex {
     is_external_vocab: bool,
     vocabulary_version: Option<String>,
     leaves_by_anchor: FxHashMap<i32, Vec<LeafTarget>>,
+    drug_leaves_by_ingredient: FxHashMap<i32, Vec<DrugLeafTarget>>,
     background_cloud: Vec<BgTarget>,
 }
 
@@ -80,6 +91,11 @@ impl VocabIndex {
             ));
         }
         idx.load_background(&bg_path)?;
+
+        let drug_path = dir.join(DRUG_LEAF_INDEX_FILE);
+        if drug_path.is_file() {
+            idx.load_drug_leaves(&drug_path)?;
+        }
 
         let vocab_path = dir.join(VOCABULARY_FILE);
         if vocab_path.is_file() {
@@ -156,6 +172,9 @@ impl VocabIndex {
                 .column_by_name("weight")
                 .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
                 .ok_or("missing Float64 column weight in leaf index")?;
+            let seps = batch
+                .column_by_name("sep")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
 
             for i in 0..batch.num_rows() {
                 if anchors.is_null(i) || leaves.is_null(i) {
@@ -169,11 +188,16 @@ impl VocabIndex {
                     ));
                 }
                 let w = raw_w.max(1e-6);
+                let sep_val = match seps {
+                    Some(col) if !col.is_null(i) => col.value(i),
+                    _ => if leaves.value(i) == anchors.value(i) { 0 } else { 1 },
+                };
                 self.leaves_by_anchor
                     .entry(anchors.value(i))
                     .or_default()
                     .push(LeafTarget {
                         concept_id: leaves.value(i),
+                        sep: sep_val,
                         icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
                         icd10_code: if icd10_codes.is_null(i) {
                             String::new()
@@ -228,6 +252,12 @@ impl VocabIndex {
                 .column_by_name("icd10_code")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>())
                 .ok_or("missing Utf8 column icd10_code in background cloud")?;
+            let icd9_ids = batch
+                .column_by_name("icd9_concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
+            let icd9_codes = batch
+                .column_by_name("icd9_code")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
                 if cids.is_null(i) {
@@ -241,7 +271,73 @@ impl VocabIndex {
                     } else {
                         icd10_codes.value(i).to_string()
                     },
+                    icd9_id: match icd9_ids {
+                        Some(col) if !col.is_null(i) => col.value(i),
+                        _ => 0,
+                    },
+                    icd9_code: match icd9_codes {
+                        Some(col) if !col.is_null(i) => col.value(i).to_string(),
+                        _ => String::new(),
+                    },
                 });
+            }
+        }
+        Ok(())
+    }
+
+    fn load_drug_leaves(&mut self, path: &Path) -> Result<(), String> {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?
+            .build()
+            .map_err(|e| format!("failed to build reader {}: {e}", path.display()))?;
+
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| format!("parquet batch error: {e}"))?;
+            let ings = batch
+                .column_by_name("ingredient_concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+                .ok_or("missing Int32 column ingredient_concept_id in drug leaf index")?;
+            let drugs = batch
+                .column_by_name("drug_concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+                .ok_or("missing Int32 column drug_concept_id in drug leaf index")?;
+            let weights = batch
+                .column_by_name("weight")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .ok_or("missing Float64 column weight in drug leaf index")?;
+
+            for i in 0..batch.num_rows() {
+                if ings.is_null(i) || drugs.is_null(i) {
+                    continue;
+                }
+                let raw_w = if weights.is_null(i) { 1.0 } else { weights.value(i) };
+                if !raw_w.is_finite() || raw_w <= 0.0 {
+                    return Err(format!(
+                        "invalid non-finite/non-positive weight {raw_w} in {}",
+                        path.display()
+                    ));
+                }
+                self.drug_leaves_by_ingredient
+                    .entry(ings.value(i))
+                    .or_default()
+                    .push(DrugLeafTarget {
+                        drug_concept_id: drugs.value(i),
+                        cum_weight: raw_w.max(1e-6),
+                    });
+            }
+        }
+
+        for list in self.drug_leaves_by_ingredient.values_mut() {
+            let total: f64 = list.iter().map(|t| t.cum_weight).sum();
+            let mut acc = 0.0;
+            for t in list.iter_mut() {
+                acc += t.cum_weight / total;
+                t.cum_weight = acc;
+            }
+            if let Some(last) = list.last_mut() {
+                last.cum_weight = 1.0;
             }
         }
         Ok(())
@@ -275,16 +371,48 @@ impl VocabIndex {
         }
     }
 
+    /// Resolve a Zipf background slot into a real Athena SNOMED concept + date-appropriate ICD mapping.
+    #[inline]
+    pub fn resolve_background_at(&self, slot: usize, day: i32, icd_switch_day: i32) -> Option<(i32, i32, &str)> {
+        let target = self.background_cloud.get(slot)?;
+        if day < icd_switch_day && target.icd9_id != 0 {
+            let code = if target.icd9_code.is_empty() {
+                "ATHENA_BG"
+            } else {
+                target.icd9_code.as_str()
+            };
+            return Some((target.concept_id, target.icd9_id, code));
+        }
+        if target.icd10_id != 0 {
+            let code = if target.icd10_code.is_empty() {
+                "ATHENA_BG"
+            } else {
+                target.icd10_code.as_str()
+            };
+            return Some((target.concept_id, target.icd10_id, code));
+        }
+        if target.icd9_id != 0 {
+            return Some((target.concept_id, target.icd9_id, target.icd9_code.as_str()));
+        }
+        Some((target.concept_id, 0, "ATHENA_BG"))
+    }
+
     /// Resolve a Zipf background slot into a real Athena SNOMED concept + ICD-10-CM mapping.
     #[inline]
     pub fn resolve_background(&self, slot: usize) -> Option<(i32, i32, &str)> {
-        let target = self.background_cloud.get(slot)?;
-        let code = if target.icd10_code.is_empty() {
-            "ATHENA_BG"
-        } else {
-            target.icd10_code.as_str()
-        };
-        Some((target.concept_id, target.icd10_id, code))
+        self.resolve_background_at(slot, i32::MAX, ymd_to_days(2015, 10, 1))
+    }
+
+    /// Scatter a clinical RxNorm ingredient into a single-ingredient Athena Clinical Drug.
+    #[inline]
+    pub fn scatter_drug(&self, ingredient_id: i32, rng: &mut Pcg64) -> Option<i32> {
+        let list = self.drug_leaves_by_ingredient.get(&ingredient_id)?;
+        if list.is_empty() {
+            return None;
+        }
+        let u = rng.next_uniform_open01();
+        let chosen = list.iter().find(|t| u <= t.cum_weight).unwrap_or(&list[list.len() - 1]);
+        Some(chosen.drug_concept_id)
     }
 
     /// Scatter a pathway anchor condition into a weighted Athena leaf descendant.

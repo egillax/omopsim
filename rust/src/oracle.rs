@@ -1790,8 +1790,8 @@ pub fn true_structural_hr(
 mod tests {
     use super::*;
     use crate::spec::{
-        ClinicalSpec, EtlQuirksSpec, PopulationSpec, SiteProfileSpec, VocabSpec,
-        SPEC_SCHEMA_VERSION,
+        ClinicalSpec, EtlQuirksSpec, MisclassificationSpec, PopulationSpec, SiteProfileSpec,
+        VocabSpec, SPEC_SCHEMA_VERSION,
     };
 
     fn test_spec() -> SimulationSpec {
@@ -1818,6 +1818,7 @@ mod tests {
                 negative_control_count: 25,
                 background_cloud_size: 1200,
                 baseline_hazard_multiplier: 1.0,
+                chronic_recognition_lag_days: 0.0,
                 overrides: vec![],
             },
             site: SiteProfileSpec {
@@ -1838,6 +1839,7 @@ mod tests {
                     truncate_lookback_days: None,
                     day0_outcome_leakage_prob: 0.0,
                 },
+                misclassification: MisclassificationSpec::default(),
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

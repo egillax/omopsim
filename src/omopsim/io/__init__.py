@@ -126,6 +126,8 @@ ORACLE_TABLES: tuple[str, ...] = (
     "oracle_metadata",
 )
 
+OPTIONAL_ORACLE_TABLES: tuple[str, ...] = ("oracle_coded_event",)
+
 ACHILLES_TABLES: tuple[str, ...] = (
     "achilles_analysis",
     "achilles_results",
@@ -378,7 +380,7 @@ def load_parquet_into_duckdb(
         oracle_dir = parquet_root / "oracle"
         if oracle_dir.is_dir():
             con.execute(f"CREATE SCHEMA IF NOT EXISTS {q_orc}")
-            for table in ORACLE_TABLES:
+            for table in ORACLE_TABLES + OPTIONAL_ORACLE_TABLES:
                 pq_file = oracle_dir / f"{table}.parquet"
                 if pq_file.is_file():
                     q_tbl = _quote_identifier(table, "table")
@@ -470,12 +472,16 @@ def load_parquet_into_sqlite(
         Open ``sqlite3.Connection`` pointing at the loaded OMOP CDM SQLite database.
     """
     cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+    oracle_dir = parquet_root / "oracle"
+    present_optional = tuple(
+        t for t in OPTIONAL_ORACLE_TABLES if (oracle_dir / f"{t}.parquet").is_file()
+    )
     return _load_sqlite(
         parquet_root,
         sqlite_path,
         all_cdm_tables=cdm_tables_for_version(cdm_ver),
         vocab_tables=vocab_tables_for_version(cdm_ver),
-        oracle_tables=ORACLE_TABLES,
+        oracle_tables=ORACLE_TABLES + present_optional,
         oracle_path=oracle_path,
         include_vocab=include_vocab,
         init_achilles_tables=init_achilles_tables,
@@ -513,12 +519,16 @@ def load_parquet_into_postgresql(
     if include_oracle and coh_sch is not None and coh_sch.lower() == orc_sch.lower():
         raise SpecificationError("cohort_schema and oracle_schema must be distinct")
     cdm_ver = detect_cdm_version_from_parquet(parquet_root)
+    oracle_dir = parquet_root / "oracle"
+    present_optional = tuple(
+        t for t in OPTIONAL_ORACLE_TABLES if (oracle_dir / f"{t}.parquet").is_file()
+    )
     return _load_pg(
         parquet_root,
         url,
         all_cdm_tables=cdm_tables_for_version(cdm_ver),
         vocab_tables=vocab_tables_for_version(cdm_ver),
-        oracle_tables=ORACLE_TABLES,
+        oracle_tables=ORACLE_TABLES + present_optional,
         cdm_schema=cdm_sch,
         oracle_schema=orc_sch,
         cohort_schema=coh_sch,
