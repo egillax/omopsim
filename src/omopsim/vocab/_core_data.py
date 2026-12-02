@@ -1275,6 +1275,54 @@ def build_core_vocab_tables() -> dict[str, pa.Table]:
 
         strength_rows.append((drug.drug_id, drug.ingredient_id, drug.strength_mg, 8576))
 
+    # Clean-room Zipf background condition cloud (OMOP reserved local range >= 2_000_000_000)
+    # Provides realistic ~1,200-concept high-dimensional sparsity in Tier-0 core without
+    # colliding with any real Athena concept_id or copying any proprietary terminology.
+    bg_groups = (
+        (2_000_000_100, "Background cardiometabolic group"),
+        (2_000_000_101, "Background renal vascular group"),
+        (2_000_000_102, "Background neuropsychiatric group"),
+        (2_000_000_103, "Background respiratory inflammatory group"),
+        (2_000_000_104, "Background gastrointestinal frailty group"),
+        (2_000_000_105, "Background musculoskeletal group"),
+        (2_000_000_106, "Background dermatologic group"),
+        (2_000_000_107, "Background ophthalmologic otologic group"),
+        (2_000_000_108, "Background genitourinary endocrine group"),
+        (2_000_000_109, "Background general primary care group"),
+    )
+    for gid, gname in bg_groups:
+        add_concept(
+            _ConceptRow(
+                gid,
+                gname,
+                "Condition",
+                "SNOMED",
+                "Clinical Finding",
+                "S",
+                f"CORE_BG_GRP_{gid - 2_000_000_100:02d}",
+            )
+        )
+        add_anc(gid, gid, 0, 0)
+        add_anc(441840, gid, 3, 3)
+
+    for idx in range(1_200):
+        cid = 2_000_001_000 + idx
+        grp_id, grp_name = bg_groups[idx % len(bg_groups)]
+        add_concept(
+            _ConceptRow(
+                cid,
+                f"Synthetic background condition {idx + 1:04d} ({grp_name.lower()})",
+                "Condition",
+                "SNOMED",
+                "Clinical Finding",
+                "S",
+                f"CORE_BG_{idx:04d}",
+            )
+        )
+        add_anc(cid, cid, 0, 0)
+        add_anc(grp_id, cid, 1, 1)
+        add_anc(441840, cid, 4, 4)
+
     # Build PyArrow tables
     sorted_concepts = sorted(concepts_by_id.values(), key=lambda r: r.concept_id)
     concept_table = pa.table(

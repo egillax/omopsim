@@ -5,6 +5,7 @@ from __future__ import annotations
 from omopsim import _native
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
 from omopsim.clinical import KNOWN_PATHWAYS, ClinicalModel, PathwayOverride
+from omopsim.oracle import OracleHandle
 from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
 from omopsim.site import EtlQuirks, SiteProfile
@@ -18,6 +19,7 @@ __all__ = [
     "ClinicalModel",
     "EtlQuirks",
     "OmopsimError",
+    "OracleHandle",
     "PathwayOverride",
     "Population",
     "Simulation",

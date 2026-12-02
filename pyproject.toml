@@ -104,5 +104,5 @@ layers = [
     "omopsim.simulation : omopsim.validate",
     "omopsim.oracle : omopsim.io : omopsim.vocab",
     "omopsim.population : omopsim.clinical : omopsim.site",
-    "omopsim._spec : omopsim._errors",
+    "omopsim._spec : omopsim._errors : omopsim._rust",
 ]

@@ -2,7 +2,9 @@
 
 pub mod biology;
 pub mod calendar;
+pub mod hazards;
 pub mod lens;
+pub mod oracle;
 pub mod rng;
 pub mod spec;
 pub mod writer;
@@ -12,9 +14,11 @@ mod pybindings {
     use std::collections::HashMap;
     use std::path::Path;
 
+    use numpy::{PyArray1, PyReadonlyArray1};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
 
+    use crate::oracle::{evaluate_risk_batch, true_structural_hr, OracleCohortView};
     use crate::rng::{sample_normals_parallel, StreamDomain};
     use crate::spec::SimulationSpec;
     use crate::writer::generate_to_parquet;
@@ -89,12 +93,105 @@ mod pybindings {
         Ok(map)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyfunction]
+    #[pyo3(signature = (
+        spec_json,
+        outcome,
+        horizon_days,
+        intervention,
+        birth_days,
+        index_days,
+        u1,
+        u2,
+        u3,
+        u4,
+        u5,
+        u_unobs,
+        care_seeking,
+        has_ulcer,
+        has_afib,
+        has_htn,
+        has_cad,
+        nsaid_arm,
+        anticoag_arm
+    ))]
+    fn oracle_evaluate_risk<'py>(
+        py: Python<'py>,
+        spec_json: &str,
+        outcome: &str,
+        horizon_days: f64,
+        intervention: &str,
+        birth_days: PyReadonlyArray1<'py, i32>,
+        index_days: PyReadonlyArray1<'py, i32>,
+        u1: PyReadonlyArray1<'py, f64>,
+        u2: PyReadonlyArray1<'py, f64>,
+        u3: PyReadonlyArray1<'py, f64>,
+        u4: PyReadonlyArray1<'py, f64>,
+        u5: PyReadonlyArray1<'py, f64>,
+        u_unobs: PyReadonlyArray1<'py, f64>,
+        care_seeking: PyReadonlyArray1<'py, f64>,
+        has_ulcer: PyReadonlyArray1<'py, u8>,
+        has_afib: PyReadonlyArray1<'py, u8>,
+        has_htn: PyReadonlyArray1<'py, u8>,
+        has_cad: PyReadonlyArray1<'py, u8>,
+        nsaid_arm: PyReadonlyArray1<'py, i32>,
+        anticoag_arm: PyReadonlyArray1<'py, i32>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        let view = OracleCohortView {
+            birth_days: birth_days.as_slice()?,
+            index_days: index_days.as_slice()?,
+            u1: u1.as_slice()?,
+            u2: u2.as_slice()?,
+            u3: u3.as_slice()?,
+            u4: u4.as_slice()?,
+            u5: u5.as_slice()?,
+            u_unobs: u_unobs.as_slice()?,
+            care_seeking: care_seeking.as_slice()?,
+            has_ulcer: has_ulcer.as_slice()?,
+            has_afib: has_afib.as_slice()?,
+            has_htn: has_htn.as_slice()?,
+            has_cad: has_cad.as_slice()?,
+            nsaid_arm: nsaid_arm.as_slice()?,
+            anticoag_arm: anticoag_arm.as_slice()?,
+        };
+        let res = py
+            .detach(|| evaluate_risk_batch(&spec, &view, outcome, horizon_days, intervention))
+            .map_err(PyValueError::new_err)?;
+
+        Ok((
+            PyArray1::from_vec(py, res.true_risk),
+            PyArray1::from_vec(py, res.true_survival),
+            PyArray1::from_vec(py, res.true_competing_death_risk),
+            PyArray1::from_vec(py, res.true_annual_hazard),
+        ))
+    }
+
+    #[pyfunction]
+    fn oracle_structural_hr(
+        spec_json: &str,
+        outcome: &str,
+        treat_1: &str,
+        treat_0: &str,
+    ) -> PyResult<f64> {
+        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        true_structural_hr(&spec, outcome, treat_1, treat_0).map_err(PyValueError::new_err)
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(native_version, m)?)?;
         m.add_function(wrap_pyfunction!(rng_smoke_sample, m)?)?;
         m.add_function(wrap_pyfunction!(validate_spec_json, m)?)?;
         m.add_function(wrap_pyfunction!(generate_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_evaluate_risk, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_structural_hr, m)?)?;
         Ok(())
     }
 }
