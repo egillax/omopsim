@@ -12,9 +12,9 @@ use crate::biology::{
     EventSeverity, LatentPerson, BG_COND_BASE_ID, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA,
     COND_CAD, COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION,
     COND_DIAB_NEPHRO, COND_DIAB_NEURO, COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID,
-    COND_INFLUENZA, COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_OA, COND_PEPTIC_ULCER,
-    COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM, DAYS_PER_YEAR,
-    GENDER_FEMALE,
+    COND_INFLUENZA, COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_NAUSEA, COND_OA,
+    COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM,
+    DAYS_PER_YEAR, GENDER_FEMALE,
 };
 use crate::calendar::ymd_to_days;
 use crate::rng::Pcg64;
@@ -60,7 +60,7 @@ const LAB_BMI: LabMeta = LabMeta { concept_id: 3038553, unit_id: 9531, unit_src:
 const LAB_SBP: LabMeta = LabMeta { concept_id: 3004249, unit_id: 8876, unit_src: "mm[Hg]", loinc_code: "8480-6", range_low: 90.0, range_high: 120.0 };
 const LAB_DBP: LabMeta = LabMeta { concept_id: 3012888, unit_id: 8876, unit_src: "mm[Hg]", loinc_code: "8462-4", range_low: 60.0, range_high: 80.0 };
 const LAB_HBA1C: LabMeta = LabMeta { concept_id: 3004410, unit_id: 8554, unit_src: "%", loinc_code: "4548-4", range_low: 4.0, range_high: 5.6 };
-const LAB_EGFR: LabMeta = LabMeta { concept_id: 3049187, unit_id: 9117, unit_src: "mL/min/{1.73_m2}", loinc_code: "62238-1", range_low: 60.0, range_high: 120.0 };
+const LAB_EGFR: LabMeta = LabMeta { concept_id: 3049187, unit_id: 8795, unit_src: "mL/min/{1.73_m2}", loinc_code: "62238-1", range_low: 60.0, range_high: 120.0 };
 const LAB_CREAT: LabMeta = LabMeta { concept_id: 3016723, unit_id: 8840, unit_src: "mg/dL", loinc_code: "2160-0", range_low: 0.6, range_high: 1.2 };
 const LAB_LDL: LabMeta = LabMeta { concept_id: 3028288, unit_id: 8840, unit_src: "mg/dL", loinc_code: "2089-1", range_low: 50.0, range_high: 100.0 };
 const LAB_HGB: LabMeta = LabMeta { concept_id: 3000963, unit_id: 8713, unit_src: "g/dL", loinc_code: "718-7", range_low: 12.0, range_high: 17.5 };
@@ -91,6 +91,7 @@ fn condition_source_mapping(concept_id: i32, day: i32) -> (i32, &'static str) {
         COND_DEPRESSION => (35207298, "F32.9", 44835852, "296.20"),
         COND_ANXIETY => (35207339, "F41.9", 44829972, "300.00"),
         COND_INSOMNIA => (35207512, "G47.00", 44821077, "780.52"),
+        COND_NAUSEA => (35209536, "R11.0", 44824584, "787.02"),
         COND_COPD => (35208065, "J44.9", 44825525, "496"),
         COND_ASTHMA => (35208074, "J45.909", 44837107, "493.90"),
         COND_INFLUENZA => (35208013, "J11.1", 44835966, "487.1"),
@@ -724,6 +725,7 @@ pub fn project_to_omop(
     };
 
     // 1. Project clinical conditions + anchored visits + acute procedures/labs
+    let mut active_chronic_observed: Vec<(i32, i32, i32, Cow<'static, str>)> = Vec::new();
     for c in &latent.conditions {
         let mut obs_day = c.onset_day;
         // Pre-existing chronic conditions diagnosed before registration are recorded at an early intake visit
@@ -827,8 +829,11 @@ pub fn project_to_omop(
             visit_local_idx: v_idx,
             visit_detail_local_idx: vd_idx,
             source_concept_id: src_id,
-            source_value: src_val,
+            source_value: src_val.clone(),
         });
+        if c.is_chronic {
+            active_chronic_observed.push((obs_day, emitted_cid, src_id, src_val));
+        }
         oracle_onsets.push(OracleOnsetRec {
             pathway: c.pathway,
             concept_id: c.concept_id,
@@ -943,6 +948,24 @@ pub fn project_to_omop(
         let mut n_routine = 0_usize;
         while cur <= p.end_day && n_routine < 6 {
             let (v_idx, _) = add_visit(VISIT_OP, cur, 0, p.end_day);
+            // Re-record active chronic diagnoses on routine follow-up visits (realistic
+            // occurrence-to-era multiplicity & supports 2-diagnosis confirmation cohorts like AFib)
+            for (first_day, ch_cid, ch_src_id, ch_src_val) in &active_chronic_observed {
+                if cur > *first_day && cur - *first_day <= 1_460 && rng.next_bernoulli(0.55) {
+                    conditions.push(ConditionRec {
+                        concept_id: *ch_cid,
+                        start_day: cur,
+                        end_day: cur,
+                        type_concept_id: cond_type,
+                        status_concept_id: STATUS_SECONDARY,
+                        provider_id: latent.provider_id,
+                        visit_local_idx: v_idx,
+                        visit_detail_local_idx: None,
+                        source_concept_id: *ch_src_id,
+                        source_value: ch_src_val.clone(),
+                    });
+                }
+            }
             let has_htn = has_cond_by(COND_HTN, cur);
             let has_t2dm = has_cond_by(COND_T2DM, cur);
             let has_ckd = has_cond_by(COND_CKD, cur);

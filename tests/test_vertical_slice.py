@@ -55,9 +55,18 @@ def test_all_site_profiles_pass_omop_v54_validation(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = 'oracle'"
             ).fetchall()
         }
+        results_tables = {
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'results'"
+            ).fetchall()
+        }
         assert "person" in main_tables
         assert "cdm_source" in main_tables
+        assert "fact_relationship" in main_tables
+        assert "source_to_concept_map" in main_tables
         assert "oracle_person" not in main_tables
+        assert {"cohort", "cohort_definition"} <= results_tables
         assert {
             "oracle_person",
             "oracle_disease_onset",

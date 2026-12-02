@@ -787,6 +787,30 @@ fn write_dimension_tables(
         ])),
     )?;
     write_empty_parquet(
+        &cdm_dir.join("fact_relationship.parquet"),
+        Arc::new(Schema::new(vec![
+            f("domain_concept_id_1", DataType::Int32, false),
+            f("fact_id_1", DataType::Int64, false),
+            f("domain_concept_id_2", DataType::Int32, false),
+            f("fact_id_2", DataType::Int64, false),
+            f("relationship_concept_id", DataType::Int32, false),
+        ])),
+    )?;
+    write_empty_parquet(
+        &cdm_dir.join("source_to_concept_map.parquet"),
+        Arc::new(Schema::new(vec![
+            f("source_code", DataType::Utf8, false),
+            f("source_concept_id", DataType::Int32, false),
+            f("source_vocabulary_id", DataType::Utf8, false),
+            f("source_code_description", DataType::Utf8, true),
+            f("target_concept_id", DataType::Int32, false),
+            f("target_vocabulary_id", DataType::Utf8, false),
+            f("valid_start_date", DataType::Date32, false),
+            f("valid_end_date", DataType::Date32, false),
+            f("invalid_reason", DataType::Utf8, true),
+        ])),
+    )?;
+    write_empty_parquet(
         &cdm_dir.join("metadata.parquet"),
         Arc::new(Schema::new(vec![
             f("metadata_id", DataType::Int64, false),
@@ -1415,9 +1439,9 @@ fn flush_chunk(
             d_date.append_value(dd);
             d_dt.append_value(days_to_timestamp_us(dd, 43_200));
             d_type.append_value(TYPE_DEATH_CERT);
-            d_cause.append_value(0);
+            d_cause.append_null();
             d_csrc.append_null();
-            d_csrc_id.append_value(0);
+            d_csrc_id.append_null();
             stats.deaths += 1;
         }
 
@@ -1444,10 +1468,10 @@ fn flush_chunk(
                 32037 => "V32037",
                 _ => "V0",
             });
-            v_src_id.append_value(0);
-            v_adm_id.append_value(0);
+            v_src_id.append_null();
+            v_adm_id.append_null();
             v_adm_src.append_null();
-            v_dis_id.append_value(0);
+            v_dis_id.append_null();
             v_dis_src.append_null();
             v_prev.append_option(prev_vo);
             prev_vo = Some(gid);
@@ -1475,11 +1499,11 @@ fn flush_chunk(
                 32037 => "VD32037",
                 _ => "VD0",
             });
-            vd_src_id.append_value(0);
-            vd_adm_id.append_value(0);
+            vd_src_id.append_null();
+            vd_adm_id.append_null();
             vd_adm_src.append_null();
             vd_dis_src.append_null();
-            vd_dis_id.append_value(0);
+            vd_dis_id.append_null();
             vd_prev.append_option(prev_vd);
             vd_parent.append_null();
             vd_vo_id.append_value(visit_global_ids[vd.visit_local_idx]);
@@ -1503,7 +1527,11 @@ fn flush_chunk(
             c_vo.append_value(visit_global_ids[c.visit_local_idx]);
             c_vd.append_option(c.visit_detail_local_idx.map(|idx| vdet_global_ids[idx]));
             c_src.append_value(c.source_value.as_ref());
-            c_src_id.append_value(c.source_concept_id);
+            if c.source_concept_id != 0 {
+                c_src_id.append_value(c.source_concept_id);
+            } else {
+                c_src_id.append_null();
+            }
             c_stsrc.append_value(if c.status_concept_id == 32902 { "PRIMARY" } else { "SECONDARY" });
             stats.conditions += 1;
         }
@@ -1609,9 +1637,9 @@ fn flush_chunk(
             o_type.append_value(o.type_concept_id);
             o_vnum.append_option(o.value_as_number);
             o_vstr.append_option(o.value_as_string);
-            o_vcid.append_value(0);
-            o_qcid.append_value(0);
-            o_uid.append_value(0);
+            o_vcid.append_null();
+            o_qcid.append_null();
+            o_uid.append_null();
             o_prov.append_value(o.provider_id);
             o_vo.append_value(visit_global_ids[o.visit_local_idx]);
             o_vd.append_null();

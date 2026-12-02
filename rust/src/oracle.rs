@@ -113,6 +113,10 @@ impl<'a> OracleCohortView<'a> {
         self.birth_days.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.birth_days.is_empty()
+    }
+
     pub fn validate_lengths(&self) -> Result<(), String> {
         let n = self.len();
         let all = [

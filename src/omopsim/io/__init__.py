@@ -57,7 +57,9 @@ STUB_TABLES: tuple[str, ...] = (
     "dose_era",
     "episode",
     "episode_event",
+    "fact_relationship",
     "metadata",
+    "source_to_concept_map",
     "cohort",
     "cohort_definition",
 )
@@ -111,6 +113,7 @@ def load_parquet_into_duckdb(
     *,
     cdm_schema: str = "main",
     oracle_schema: str = "oracle",
+    cohort_schema: str | None = "results",
     materialize: bool = True,
     overwrite: bool = True,
 ) -> duckdb.DuckDBPyConnection:
@@ -122,6 +125,10 @@ def load_parquet_into_duckdb(
         cdm_schema: DuckDB schema for OMOP CDM v5.4 tables (default ``"main"`` for
             zero-argument ``prognos.connect()`` compatibility).
         oracle_schema: Isolated DuckDB schema for ``oracle.*`` tables.
+        cohort_schema: Optional OHDSI results schema where empty writable ``cohort`` and
+            ``cohort_definition`` tables are created for DQD, Achilles, CohortMethod,
+            PatientLevelPrediction, and CDMConnector (default ``"results"``). Pass
+            ``None`` to skip creating the results schema.
         materialize: If ``True``, materialize DuckDB tables; if ``False``, register
             instant zero-copy views over the Parquet files.
         overwrite: When ``db_path`` is a file and already exists, remove it first.
@@ -135,6 +142,9 @@ def load_parquet_into_duckdb(
         raise SpecificationError(
             "cdm_schema and oracle_schema must be distinct to keep cdm.* pure OMOP v5.4"
         )
+    coh_sch = (
+        None if cohort_schema is None else _validate_identifier(cohort_schema, "cohort_schema")
+    )
 
     db_target: str
     if str(db_path) == ":memory:":
@@ -163,6 +173,16 @@ def load_parquet_into_duckdb(
             f"CREATE OR REPLACE {kind} {cdm_sch}.{table} AS "
             f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
         )
+
+    if coh_sch is not None and coh_sch != cdm_sch:
+        con.execute(f"CREATE SCHEMA IF NOT EXISTS {coh_sch}")
+        for res_tbl in ("cohort", "cohort_definition"):
+            pq_file = cdm_dir / f"{res_tbl}.parquet"
+            if pq_file.is_file():
+                con.execute(
+                    f"CREATE OR REPLACE TABLE {coh_sch}.{res_tbl} AS "
+                    f"SELECT * FROM read_parquet({_sql_path_literal(pq_file)})"
+                )
 
     oracle_dir = parquet_root / "oracle"
     if oracle_dir.is_dir():
