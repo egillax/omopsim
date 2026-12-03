@@ -1551,6 +1551,74 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
         )
         assert validate_parquet(r1.parquet_dir).passed
 
+    # A2. Pinned golden dgp_version=2 freeze (must remain bit-for-bit frozen across dgp_version=3+)
+    sim_v2 = Simulation(
+        population=Population(n=64, calendar=("2016-01-01", "2024-12-31")),
+        clinical=ClinicalModel.general_population(
+            nonlinear_hazards=NonlinearHazardConfig.default_coupled(),
+            drug_utilization=DrugUtilizationConfig.realistic(),
+        ),
+        site=SiteProfile.preset("ehr")
+        .with_misclassification(MisclassificationProfile.realistic("ehr"))
+        .with_inpatient(InpatientConfig.realistic()),
+        cdm_version="5.4",
+        dgp_version=2,
+        seed=42,
+    )
+    assert sim_v2.bio_spec_sha256() == (
+        "a5de27f4e8249d9257437477f65539daba0919b0f48779b204516729be7a0851"
+    )
+    with (
+        sim_v2.generate(tmp_path / "v2_t1", oracle=True, num_threads=1) as r2_1,
+        sim_v2.generate(tmp_path / "v2_t4", oracle=True, num_threads=4) as r2_4,
+    ):
+        assert (
+            r2_1.fingerprint
+            == r2_4.fingerprint
+            == ("c490c1aaa48270378d2932766e57b05340515aa98c2d6a2c91ad32390e0d726d")
+        )
+        assert (
+            r2_1.row_counts
+            == r2_4.row_counts
+            == {
+                "person": 64,
+                "observation_period": 64,
+                "visit_occurrence": 961,
+                "visit_detail": 14,
+                "condition_occurrence": 727,
+                "condition_era": 705,
+                "drug_exposure": 3150,
+                "drug_era": 618,
+                "measurement": 2145,
+                "observation": 124,
+                "procedure_occurrence": 70,
+                "death": 3,
+                "payer_plan_period": 0,
+            }
+        )
+        orc_p2 = pq.read_table(r2_1.parquet_dir / "oracle" / "oracle_person.parquet")
+        assert orc_p2.num_rows == 64
+        exact_payload2 = {c: [str(v) for v in orc_p2[c].to_pylist()] for c in exact_cols}
+        assert hashlib.sha256(
+            json.dumps(exact_payload2, sort_keys=True).encode("utf-8")
+        ).hexdigest() == ("55cfe8179a5260fc157487c7863b55d4529377092431dd852968e6e80055f159")
+        assert float(orc_p2["u1"].to_numpy().sum()) == pytest.approx(1.944287177429, abs=1e-10)
+        assert float(orc_p2["u5"].to_numpy().sum()) == pytest.approx(21.299667557208, abs=1e-10)
+        for fname in (
+            "person.parquet",
+            "condition_occurrence.parquet",
+            "drug_exposure.parquet",
+            "measurement.parquet",
+            "visit_occurrence.parquet",
+        ):
+            assert _sha256_file(r2_1.parquet_dir / "cdm" / fname) == _sha256_file(
+                r2_4.parquet_dir / "cdm" / fname
+            )
+        assert _sha256_file(r2_1.parquet_dir / "oracle" / "oracle_person.parquet") == _sha256_file(
+            r2_4.parquet_dir / "oracle" / "oracle_person.parquet"
+        )
+        assert validate_parquet(r2_1.parquet_dir).passed
+
     # B. person_id_offset > 0 combined with nonlinear_hazards + custom_tcos + sccs + omopsim-cli
     sim_off = Simulation(
         population=Population(

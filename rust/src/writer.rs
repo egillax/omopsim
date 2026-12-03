@@ -21,6 +21,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 use crate::biology::{simulate_latent_person, BG_COND_MAX_COUNT};
 use crate::calendar::{days_to_timestamp_us, days_to_ymd, parse_iso_date};
@@ -1079,6 +1080,7 @@ pub fn generate_to_parquet(
     };
     let vocab = VocabIndex::load_optional(vocab_dir)?;
     let nc_pool = vocab.resolve_negative_control_pool(spec);
+    let nc_pool_set: FxHashSet<i32> = nc_pool.iter().copied().collect();
     let bg_cloud_size =
         vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
     let bio_sha = bio_spec_sha256(spec, bg_cloud_size, &nc_pool)?;
@@ -1209,6 +1211,7 @@ pub fn generate_to_parquet(
                         cal_end,
                         bg_cloud_size,
                         &nc_pool,
+                        &nc_pool_set,
                         &vocab,
                         &mut bio_rng,
                     );

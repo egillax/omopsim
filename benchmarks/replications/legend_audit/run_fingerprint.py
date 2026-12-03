@@ -725,9 +725,10 @@ def run_network_fingerprint(
         )
         oracle_inc[cond_name] = {}
         for sid, tbl in inc_tables.items():
-            if tbl.num_rows > 0 and "rate_per_100k_py" in tbl.column_names:
-                val = tbl.column("rate_per_100k_py").to_pylist()[0]
-                oracle_inc[cond_name][sid] = round(float(val), 1)
+            if tbl.num_rows > 0 and "incidence_rate_per_1000_py" in tbl.column_names:
+                val = tbl.column("incidence_rate_per_1000_py").to_pylist()[0]
+                if val is not None and math.isfinite(float(val)):
+                    oracle_inc[cond_name][sid] = round(float(val) * 100.0, 1)
 
     net_effects: dict[str, Any] = {}
     for label, outcome, target, comp in (
