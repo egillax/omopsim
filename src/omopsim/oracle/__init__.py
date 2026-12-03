@@ -58,6 +58,7 @@ __all__ = [
     "DrugUtilizationTruthReport",
     "IngredientPersistenceTruth",
     "LagSummary",
+    "MarginalEffectReport",
     "NetworkEffectReport",
     "NetworkOracleHandle",
     "OracleHandle",
@@ -167,6 +168,45 @@ def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
             "cohort_start_date": date_col,
         }
     )
+
+
+@dataclass(frozen=True, slots=True)
+class MarginalEffectReport:
+    """Cohort-level marginal causal estimands over ``[0, horizon_days]``.
+
+    Computed by averaging exact individual potential-outcome curves across all
+    cohort entries alive at index under sustained ``do(treat_1)`` vs ``do(treat_0)``,
+    including restricted mean event-free survival time (RMST) and the exact
+    Struthers-Kalbfleisch / Lin-Wei pseudo-true marginal Cox hazard ratio.
+    """
+
+    outcome: str
+    treat_1: str
+    treat_0: str
+    horizon_days: float
+    n_alive_at_index: int
+    mean_risk_treated: float
+    mean_risk_comparator: float
+    marginal_rd: float
+    marginal_rr: float
+    marginal_log_rr: float
+    rmst_treated: float
+    rmst_comparator: float
+    rmst_diff: float
+    pseudo_true_marginal_cox_hr: float
+    pseudo_true_marginal_log_hr: float
+
+
+def _extract_cohort_arrays(
+    cohort: pa.Table | dict[str, Any],
+) -> tuple[pa.Table, NDArray[np.int64], NDArray[np.int32]]:
+    """Normalize cohort input and return ``(table, person_ids_i64, index_days_i32)``."""
+    norm = _normalize_cohort_table(cohort)
+    pids = np.ascontiguousarray(norm["person_id"].to_numpy(), dtype=np.int64)
+    idx_days = np.ascontiguousarray(
+        norm["cohort_start_date"].cast(pa.int32()).to_numpy(), dtype=np.int32
+    )
+    return norm, pids, idx_days
 
 
 @dataclass(frozen=True, slots=True)
@@ -664,19 +704,24 @@ class OracleHandle:
             and ``true_annual_hazard``.
         """
         native_outcome = self._normalize_native_outcome(outcome)
-        joined, arr = self._prepare_cohort_features(cohort, native_outcome)
-        spec_json = self.spec_json()
+        norm, pids, idx_days = _extract_cohort_arrays(cohort)
         try:
-            risk, risk_se, surv, death_risk, rate = self._call_native_risk(
-                spec_json, native_outcome, horizon_days, intervention, arr
+            risk, risk_se, surv, death_risk, rate = _native_mod().oracle_evaluate_from_parquet(
+                str(self.path),
+                native_outcome,
+                float(horizon_days),
+                intervention,
+                pids,
+                idx_days,
+                None,
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
 
         return pa.table(
             {
-                "person_id": joined["person_id"],
-                "cohort_start_date": joined["cohort_start_date"],
+                "person_id": norm["person_id"],
+                "cohort_start_date": norm["cohort_start_date"],
                 "true_risk": pa.array(risk, type=pa.float64()),
                 "true_risk_se": pa.array(risk_se, type=pa.float64()),
                 "true_survival": pa.array(surv, type=pa.float64()),
@@ -696,34 +741,49 @@ class OracleHandle:
     ) -> pa.Table:
         """Evaluate exact per-patient potential outcomes ``do(A=treat_1)`` vs ``do(A=treat_0)``."""
         native_outcome = self._normalize_native_outcome(outcome)
-        joined, arr = self._prepare_cohort_features(cohort, native_outcome)
-        spec_json = self.spec_json()
+        norm, pids, idx_days = _extract_cohort_arrays(cohort)
+        oracle_dir_str = str(self.path)
         is_death = native_outcome.strip().lower() in {"death", "all_cause_death", "mortality"}
         try:
-            # Validate contrast class compatibility up front (even for death!)
             if is_death:
-                # Validate via gi_bleed structural class check (rejects cross-class / observed)
-                _native_mod().oracle_structural_hr(spec_json, "gi_bleed", treat_1, treat_0)
+                # Validate contrast class compatibility (rejects cross-class / observed)
+                _native_mod().oracle_structural_hr_from_parquet(
+                    oracle_dir_str, "negative_control:0", treat_1, treat_0
+                )
                 hr = float("nan")
             else:
-                hr = float(
-                    _native_mod().oracle_structural_hr(spec_json, native_outcome, treat_1, treat_0)
-                )
-            r1, _, s1, _, _ = self._call_native_risk(
-                spec_json,
+                try:
+                    hr = float(
+                        _native_mod().oracle_structural_hr_from_parquet(
+                            oracle_dir_str, native_outcome, treat_1, treat_0
+                        )
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    if (
+                        "non-proportional hazards" in msg
+                        or "heterogeneous treatment effects" in msg
+                    ):
+                        hr = float("nan")
+                    else:
+                        raise
+            r1, _, s1, _, _ = _native_mod().oracle_evaluate_from_parquet(
+                oracle_dir_str,
                 native_outcome,
-                horizon_days,
+                float(horizon_days),
                 treat_1,
-                arr,
-                peer_intervention=treat_0,
-            )
-            r0, _, s0, _, _ = self._call_native_risk(
-                spec_json,
-                native_outcome,
-                horizon_days,
+                pids,
+                idx_days,
                 treat_0,
-                arr,
-                peer_intervention=treat_1,
+            )
+            r0, _, s0, _, _ = _native_mod().oracle_evaluate_from_parquet(
+                oracle_dir_str,
+                native_outcome,
+                float(horizon_days),
+                treat_0,
+                pids,
+                idx_days,
+                treat_1,
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
@@ -731,8 +791,8 @@ class OracleHandle:
         cate = r1 - r0
         return pa.table(
             {
-                "person_id": joined["person_id"],
-                "cohort_start_date": joined["cohort_start_date"],
+                "person_id": norm["person_id"],
+                "cohort_start_date": norm["cohort_start_date"],
                 "risk_1": pa.array(r1, type=pa.float64()),
                 "risk_0": pa.array(r0, type=pa.float64()),
                 "cate": pa.array(cate, type=pa.float64()),
@@ -743,16 +803,108 @@ class OracleHandle:
         )
 
     def true_hr(self, outcome: int | str, treat_1: str, treat_0: str) -> float:
-        """Return the exact structural hazard ratio ``HR(treat_1 vs treat_0)`` for ``outcome``."""
+        """Return the exact constant structural HR ``HR(treat_1 vs treat_0)`` for ``outcome``.
+
+        Raises :class:`SpecificationError` for all-cause death, invalid/cross-class contrasts,
+        and any pathway configured with non-proportional hazards or heterogeneous treatment
+        effects (use :meth:`conditional_hr` or :meth:`marginal_effect` instead).
+        """
         native_outcome = self._normalize_native_outcome(outcome)
         try:
             return float(
-                _native_mod().oracle_structural_hr(
-                    self.spec_json(), native_outcome, treat_1, treat_0
+                _native_mod().oracle_structural_hr_from_parquet(
+                    str(self.path), native_outcome, treat_1, treat_0
                 )
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
+
+    def conditional_hr(
+        self,
+        cohort: pa.Table | dict[str, Any],
+        outcome: int | str,
+        treat_1: str,
+        treat_0: str,
+        *,
+        at_days: float = 30.0,
+    ) -> pa.Table:
+        """Evaluate exact per-patient conditional cause-specific ``HR_i(t_0 + at_days | X_i)``.
+
+        Supports proportional hazards, non-PH piecewise changepoints, HTE modifiers, and
+        declarative ``custom_tco:<name>`` pathways.
+        """
+        native_outcome = self._normalize_native_outcome(outcome)
+        norm, pids, idx_days = _extract_cohort_arrays(cohort)
+        try:
+            hr_arr, log_hr_arr = _native_mod().oracle_conditional_hr_from_parquet(
+                str(self.path),
+                native_outcome,
+                treat_1,
+                treat_0,
+                float(at_days),
+                pids,
+                idx_days,
+            )
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+
+        return pa.table(
+            {
+                "person_id": norm["person_id"],
+                "cohort_start_date": norm["cohort_start_date"],
+                "at_days": pa.array(np.full(len(hr_arr), float(at_days), dtype=np.float64)),
+                "conditional_hr": pa.array(hr_arr, type=pa.float64()),
+                "conditional_log_hr": pa.array(log_hr_arr, type=pa.float64()),
+            }
+        )
+
+    def marginal_effect(
+        self,
+        cohort: pa.Table | dict[str, Any],
+        outcome: int | str,
+        treat_1: str,
+        treat_0: str,
+        *,
+        horizon_days: float = 365.0,
+    ) -> MarginalEffectReport:
+        """Compute cohort-level marginal causal estimands over ``[0, horizon_days]``.
+
+        Returns exact marginal risk difference (RD), risk ratio (RR), restricted mean
+        event-free survival time (RMST), and the Struthers-Kalbfleisch / Lin-Wei
+        pseudo-true marginal Cox hazard ratio.
+        """
+        native_outcome = self._normalize_native_outcome(outcome)
+        _, pids, idx_days = _extract_cohort_arrays(cohort)
+        try:
+            res = _native_mod().oracle_marginal_effect_from_parquet(
+                str(self.path),
+                native_outcome,
+                treat_1,
+                treat_0,
+                float(horizon_days),
+                pids,
+                idx_days,
+            )
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+
+        return MarginalEffectReport(
+            outcome=str(outcome),
+            treat_1=treat_1,
+            treat_0=treat_0,
+            horizon_days=float(res["horizon_days"]),
+            n_alive_at_index=round(res["n_alive_at_index"]),
+            mean_risk_treated=float(res["mean_risk_treated"]),
+            mean_risk_comparator=float(res["mean_risk_comparator"]),
+            marginal_rd=float(res["marginal_rd"]),
+            marginal_rr=float(res["marginal_rr"]),
+            marginal_log_rr=float(res["marginal_log_rr"]),
+            rmst_treated=float(res["rmst_treated"]),
+            rmst_comparator=float(res["rmst_comparator"]),
+            rmst_diff=float(res["rmst_diff"]),
+            pseudo_true_marginal_cox_hr=float(res["pseudo_true_marginal_cox_hr"]),
+            pseudo_true_marginal_log_hr=float(res["pseudo_true_marginal_log_hr"]),
+        )
 
     def true_incidence(
         self,

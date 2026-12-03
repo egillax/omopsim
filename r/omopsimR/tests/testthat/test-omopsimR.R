@@ -178,3 +178,128 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
   }
   expect_equal(length(unique(coupled_sources)), 3L)
 })
+
+test_that("omopsimEvaluateOracleRisk evaluates exact observed and counterfactual risks without Python", {
+  td <- tempfile("omopsimR_oracle_test_")
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "gp_pq"),
+    n = 300L,
+    site = "gp",
+    cdmVersion = "5.4",
+    seed = 42L,
+    format = "parquet"
+  )
+
+  orc <- omopsimOracleTables(ds)
+  alive <- orc$oracle_person[is.na(orc$oracle_person$true_death_date) | orc$oracle_person$true_death_date > as.Date("2018-06-01"), ]
+  pids <- head(alive$person_id, 25L)
+  expect_equal(length(pids), 25L)
+
+  cohort_date <- data.frame(
+    person_id = pids,
+    cohort_start_date = as.Date("2018-06-01") + seq(0L, 24L) * 15L,
+    stringsAsFactors = FALSE
+  )
+
+  res_obs <- omopsimEvaluateOracleRisk(
+    ds,
+    cohort_date,
+    outcome = "gi_bleed",
+    horizonDays = 365,
+    intervention = "observed"
+  )
+  expect_s3_class(res_obs, "data.frame")
+  expect_equal(
+    names(res_obs),
+    c(
+      "person_id",
+      "cohort_start_date",
+      "true_risk",
+      "true_risk_se",
+      "true_survival",
+      "true_competing_death_risk",
+      "true_annual_hazard"
+    )
+  )
+  expect_equal(nrow(res_obs), nrow(cohort_date))
+  expect_equal(as.numeric(res_obs$person_id), as.numeric(cohort_date$person_id))
+  expect_s3_class(res_obs$cohort_start_date, "Date")
+  expect_equal(res_obs$cohort_start_date, cohort_date$cohort_start_date)
+  expect_true(all(is.finite(res_obs$true_risk)))
+  expect_true(all(res_obs$true_risk >= 0 & res_obs$true_risk <= 1))
+  expect_true(all(res_obs$true_survival >= 0 & res_obs$true_survival <= 1))
+  expect_true(all(res_obs$true_competing_death_risk >= 0 & res_obs$true_competing_death_risk <= 1))
+  expect_true(all(abs(res_obs$true_risk + res_obs$true_survival + res_obs$true_competing_death_risk - 1) < 1e-9))
+
+  # Accepts subject_id / index_date as ISO strings and path to oracle/ or dataset root
+  cohort_alt <- data.frame(
+    subject_id = pids,
+    index_date = format(cohort_date$cohort_start_date, "%Y-%m-%d"),
+    stringsAsFactors = FALSE
+  )
+  res_oracle_path <- omopsimEvaluateOracleRisk(
+    file.path(ds$parquet_dir, "oracle"),
+    cohort_alt,
+    outcome = "gi_bleed",
+    horizonDays = 365,
+    intervention = "observed"
+  )
+  res_root_path <- omopsimEvaluateOracleRisk(
+    ds$out_dir,
+    cohort_alt,
+    outcome = "gi_bleed",
+    horizonDays = 365,
+    intervention = "observed"
+  )
+  ds_oracle_dir <- structure(
+    list(oracle_dir = file.path(ds$parquet_dir, "oracle")),
+    class = "omopsim_dataset"
+  )
+  res_ds_oracle_dir <- omopsimEvaluateOracleRisk(
+    ds_oracle_dir,
+    cohort_alt,
+    outcome = "gi_bleed",
+    horizonDays = 365,
+    intervention = "observed"
+  )
+  for (col in c("true_risk", "true_risk_se", "true_survival", "true_competing_death_risk", "true_annual_hazard")) {
+    expect_lt(max(abs(res_obs[[col]] - res_oracle_path[[col]])), 1e-12)
+    expect_lt(max(abs(res_obs[[col]] - res_root_path[[col]])), 1e-12)
+    expect_lt(max(abs(res_obs[[col]] - res_ds_oracle_dir[[col]])), 1e-12)
+  }
+
+  # Counterfactual ordering: celecoxib < non_selective_nsaid for GI bleed; peerIntervention disambiguates 'none'
+  res_cel <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "gi_bleed", horizonDays = 365, intervention = "celecoxib")
+  res_ns <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "gi_bleed", horizonDays = 365, intervention = "non_selective_nsaid")
+  res_none <- omopsimEvaluateOracleRisk(
+    ds,
+    cohort_date,
+    outcome = "gi_bleed",
+    horizonDays = 365,
+    intervention = "none",
+    peerIntervention = "celecoxib"
+  )
+  expect_true(all(res_cel$true_risk < res_ns$true_risk))
+  expect_true(all(res_none$true_risk < res_cel$true_risk))
+
+  # Death and negative control outcomes
+  res_death <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "death", horizonDays = 365)
+  expect_true(all(is.finite(res_death$true_risk) & res_death$true_risk > 0 & res_death$true_risk < 1))
+  res_nc_cel <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "negative_control:0", intervention = "celecoxib")
+  res_nc_ns <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "negative_control:0", intervention = "non_selective_nsaid")
+  expect_lt(max(abs(res_nc_cel$true_annual_hazard - res_nc_ns$true_annual_hazard)), 1e-12)
+  expect_lt(max(abs(res_nc_cel$true_risk - res_nc_ns$true_risk)), 1e-4)
+
+  # Empty cohort returns 0-row typed data.frame
+  empty_cohort <- data.frame(person_id = integer(0), cohort_start_date = as.Date(character(0)))
+  res_empty <- omopsimEvaluateOracleRisk(ds, empty_cohort, outcome = "gi_bleed")
+  expect_equal(nrow(res_empty), 0L)
+  expect_s3_class(res_empty$cohort_start_date, "Date")
+
+  # Loud error reporting on invalid inputs / CLI errors
+  expect_error(omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "not_a_real_outcome"), "omopsim-cli oracle failed")
+  expect_error(omopsimEvaluateOracleRisk(ds, data.frame(id = 1L, dt = as.Date("2018-01-01")), outcome = "gi_bleed"))
+  expect_error(omopsimEvaluateOracleRisk(file.path(td, "nonexistent"), cohort_date, outcome = "gi_bleed"))
+})

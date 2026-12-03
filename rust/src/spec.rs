@@ -214,6 +214,142 @@ impl Default for SccsScenarioSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NonlinearHazardSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_hba1c_hinge")]
+    pub hba1c_hinge_coef: f64,
+    #[serde(default = "default_sbp_hinge")]
+    pub sbp_hinge_coef: f64,
+    #[serde(default = "default_egfr_hinge")]
+    pub egfr_hinge_coef: f64,
+    #[serde(default = "default_nl_inter")]
+    pub interaction_coef: f64,
+}
+
+fn default_hba1c_hinge() -> f64 {
+    0.28
+}
+fn default_sbp_hinge() -> f64 {
+    0.14
+}
+fn default_egfr_hinge() -> f64 {
+    0.25
+}
+fn default_nl_inter() -> f64 {
+    0.08
+}
+
+impl Default for NonlinearHazardSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hba1c_hinge_coef: default_hba1c_hinge(),
+            sbp_hinge_coef: default_sbp_hinge(),
+            egfr_hinge_coef: default_egfr_hinge(),
+            interaction_coef: default_nl_inter(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CausalScenarioSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_causal_pathway")]
+    pub pathway: String,
+    #[serde(default)]
+    pub early_log_hr: Option<f64>,
+    #[serde(default)]
+    pub late_log_hr: Option<f64>,
+    #[serde(default = "default_changepoint")]
+    pub changepoint_days: i32,
+    #[serde(default)]
+    pub hte_age_slope: f64,
+    #[serde(default)]
+    pub hte_female_shift: f64,
+    #[serde(default)]
+    pub hte_u1_slope: f64,
+    #[serde(default)]
+    pub hte_ulcer_shift: f64,
+}
+
+fn default_causal_pathway() -> String {
+    "oa_nsaid_gibleed".to_string()
+}
+fn default_changepoint() -> i32 {
+    90
+}
+
+impl Default for CausalScenarioSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pathway: default_causal_pathway(),
+            early_log_hr: None,
+            late_log_hr: None,
+            changepoint_days: default_changepoint(),
+            hte_age_slope: 0.0,
+            hte_female_shift: 0.0,
+            hte_u1_slope: 0.0,
+            hte_ulcer_shift: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomTcoSpec {
+    pub name: String,
+    pub target_drug_concept_id: i32,
+    pub target_ingredient_concept_id: i32,
+    pub comparator_drug_concept_id: i32,
+    pub comparator_ingredient_concept_id: i32,
+    pub outcome_concept_id: i32,
+    #[serde(default = "default_tco_init_rate")]
+    pub initiation_annual_rate: f64,
+    #[serde(default)]
+    pub propensity_intercept: f64,
+    #[serde(default)]
+    pub propensity_age_coef: f64,
+    #[serde(default)]
+    pub propensity_u1_coef: f64,
+    #[serde(default)]
+    pub propensity_u_unobs_coef: f64,
+    #[serde(default = "default_tco_out_rate")]
+    pub baseline_outcome_annual_rate: f64,
+    #[serde(default)]
+    pub outcome_age_coef: f64,
+    #[serde(default)]
+    pub outcome_u1_coef: f64,
+    #[serde(default)]
+    pub outcome_u_unobs_coef: f64,
+    #[serde(default)]
+    pub true_log_hr: f64,
+    #[serde(default)]
+    pub early_log_hr: Option<f64>,
+    #[serde(default)]
+    pub late_log_hr: Option<f64>,
+    #[serde(default = "default_changepoint")]
+    pub changepoint_days: i32,
+    #[serde(default)]
+    pub hte_age_slope: f64,
+    #[serde(default)]
+    pub hte_female_shift: f64,
+    #[serde(default = "default_tco_stop_rate")]
+    pub treatment_stop_annual_rate: f64,
+}
+
+fn default_tco_init_rate() -> f64 {
+    0.12
+}
+fn default_tco_out_rate() -> f64 {
+    0.02
+}
+fn default_tco_stop_rate() -> f64 {
+    0.50
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClinicalSpec {
     pub model: String,
     pub unmeasured_confounding: f64,
@@ -233,6 +369,12 @@ pub struct ClinicalSpec {
     pub drug_utilization: DrugUtilizationSpec,
     #[serde(default)]
     pub sccs: SccsScenarioSpec,
+    #[serde(default)]
+    pub nonlinear_hazards: NonlinearHazardSpec,
+    #[serde(default)]
+    pub causal_scenario: CausalScenarioSpec,
+    #[serde(default)]
+    pub custom_tcos: Vec<CustomTcoSpec>,
     pub overrides: Vec<PathwayOverrideSpec>,
 }
 
@@ -566,6 +708,101 @@ impl SimulationSpec {
         {
             return Err("clinical.sccs concept IDs must be positive integers".to_string());
         }
+        let nl = &self.clinical.nonlinear_hazards;
+        if !nl.hba1c_hinge_coef.is_finite()
+            || !(0.0..=2.0).contains(&nl.hba1c_hinge_coef)
+            || !nl.sbp_hinge_coef.is_finite()
+            || !(0.0..=2.0).contains(&nl.sbp_hinge_coef)
+            || !nl.egfr_hinge_coef.is_finite()
+            || !(0.0..=2.0).contains(&nl.egfr_hinge_coef)
+            || !nl.interaction_coef.is_finite()
+            || !(-2.0..=2.0).contains(&nl.interaction_coef)
+        {
+            return Err("clinical.nonlinear_hazards coefficients out of bounds".to_string());
+        }
+        let cs = &self.clinical.causal_scenario;
+        if !matches!(cs.pathway.as_str(), "oa_nsaid_gibleed" | "afib_stroke") {
+            return Err(format!(
+                "clinical.causal_scenario.pathway '{}' must be 'oa_nsaid_gibleed' or 'afib_stroke'",
+                cs.pathway
+            ));
+        }
+        if !(1..=3650).contains(&cs.changepoint_days) {
+            return Err(
+                "clinical.causal_scenario.changepoint_days must be in 1..=3650".to_string(),
+            );
+        }
+        for opt in [cs.early_log_hr, cs.late_log_hr].into_iter().flatten() {
+            if !opt.is_finite() || !(-15.0..=15.0).contains(&opt) {
+                return Err("clinical.causal_scenario log_hr must be in [-15, 15]".to_string());
+            }
+        }
+        for v in [
+            cs.hte_age_slope,
+            cs.hte_female_shift,
+            cs.hte_u1_slope,
+            cs.hte_ulcer_shift,
+        ] {
+            if !v.is_finite() || !(-5.0..=5.0).contains(&v) {
+                return Err("clinical.causal_scenario HTE modifier must be in [-5, 5]".to_string());
+            }
+        }
+        if self.clinical.custom_tcos.len() > 16 {
+            return Err("clinical.custom_tcos supports at most 16 custom pathways".to_string());
+        }
+        let mut seen_tcos: HashSet<&str> = HashSet::new();
+        for tco in &self.clinical.custom_tcos {
+            if tco.name.is_empty()
+                || !tco
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(format!(
+                    "custom_tco name '{}' must be non-empty lowercase alphanumeric/underscore",
+                    tco.name
+                ));
+            }
+            if !seen_tcos.insert(tco.name.as_str()) {
+                return Err(format!("duplicate custom_tco name '{}'", tco.name));
+            }
+            if tco.target_drug_concept_id <= 0
+                || tco.target_ingredient_concept_id <= 0
+                || tco.comparator_drug_concept_id <= 0
+                || tco.comparator_ingredient_concept_id <= 0
+                || tco.outcome_concept_id <= 0
+            {
+                return Err(format!(
+                    "custom_tco '{}': all concept IDs must be positive",
+                    tco.name
+                ));
+            }
+            if !tco.initiation_annual_rate.is_finite()
+                || tco.initiation_annual_rate <= 0.0
+                || tco.initiation_annual_rate > 5.0
+                || !tco.baseline_outcome_annual_rate.is_finite()
+                || tco.baseline_outcome_annual_rate <= 0.0
+                || tco.baseline_outcome_annual_rate > 5.0
+                || !tco.treatment_stop_annual_rate.is_finite()
+                || !(0.01..=10.0).contains(&tco.treatment_stop_annual_rate)
+                || !tco.true_log_hr.is_finite()
+                || !(-10.0..=10.0).contains(&tco.true_log_hr)
+                || !(1..=3650).contains(&tco.changepoint_days)
+            {
+                return Err(format!(
+                    "custom_tco '{}': invalid rate, true_log_hr, or changepoint_days",
+                    tco.name
+                ));
+            }
+            for opt in [tco.early_log_hr, tco.late_log_hr].into_iter().flatten() {
+                if !opt.is_finite() || !(-10.0..=10.0).contains(&opt) {
+                    return Err(format!(
+                        "custom_tco '{}': early/late log_hr must be in [-10, 10]",
+                        tco.name
+                    ));
+                }
+            }
+        }
         if !self.clinical.unmeasured_confounding.is_finite()
             || !(0.0..=15.0).contains(&self.clinical.unmeasured_confounding)
         {
@@ -868,6 +1105,9 @@ mod tests {
                 calendar_shocks: vec![],
                 drug_utilization: DrugUtilizationSpec::default(),
                 sccs: SccsScenarioSpec::default(),
+                nonlinear_hazards: NonlinearHazardSpec::default(),
+                causal_scenario: CausalScenarioSpec::default(),
+                custom_tcos: vec![],
                 overrides: vec![],
             },
             site: SiteProfileSpec {

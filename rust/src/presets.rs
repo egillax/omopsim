@@ -6,9 +6,9 @@ use serde_json::{Map, Value};
 use crate::core_vocab::core_vocab_content_sha256;
 use crate::sha256::sha256_hex;
 use crate::spec::{
-    ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, MisclassificationSpec, PopulationSpec,
-    SccsScenarioSpec, SimulationSpec, SiteProfileSpec, VocabSpec, DEFAULT_DGP_VERSION,
-    SPEC_SCHEMA_VERSION,
+    CausalScenarioSpec, ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, MisclassificationSpec,
+    NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec, SiteProfileSpec,
+    VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
 };
 
 /// Build one of the 4 built-in healthcare-system `SiteProfileSpec` presets.
@@ -142,6 +142,9 @@ pub fn default_simulation_spec(
             calendar_shocks: Vec::new(),
             drug_utilization: DrugUtilizationSpec::default(),
             sccs: SccsScenarioSpec::default(),
+            nonlinear_hazards: NonlinearHazardSpec::default(),
+            causal_scenario: CausalScenarioSpec::default(),
+            custom_tcos: Vec::new(),
             overrides: Vec::new(),
         },
         site: site_preset(site_name, None)?,

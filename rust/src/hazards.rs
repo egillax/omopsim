@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use crate::biology::DAYS_PER_YEAR;
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::rng::Pcg64;
-use crate::spec::SimulationSpec;
+use crate::spec::{CustomTcoSpec, SimulationSpec};
 
 /// Baseline Gompertz mortality parameters (per year).
 pub const DEATH_ALPHA0: f64 = 1.8e-5;
@@ -563,6 +563,90 @@ pub fn pneumonia_alpha_daily(u: [f64; 5], age_years: f64, has_copd: bool) -> f64
 // ---------------------------------------------------------------------------
 // Primary clinical outcome & negative control hazard kernels
 // ---------------------------------------------------------------------------
+
+/// True whether `CausalScenarioSpec` introduces non-PH or HTE on `pathway`.
+#[inline]
+pub fn pathway_has_non_ph_or_hte(spec: &SimulationSpec, pathway: &str) -> bool {
+    let cs = &spec.clinical.causal_scenario;
+    if !cs.enabled || cs.pathway != pathway {
+        return false;
+    }
+    let base = if pathway == "oa_nsaid_gibleed" {
+        gi_bleed_celecoxib_log_hr(spec)
+    } else {
+        -0.10
+    };
+    let non_ph = match (cs.early_log_hr, cs.late_log_hr) {
+        (Some(a), Some(b)) => (a - b).abs() > 1e-12,
+        (Some(a), None) => (a - base).abs() > 1e-12,
+        (None, Some(b)) => (b - base).abs() > 1e-12,
+        (None, None) => false,
+    };
+    let hte = cs.hte_age_slope.abs() > 1e-12
+        || cs.hte_female_shift.abs() > 1e-12
+        || cs.hte_u1_slope.abs() > 1e-12
+        || cs.hte_ulcer_shift.abs() > 1e-12;
+    non_ph || hte
+}
+
+/// Effective treatment log-HR on `pathway` incorporating optional Non-PH & HTE modifiers.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn effective_causal_log_hr(
+    spec: &SimulationSpec,
+    pathway: &str,
+    base_log_hr: f64,
+    elapsed_days: f64,
+    age_at_tx: f64,
+    female: bool,
+    u0: f64,
+    has_ulcer: bool,
+) -> f64 {
+    let cs = &spec.clinical.causal_scenario;
+    if !cs.enabled || cs.pathway != pathway {
+        return base_log_hr;
+    }
+    let piece = if elapsed_days < f64::from(cs.changepoint_days) {
+        cs.early_log_hr.unwrap_or(base_log_hr)
+    } else {
+        cs.late_log_hr.unwrap_or(base_log_hr)
+    };
+    let hte = cs.hte_age_slope * ((age_at_tx - 65.0) / 10.0)
+        + if female { cs.hte_female_shift } else { 0.0 }
+        + cs.hte_u1_slope * u0
+        + if has_ulcer { cs.hte_ulcer_shift } else { 0.0 };
+    (piece + hte).clamp(-15.0, 15.0)
+}
+
+/// True whether a `CustomTcoSpec` introduces non-PH or HTE.
+#[inline]
+pub fn custom_tco_has_non_ph_or_hte(tco: &CustomTcoSpec) -> bool {
+    let non_ph = match (tco.early_log_hr, tco.late_log_hr) {
+        (Some(a), Some(b)) => (a - b).abs() > 1e-12,
+        (Some(a), None) => (a - tco.true_log_hr).abs() > 1e-12,
+        (None, Some(b)) => (b - tco.true_log_hr).abs() > 1e-12,
+        (None, None) => false,
+    };
+    non_ph || tco.hte_age_slope.abs() > 1e-12 || tco.hte_female_shift.abs() > 1e-12
+}
+
+/// Effective treatment log-HR for a declarative `CustomTcoSpec` (target vs comparator).
+#[inline]
+pub fn custom_tco_effective_log_hr(
+    tco: &CustomTcoSpec,
+    elapsed_days: f64,
+    age_at_tx: f64,
+    female: bool,
+) -> f64 {
+    let piece = if elapsed_days < f64::from(tco.changepoint_days) {
+        tco.early_log_hr.unwrap_or(tco.true_log_hr)
+    } else {
+        tco.late_log_hr.unwrap_or(tco.true_log_hr)
+    };
+    let hte = tco.hte_age_slope * ((age_at_tx - 65.0) / 10.0)
+        + if female { tco.hte_female_shift } else { 0.0 };
+    (piece + hte).clamp(-10.0, 10.0)
+}
 
 /// True log-hazard ratio for Celecoxib vs non-selective NSAID on GI hemorrhage.
 #[inline]
@@ -1238,6 +1322,150 @@ pub fn exact_competing_risk_piecewise(
         true_competing_death_risk: cif_death.clamp(0.0, 1.0),
         true_annual_hazard: initial_event_rate,
     }
+}
+
+/// Evaluate exact competing-risk `(cum_event_risk, event_free_survival)` at every sorted
+/// checkpoint day in `checkpoints` in a single left-to-right pass over `segments`.
+///
+/// Assumes every checkpoint in `checkpoints` appears as a segment boundary (inserted in `cuts`).
+pub fn exact_competing_risk_piecewise_checkpoints(
+    birth_day: i32,
+    base_death_eta: f64,
+    segments: &[CompetingSegment],
+    checkpoints: &[f64],
+) -> Vec<(f64, f64)> {
+    let mut out = vec![(0.0, 1.0); checkpoints.len()];
+    if checkpoints.is_empty() {
+        return out;
+    }
+    let mut cum_h = 0.0;
+    let mut cif_event = 0.0;
+    let mut cif_death = 0.0;
+    let mut cp_idx = 0_usize;
+
+    let first_start = segments.first().map_or(f64::INFINITY, |s| s.start_day);
+    while cp_idx < checkpoints.len() && checkpoints[cp_idx] <= first_start {
+        out[cp_idx] = (0.0, 1.0);
+        cp_idx += 1;
+    }
+
+    for seg in segments {
+        let dt_days = seg.end_day - seg.start_day;
+        if dt_days > 0.0 {
+            let dt_years = dt_days / DAYS_PER_YEAR;
+            let age0 = ((seg.start_day - f64::from(birth_day)) / DAYS_PER_YEAR).max(0.0);
+            let eta = base_death_eta + seg.death_eta_shift;
+            integrate_subsegment(
+                age0,
+                dt_years,
+                seg.event_rate.max(0.0),
+                eta,
+                &mut cum_h,
+                &mut cif_event,
+                &mut cif_death,
+            );
+        }
+        let surv = if cum_h.is_finite() {
+            (-cum_h).exp().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let risk = cif_event.clamp(0.0, 1.0);
+        while cp_idx < checkpoints.len() && checkpoints[cp_idx] <= seg.end_day + 1e-9 {
+            out[cp_idx] = (risk, surv);
+            cp_idx += 1;
+        }
+    }
+    let final_surv = if cum_h.is_finite() {
+        (-cum_h).exp().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let final_risk = cif_event.clamp(0.0, 1.0);
+    while cp_idx < checkpoints.len() {
+        out[cp_idx] = (final_risk, final_surv);
+        cp_idx += 1;
+    }
+    out
+}
+
+/// Evaluate exact all-cause piecewise Gompertz `(death_risk, survival)` at sorted `checkpoints`.
+pub fn exact_all_cause_death_piecewise_checkpoints(
+    start_day: f64,
+    end_day: f64,
+    birth_day: i32,
+    base_death_eta: f64,
+    modifiers: &[DeathModifier],
+    checkpoints: &[f64],
+) -> Vec<(f64, f64)> {
+    let mut out = vec![(0.0, 1.0); checkpoints.len()];
+    if checkpoints.is_empty() || end_day <= start_day {
+        return out;
+    }
+    let mut cuts = Vec::with_capacity(2 + modifiers.len() * 2 + checkpoints.len());
+    cuts.push(start_day);
+    cuts.push(end_day);
+    for &cp in checkpoints {
+        if cp > start_day && cp < end_day {
+            cuts.push(cp);
+        }
+    }
+    for m in modifiers {
+        let ms = f64::from(m.start_day);
+        let me = f64::from(m.end_day);
+        if ms > start_day && ms < end_day {
+            cuts.push(ms);
+        }
+        if me > start_day && me < end_day {
+            cuts.push(me);
+        }
+    }
+    cuts.sort_by(|a, b| a.total_cmp(b));
+    cuts.dedup();
+
+    let mut cp_idx = 0_usize;
+    while cp_idx < checkpoints.len() && checkpoints[cp_idx] <= start_day {
+        out[cp_idx] = (0.0, 1.0);
+        cp_idx += 1;
+    }
+    let mut cum_h = 0.0_f64;
+    for win in cuts.windows(2) {
+        let s = win[0];
+        let e = win[1];
+        if e > s && cum_h.is_finite() {
+            let mid = 0.5 * (s + e);
+            let mut shift = 0.0;
+            for m in modifiers {
+                if f64::from(m.start_day) <= mid && f64::from(m.end_day) >= mid {
+                    shift += m.log_hr;
+                }
+            }
+            let age0 = ((s - f64::from(birth_day)) / DAYS_PER_YEAR).max(0.0);
+            let dt_years = (e - s) / DAYS_PER_YEAR;
+            cum_h += death_cum_hazard(age0, dt_years, base_death_eta + shift);
+        }
+        let surv = if cum_h.is_finite() {
+            (-cum_h).exp().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let risk = (1.0 - surv).clamp(0.0, 1.0);
+        while cp_idx < checkpoints.len() && checkpoints[cp_idx] <= e + 1e-9 {
+            out[cp_idx] = (risk, surv);
+            cp_idx += 1;
+        }
+    }
+    let final_surv = if cum_h.is_finite() {
+        (-cum_h).exp().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let final_risk = (1.0 - final_surv).clamp(0.0, 1.0);
+    while cp_idx < checkpoints.len() {
+        out[cp_idx] = (final_risk, final_surv);
+        cp_idx += 1;
+    }
+    out
 }
 
 /// Convenience wrapper for single-segment constant-rate competing-risk evaluation.

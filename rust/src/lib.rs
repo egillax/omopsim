@@ -6,6 +6,8 @@ pub mod core_vocab;
 pub mod hazards;
 pub mod lens;
 pub mod oracle;
+pub mod oracle_prep;
+pub mod ou_labs;
 pub mod presets;
 pub mod rng;
 pub mod sccs;
@@ -27,7 +29,13 @@ mod pybindings {
     use crate::core_vocab::{
         athena_dir_content_sha256, core_vocab_content_sha256, write_embedded_core_vocab,
     };
-    use crate::oracle::{evaluate_risk_batch, true_structural_hr, OracleCohortView};
+    use crate::oracle::{
+        evaluate_conditional_hr_batch, evaluate_marginal_effect, evaluate_risk_batch,
+        true_structural_hr, OracleCohortView,
+    };
+    use crate::oracle_prep::{
+        normalize_outcome_name, prepare_oracle_cohort_from_parquet, read_oracle_metadata,
+    };
     use crate::presets::{
         bio_spec_sha256 as rust_bio_spec_sha256, canonical_json_string, site_preset,
         spec_canonical_json_and_sha256,
@@ -257,6 +265,16 @@ mod pybindings {
             last_pneum_days: last_pneum_days.as_slice()?,
             prior_counts: prior_counts.as_slice()?,
             hawkes_trigger_sum: hawkes_trigger_sum.as_slice()?,
+            htn_onset_days: None,
+            t2dm_onset_days: None,
+            ckd_onset_days: None,
+            bp_drug_start_days: None,
+            met_start_days: None,
+            dm2_start_days: None,
+            nsaid_start_days: None,
+            anticoag_start_days: None,
+            custom_tco_arm: None,
+            custom_tco_start_days: None,
         };
         let res = py
             .detach(|| {
@@ -291,6 +309,206 @@ mod pybindings {
         true_structural_hr(&spec, outcome, treat_1, treat_0).map_err(PyValueError::new_err)
     }
 
+    #[pyfunction]
+    fn oracle_structural_hr_from_parquet(
+        oracle_dir: &str,
+        outcome: &str,
+        treat_1: &str,
+        treat_0: &str,
+    ) -> PyResult<f64> {
+        let meta = read_oracle_metadata(Path::new(oracle_dir)).map_err(PyValueError::new_err)?;
+        let (norm_outcome, _, _) = normalize_outcome_name(outcome, &meta);
+        true_structural_hr(&meta.spec, &norm_outcome, treat_1, treat_0)
+            .map_err(PyValueError::new_err)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyfunction]
+    #[pyo3(signature = (
+        oracle_dir,
+        outcome,
+        horizon_days,
+        intervention,
+        person_ids,
+        index_days,
+        peer_intervention=None
+    ))]
+    fn oracle_evaluate_from_parquet<'py>(
+        py: Python<'py>,
+        oracle_dir: &str,
+        outcome: &str,
+        horizon_days: f64,
+        intervention: &str,
+        person_ids: PyReadonlyArray1<'py, i64>,
+        index_days: PyReadonlyArray1<'py, i32>,
+        peer_intervention: Option<&str>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let pids = person_ids.as_slice()?.to_vec();
+        let idxs = index_days.as_slice()?.to_vec();
+        let dir_owned = oracle_dir.to_string();
+        let outcome_owned = outcome.to_string();
+        let interv_owned = intervention.to_string();
+        let peer_owned = peer_intervention.map(str::to_string);
+
+        let res = py
+            .detach(move || {
+                let (meta, norm_outcome, cohort) = prepare_oracle_cohort_from_parquet(
+                    Path::new(&dir_owned),
+                    &pids,
+                    &idxs,
+                    &outcome_owned,
+                )?;
+                let view = cohort.as_view();
+                evaluate_risk_batch(
+                    &meta.spec,
+                    &view,
+                    &norm_outcome,
+                    horizon_days,
+                    &interv_owned,
+                    peer_owned.as_deref(),
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+
+        Ok((
+            PyArray1::from_vec(py, res.true_risk),
+            PyArray1::from_vec(py, res.true_risk_se),
+            PyArray1::from_vec(py, res.true_survival),
+            PyArray1::from_vec(py, res.true_competing_death_risk),
+            PyArray1::from_vec(py, res.true_annual_hazard),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[pyfunction]
+    #[pyo3(signature = (
+        oracle_dir,
+        outcome,
+        treat_1,
+        treat_0,
+        at_days,
+        person_ids,
+        index_days
+    ))]
+    fn oracle_conditional_hr_from_parquet<'py>(
+        py: Python<'py>,
+        oracle_dir: &str,
+        outcome: &str,
+        treat_1: &str,
+        treat_0: &str,
+        at_days: f64,
+        person_ids: PyReadonlyArray1<'py, i64>,
+        index_days: PyReadonlyArray1<'py, i32>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+        let pids = person_ids.as_slice()?.to_vec();
+        let idxs = index_days.as_slice()?.to_vec();
+        let dir_owned = oracle_dir.to_string();
+        let outcome_owned = outcome.to_string();
+        let t1_owned = treat_1.to_string();
+        let t0_owned = treat_0.to_string();
+
+        let res = py
+            .detach(move || {
+                let (meta, norm_outcome, cohort) = prepare_oracle_cohort_from_parquet(
+                    Path::new(&dir_owned),
+                    &pids,
+                    &idxs,
+                    &outcome_owned,
+                )?;
+                let view = cohort.as_view();
+                evaluate_conditional_hr_batch(
+                    &meta.spec,
+                    &view,
+                    &norm_outcome,
+                    &t1_owned,
+                    &t0_owned,
+                    at_days,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+
+        Ok((
+            PyArray1::from_vec(py, res.conditional_hr),
+            PyArray1::from_vec(py, res.conditional_log_hr),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyfunction]
+    #[pyo3(signature = (
+        oracle_dir,
+        outcome,
+        treat_1,
+        treat_0,
+        horizon_days,
+        person_ids,
+        index_days
+    ))]
+    fn oracle_marginal_effect_from_parquet(
+        py: Python<'_>,
+        oracle_dir: &str,
+        outcome: &str,
+        treat_1: &str,
+        treat_0: &str,
+        horizon_days: f64,
+        person_ids: PyReadonlyArray1<'_, i64>,
+        index_days: PyReadonlyArray1<'_, i32>,
+    ) -> PyResult<HashMap<String, f64>> {
+        let pids = person_ids.as_slice()?.to_vec();
+        let idxs = index_days.as_slice()?.to_vec();
+        let dir_owned = oracle_dir.to_string();
+        let outcome_owned = outcome.to_string();
+        let t1_owned = treat_1.to_string();
+        let t0_owned = treat_0.to_string();
+
+        let m = py
+            .detach(move || {
+                let (meta, norm_outcome, cohort) = prepare_oracle_cohort_from_parquet(
+                    Path::new(&dir_owned),
+                    &pids,
+                    &idxs,
+                    &outcome_owned,
+                )?;
+                let view = cohort.as_view();
+                evaluate_marginal_effect(
+                    &meta.spec,
+                    &view,
+                    &norm_outcome,
+                    &t1_owned,
+                    &t0_owned,
+                    horizon_days,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+
+        let mut out = HashMap::with_capacity(12);
+        out.insert("n_alive_at_index".to_string(), m.n_alive_at_index as f64);
+        out.insert("horizon_days".to_string(), m.horizon_days);
+        out.insert("mean_risk_treated".to_string(), m.mean_risk_treated);
+        out.insert("mean_risk_comparator".to_string(), m.mean_risk_comparator);
+        out.insert("marginal_rd".to_string(), m.marginal_rd);
+        out.insert("marginal_rr".to_string(), m.marginal_rr);
+        out.insert("marginal_log_rr".to_string(), m.marginal_log_rr);
+        out.insert("rmst_treated".to_string(), m.rmst_treated);
+        out.insert("rmst_comparator".to_string(), m.rmst_comparator);
+        out.insert("rmst_diff".to_string(), m.rmst_diff);
+        out.insert(
+            "pseudo_true_marginal_cox_hr".to_string(),
+            m.pseudo_true_marginal_cox_hr,
+        );
+        out.insert(
+            "pseudo_true_marginal_log_hr".to_string(),
+            m.pseudo_true_marginal_log_hr,
+        );
+        Ok(out)
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(native_version, m)?)?;
@@ -305,6 +523,10 @@ mod pybindings {
         m.add_function(wrap_pyfunction!(generate_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_evaluate_risk, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_structural_hr, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_structural_hr_from_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_evaluate_from_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_conditional_hr_from_parquet, m)?)?;
+        m.add_function(wrap_pyfunction!(oracle_marginal_effect_from_parquet, m)?)?;
         Ok(())
     }
 }

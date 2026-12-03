@@ -1,6 +1,7 @@
 export(omopsimCdm)
 export(omopsimCliPath)
 export(omopsimConnectionDetails)
+export(omopsimEvaluateOracleRisk)
 export(omopsimGenerate)
 export(omopsimInfo)
 export(omopsimLoadParquetToDuckdb)

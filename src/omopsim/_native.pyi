@@ -66,3 +66,42 @@ def oracle_structural_hr(
     treat_1: str,
     treat_0: str,
 ) -> float: ...
+def oracle_structural_hr_from_parquet(
+    oracle_dir: str,
+    outcome: str,
+    treat_1: str,
+    treat_0: str,
+) -> float: ...
+def oracle_evaluate_from_parquet(
+    oracle_dir: str,
+    outcome: str,
+    horizon_days: float,
+    intervention: str,
+    person_ids: NDArray[np.int64],
+    index_days: NDArray[np.int32],
+    peer_intervention: str | None = None,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]: ...
+def oracle_conditional_hr_from_parquet(
+    oracle_dir: str,
+    outcome: str,
+    treat_1: str,
+    treat_0: str,
+    at_days: float,
+    person_ids: NDArray[np.int64],
+    index_days: NDArray[np.int32],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+def oracle_marginal_effect_from_parquet(
+    oracle_dir: str,
+    outcome: str,
+    treat_1: str,
+    treat_0: str,
+    horizon_days: float,
+    person_ids: NDArray[np.int64],
+    index_days: NDArray[np.int32],
+) -> dict[str, float]: ...

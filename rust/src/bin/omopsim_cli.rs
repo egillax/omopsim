@@ -4,21 +4,32 @@
 //! vocabulary Parquets, and chunk-parallel Rust engine as the Python bindings.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use _native::biology::BG_COND_MAX_COUNT;
+use _native::calendar::{days_to_ymd, parse_iso_date};
 use _native::core_vocab::{
     athena_dir_content_sha256, core_vocab_content_sha256, write_embedded_core_vocab,
     V54_CORE_VOCAB_FILES, V55_EXTRA_CORE_VOCAB_FILES,
 };
+use _native::oracle::evaluate_risk_batch;
+use _native::oracle_prep::prepare_oracle_cohort_from_parquet;
 use _native::presets::{
     bio_spec_sha256, default_simulation_spec, spec_canonical_json_and_sha256,
 };
 use _native::spec::{SimulationSpec, DEFAULT_DGP_VERSION};
 use _native::vocab_index::VocabIndex;
 use _native::writer::generate_to_parquet;
+use arrow_array::{
+    Array, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
 
 fn print_usage() {
     eprintln!(
@@ -27,8 +38,9 @@ fn print_usage() {
          USAGE:\n\
            omopsim-cli info\n\
            omopsim-cli generate --out <DIR> [OPTIONS]\n\
+           omopsim-cli oracle --oracle-dir <DIR> --cohort <CSV|PARQUET> --outcome <STR> [OPTIONS]\n\
          \n\
-         OPTIONS:\n\
+         GENERATE OPTIONS:\n\
            --config <PATH>            Load a SimulationSpec JSON config file\n\
            --n <INT>                  Number of patients (default: 10000)\n\
            --site <PRESET>            Site preset: gp | claims | ehr | linked (default: gp)\n\
@@ -43,7 +55,16 @@ fn print_usage() {
            --athena-dir <DIR>         Use compiled Tier-1 Athena Parquet directory\n\
            --threads <INT>            Rayon worker threads (default: auto)\n\
            --no-oracle                Skip oracle/ sidecar generation\n\
-           --out <DIR>                Output root directory (creates cdm/ and oracle/)",
+           --out <DIR>                Output root directory (creates cdm/ and oracle/)\n\
+         \n\
+         ORACLE OPTIONS:\n\
+           --oracle-dir <DIR>         Path to oracle/ directory (or dataset root containing oracle/)\n\
+           --cohort <CSV|PARQUET>     Cohort table with person_id/subject_id and cohort_start_date/index_date\n\
+           --outcome <STR>            Target outcome (gi_bleed, stroke, ami, death, negative_control:k, custom_tco:name)\n\
+           --horizon <DAYS>           Forward risk horizon in days (default: 365)\n\
+           --intervention <STR>       Counterfactual intervention or 'observed' (default: observed)\n\
+           --peer-intervention <STR>  Optional peer intervention to disambiguate 'none'\n\
+           --out <CSV|PARQUET>        Output file path (defaults to CSV on stdout)",
         env!("CARGO_PKG_VERSION"),
         DEFAULT_DGP_VERSION,
     );
@@ -255,6 +276,266 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
+    let is_parquet = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+    if is_parquet {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open cohort parquet {}: {e}", path.display()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| format!("failed to read cohort parquet {}: {e}", path.display()))?
+            .build()
+            .map_err(|e| format!("failed to build parquet reader: {e}"))?;
+        let mut pids = Vec::new();
+        let mut idxs = Vec::new();
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| format!("cohort parquet read error: {e}"))?;
+            let pid_col = batch
+                .column_by_name("person_id")
+                .or_else(|| batch.column_by_name("subject_id"))
+                .ok_or("cohort parquet requires 'person_id' or 'subject_id' column")?;
+            let date_col = batch
+                .column_by_name("cohort_start_date")
+                .or_else(|| batch.column_by_name("index_date"))
+                .ok_or("cohort parquet requires 'cohort_start_date' or 'index_date' column")?;
+            for r in 0..batch.num_rows() {
+                let pid = if let Some(a) = pid_col.as_any().downcast_ref::<Int64Array>() {
+                    a.value(r)
+                } else if let Some(a) = pid_col.as_any().downcast_ref::<Int32Array>() {
+                    i64::from(a.value(r))
+                } else {
+                    return Err("cohort person_id column must be Int64 or Int32".to_string());
+                };
+                let day = if let Some(a) = date_col.as_any().downcast_ref::<Date32Array>() {
+                    a.value(r)
+                } else if let Some(a) = date_col.as_any().downcast_ref::<Int32Array>() {
+                    a.value(r)
+                } else if let Some(a) = date_col.as_any().downcast_ref::<StringArray>() {
+                    parse_iso_date(a.value(r).trim())?
+                } else {
+                    return Err(
+                        "cohort date column must be Date32, Int32 epoch day, or ISO Utf8"
+                            .to_string(),
+                    );
+                };
+                pids.push(pid);
+                idxs.push(day);
+            }
+        }
+        return Ok((pids, idxs));
+    }
+
+    // CSV input
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read cohort CSV {}: {e}", path.display()))?;
+    let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
+    let header_line = lines.next().ok_or("cohort CSV is empty")?;
+    let headers: Vec<String> = header_line
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .collect();
+    let pid_idx = headers
+        .iter()
+        .position(|h| h == "person_id" || h == "subject_id")
+        .ok_or("cohort CSV requires 'person_id' or 'subject_id' header")?;
+    let date_idx = headers
+        .iter()
+        .position(|h| h == "cohort_start_date" || h == "index_date")
+        .ok_or("cohort CSV requires 'cohort_start_date' or 'index_date' header")?;
+
+    let mut pids = Vec::new();
+    let mut idxs = Vec::new();
+    for (line_no, line) in lines.enumerate() {
+        let fields: Vec<&str> = line.split(',').collect();
+        if fields.len() <= pid_idx || fields.len() <= date_idx {
+            return Err(format!("malformed CSV row {}", line_no + 2));
+        }
+        let pid_str = fields[pid_idx].trim().trim_matches('"');
+        let date_str = fields[date_idx].trim().trim_matches('"');
+        let pid: i64 = pid_str
+            .parse()
+            .map_err(|e| format!("invalid person_id '{pid_str}' on row {}: {e}", line_no + 2))?;
+        let day = if let Ok(d) = date_str.parse::<i32>() {
+            d
+        } else {
+            parse_iso_date(date_str)?
+        };
+        pids.push(pid);
+        idxs.push(day);
+    }
+    Ok((pids, idxs))
+}
+
+fn fmt_iso_day(day: i32) -> String {
+    let (y, m, d) = days_to_ymd(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn run_oracle(args: &[String]) -> Result<(), String> {
+    let mut oracle_dir: Option<PathBuf> = None;
+    let mut cohort_path: Option<PathBuf> = None;
+    let mut outcome: Option<String> = None;
+    let mut horizon: f64 = 365.0;
+    let mut intervention = "observed".to_string();
+    let mut peer_intervention: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: &mut usize, name: &str| -> Result<&str, String> {
+            *idx += 1;
+            args.get(*idx)
+                .map(String::as_str)
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        match flag {
+            "--oracle-dir" => oracle_dir = Some(PathBuf::from(next(&mut i, "--oracle-dir")?)),
+            "--cohort" => cohort_path = Some(PathBuf::from(next(&mut i, "--cohort")?)),
+            "--outcome" => outcome = Some(next(&mut i, "--outcome")?.to_string()),
+            "--horizon" | "--horizon-days" => {
+                horizon = next(&mut i, "--horizon")?
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --horizon: {e}"))?;
+            }
+            "--intervention" => intervention = next(&mut i, "--intervention")?.to_string(),
+            "--peer-intervention" => {
+                peer_intervention = Some(next(&mut i, "--peer-intervention")?.to_string())
+            }
+            "--out" | "-o" => out_path = Some(PathBuf::from(next(&mut i, "--out")?)),
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let raw_dir =
+        oracle_dir.ok_or_else(|| "required argument --oracle-dir <DIR> was not provided".to_string())?;
+    let eff_oracle_dir = if raw_dir.join("oracle_metadata.parquet").is_file() {
+        raw_dir
+    } else if raw_dir.join("oracle").join("oracle_metadata.parquet").is_file() {
+        raw_dir.join("oracle")
+    } else {
+        return Err(format!(
+            "oracle_metadata.parquet not found under {}",
+            raw_dir.display()
+        ));
+    };
+    let cpath = cohort_path
+        .ok_or_else(|| "required argument --cohort <CSV|PARQUET> was not provided".to_string())?;
+    let outcome_str =
+        outcome.ok_or_else(|| "required argument --outcome <STR> was not provided".to_string())?;
+
+    let (pids, idxs) = read_cohort_file(&cpath)?;
+    let (meta, norm_outcome, cohort) =
+        prepare_oracle_cohort_from_parquet(&eff_oracle_dir, &pids, &idxs, &outcome_str)?;
+    let view = cohort.as_view();
+    let res = evaluate_risk_batch(
+        &meta.spec,
+        &view,
+        &norm_outcome,
+        horizon,
+        &intervention,
+        peer_intervention.as_deref(),
+    )?;
+
+    if let Some(out) = out_path {
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let is_parquet = out
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+        if is_parquet {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("person_id", DataType::Int64, false),
+                Field::new("cohort_start_date", DataType::Date32, false),
+                Field::new("true_risk", DataType::Float64, false),
+                Field::new("true_risk_se", DataType::Float64, false),
+                Field::new("true_survival", DataType::Float64, false),
+                Field::new("true_competing_death_risk", DataType::Float64, false),
+                Field::new("true_annual_hazard", DataType::Float64, false),
+            ]));
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(pids)),
+                Arc::new(Date32Array::from(idxs)),
+                Arc::new(Float64Array::from(res.true_risk)),
+                Arc::new(Float64Array::from(res.true_risk_se)),
+                Arc::new(Float64Array::from(res.true_survival)),
+                Arc::new(Float64Array::from(res.true_competing_death_risk)),
+                Arc::new(Float64Array::from(res.true_annual_hazard)),
+            ];
+            let batch = RecordBatch::try_new(schema.clone(), cols)
+                .map_err(|e| format!("failed to build output batch: {e}"))?;
+            let f = File::create(&out)
+                .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
+            let mut writer = ArrowWriter::try_new(f, schema, None)
+                .map_err(|e| format!("failed to init parquet writer: {e}"))?;
+            writer
+                .write(&batch)
+                .map_err(|e| format!("failed writing parquet output: {e}"))?;
+            writer
+                .close()
+                .map_err(|e| format!("failed closing parquet output: {e}"))?;
+        } else {
+            let f = File::create(&out)
+                .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
+            let mut w = BufWriter::new(f);
+            writeln!(
+                w,
+                "person_id,cohort_start_date,true_risk,true_risk_se,true_survival,true_competing_death_risk,true_annual_hazard"
+            )
+            .map_err(|e| format!("write error: {e}"))?;
+            for k in 0..pids.len() {
+                writeln!(
+                    w,
+                    "{},{},{:.17},{:.17},{:.17},{:.17},{:.17}",
+                    pids[k],
+                    fmt_iso_day(idxs[k]),
+                    res.true_risk[k],
+                    res.true_risk_se[k],
+                    res.true_survival[k],
+                    res.true_competing_death_risk[k],
+                    res.true_annual_hazard[k],
+                )
+                .map_err(|e| format!("write error: {e}"))?;
+            }
+        }
+    } else {
+        let stdout = io::stdout();
+        let mut w = BufWriter::new(stdout.lock());
+        writeln!(
+            w,
+            "person_id,cohort_start_date,true_risk,true_risk_se,true_survival,true_competing_death_risk,true_annual_hazard"
+        )
+        .map_err(|e| format!("write error: {e}"))?;
+        for k in 0..pids.len() {
+            writeln!(
+                w,
+                "{},{},{:.17},{:.17},{:.17},{:.17},{:.17}",
+                pids[k],
+                fmt_iso_day(idxs[k]),
+                res.true_risk[k],
+                res.true_risk_se[k],
+                res.true_survival[k],
+                res.true_competing_death_risk[k],
+                res.true_annual_hazard[k],
+            )
+            .map_err(|e| format!("write error: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -277,11 +558,12 @@ fn main() -> ExitCode {
             Ok(())
         }
         "generate" => run_generate(&args[1..]),
+        "oracle" => run_oracle(&args[1..]),
         "-h" | "--help" => {
             print_usage();
             Ok(())
         }
-        other => Err(format!("unknown subcommand '{other}'; expected 'generate' or 'info'")),
+        other => Err(format!("unknown subcommand '{other}'; expected 'generate', 'oracle', or 'info'")),
     };
 
     match res {
