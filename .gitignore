@@ -18,3 +18,7 @@ site/
 rust/target/
 src/omopsim/_native*.so
 src/omopsim/_native*.pyd
+runs/
+r-lib/
+r-lib-dev/
+*.log
