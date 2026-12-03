@@ -10,9 +10,11 @@ from typing import Any, Literal
 
 from omopsim._errors import SpecificationError
 
-AgeDistribution = Literal["general_adult", "us_adult", "eu_gp", "elderly_medicare", "all_ages"]
+AgeDistribution = Literal[
+    "general_adult", "us_adult", "us_commercial", "eu_gp", "elderly_medicare", "all_ages"
+]
 _VALID_AGE_DISTS: frozenset[str] = frozenset(
-    {"general_adult", "us_adult", "eu_gp", "elderly_medicare", "all_ages"}
+    {"general_adult", "us_adult", "us_commercial", "eu_gp", "elderly_medicare", "all_ages"}
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_POPULATION_N = 100_000_000

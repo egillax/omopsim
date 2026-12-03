@@ -24,11 +24,13 @@ from omopsim._errors import SpecificationError
 if TYPE_CHECKING:
     from omopsim.oracle import OracleHandle
 
-EffectScale = Literal["risk_difference", "risk_ratio", "log_risk_ratio", "log_hr"]
+EffectScale = Literal[
+    "risk_difference", "risk_ratio", "log_risk_ratio", "log_hr", "marginal_log_hr"
+]
 WeightingMode = Literal["cohort_size", "equal", "inverse_variance", "custom"]
 
 _VALID_SCALES: frozenset[str] = frozenset(
-    {"risk_difference", "risk_ratio", "log_risk_ratio", "log_hr"}
+    {"risk_difference", "risk_ratio", "log_risk_ratio", "log_hr", "marginal_log_hr"}
 )
 _VALID_WEIGHTINGS: frozenset[str] = frozenset(
     {"cohort_size", "equal", "inverse_variance", "custom"}
@@ -47,6 +49,19 @@ _OUTCOME_CANONICAL: dict[str, str] = {
     "mi": "ami",
     "acute_myocardial_infarction": "ami",
     "312327": "ami",
+    "chf": "chf",
+    "heart_failure": "chf",
+    "congestive_heart_failure": "chf",
+    "316139": "chf",
+    "ckd": "ckd",
+    "chronic_kidney_disease": "ckd",
+    "46271022": "ckd",
+    "dementia": "dementia",
+    "4182210": "dementia",
+    "sepsis": "sepsis",
+    "132797": "sepsis",
+    "nausea": "nausea",
+    "31967": "nausea",
     "death": "death",
     "all_cause_death": "death",
     "mortality": "death",
@@ -690,6 +705,53 @@ class NetworkOracleHandle:
                 norm_cohort = _normalize_cohort_table(cohort)
                 n_site = int(norm_cohort.num_rows)
                 if n_site == 0:
+                    continue
+
+                if scale == "marginal_log_hr":
+                    me = handle.marginal_effect(
+                        norm_cohort,
+                        outcome,
+                        target,
+                        comparator,
+                        horizon_days=horizon_f,
+                    )
+                    n_site = int(me.n_alive_at_index)
+                    if n_site == 0:
+                        continue
+                    r1_bar = float(me.mean_risk_treated)
+                    r0_bar = float(me.mean_risk_comparator)
+                    if not math.isfinite(me.pseudo_true_marginal_log_hr):
+                        raise SpecificationError(
+                            f"Site {sid!r} returned non-finite marginal log-HR "
+                            f"({me.pseudo_true_marginal_log_hr}) for {outcome!r}"
+                        )
+                    effect = float(me.pseudo_true_marginal_log_hr)
+                    se_mc = 0.0
+                    if is_death:
+                        structural_log_hr = None
+                    else:
+                        try:
+                            hr_val = handle.true_hr(outcome, target, comparator)
+                        except SpecificationError:
+                            structural_log_hr = None
+                        else:
+                            structural_log_hr = (
+                                float(math.log(hr_val))
+                                if math.isfinite(hr_val) and hr_val > 0.0
+                                else None
+                            )
+                    raw_records.append(
+                        (
+                            sid,
+                            n_site,
+                            effect,
+                            se_mc,
+                            r1_bar,
+                            r0_bar,
+                            structural_log_hr,
+                            handle.bio_spec_sha256(),
+                        )
+                    )
                     continue
 
                 cf = handle.counterfactuals(

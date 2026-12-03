@@ -646,10 +646,10 @@ class NetworkSimulation:
         if (
             isinstance(self.dgp_version, bool)
             or not isinstance(self.dgp_version, int)
-            or self.dgp_version not in (1, 2)
+            or self.dgp_version not in (1, 2, 3)
         ):
             raise SpecificationError(
-                f"NetworkSimulation.dgp_version must be 1 or 2, got {self.dgp_version!r}"
+                f"NetworkSimulation.dgp_version must be 1, 2, or 3, got {self.dgp_version!r}"
             )
         _validate_u64_seed(self.seed, "NetworkSimulation.seed")
         if (

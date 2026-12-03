@@ -48,6 +48,7 @@ from omopsim.site import (
     EtlQuirks,
     InpatientConfig,
     MisclassificationProfile,
+    ObservationWeights,
     SiteCalendarShock,
     SiteProfile,
 )
@@ -113,6 +114,7 @@ __all__ = [
     "NetworkSimulation",
     "NetworkSite",
     "NonlinearHazardConfig",
+    "ObservationWeights",
     "OmopsimError",
     "OracleHandle",
     "PathwayOverride",

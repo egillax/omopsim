@@ -536,12 +536,12 @@ omopsimLoadParquetToSqlite <- function(
 #' @param n Number of patients to simulate (ignored when `configPath` is supplied).
 #' @param site Built-in site preset: `"gp"`, `"claims"`, `"ehr"`, or `"linked"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
-#' @param dgpVersion DGP reproducibility version (`1` or `2`).
+#' @param dgpVersion DGP reproducibility version (`1`, `2`, or `3`).
 #' @param seed Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 #'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
 #' @param calendarEnd Study end date (`YYYY-MM-DD`).
-#' @param ageDist Age pyramid preset (`"general_adult"`, `"us_adult"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).
+#' @param ageDist Age pyramid preset (`"general_adult"`, `"us_adult"`, `"us_commercial"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).
 #' @param personIdOffset Non-negative writer-only additive offset on emitted `person_id`s
 #'   (numeric up to `2^53 - 1`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).
 #' @param allowInt64Keys Logical flag; when `TRUE`, passes `--allow-int64-keys` to

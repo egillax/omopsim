@@ -9,7 +9,8 @@
 use rayon::prelude::*;
 
 use crate::biology::{
-    COND_AMI, COND_GIBLEED, COND_STROKE, DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS,
+    COND_AMI, COND_CHF, COND_CKD, COND_DEMENTIA, COND_GIBLEED, COND_NAUSEA, COND_SEPSIS,
+    COND_STROKE, DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
@@ -59,6 +60,10 @@ pub const FLAG_HAS_STROKE: u32 = 1 << 15;
 pub const FLAG_EVER_NSAID: u32 = 1 << 16;
 pub const FLAG_ON_PPI: u32 = 1 << 17;
 pub const FLAG_HAS_PRIOR_TARGET_NC: u32 = 1 << 18;
+pub const FLAG_HAS_DEPRESSION: u32 = 1 << 19;
+pub const FLAG_HAS_NAUSEA: u32 = 1 << 20;
+pub const FLAG_EVER_AD: u32 = 1 << 21;
+pub const FLAG_ACTIVE_AD: u32 = 1 << 22;
 
 /// Sentinel for absent date in `i32` epoch-day arrays.
 pub const NO_DAY: i32 = i32::MIN;
@@ -72,6 +77,11 @@ pub enum OracleOutcome {
     GiBleed,
     Stroke,
     Ami,
+    Chf,
+    Ckd,
+    Dementia,
+    Sepsis,
+    Nausea,
     Death,
     NegativeControl(usize),
     CustomTco(usize),
@@ -84,6 +94,11 @@ impl OracleOutcome {
             "gi_bleed" | "gibleed" | "192671" => Ok(Self::GiBleed),
             "stroke" | "ischemic_stroke" | "443454" => Ok(Self::Stroke),
             "ami" | "mi" | "312327" => Ok(Self::Ami),
+            "chf" | "heart_failure" | "congestive_heart_failure" | "316139" => Ok(Self::Chf),
+            "ckd" | "chronic_kidney_disease" | "46271022" => Ok(Self::Ckd),
+            "dementia" | "4182210" => Ok(Self::Dementia),
+            "sepsis" | "132797" => Ok(Self::Sepsis),
+            "nausea" | "31967" => Ok(Self::Nausea),
             "death" | "all_cause_death" | "mortality" => Ok(Self::Death),
             other => {
                 if let Some(rest) = other.strip_prefix("negative_control:") {
@@ -103,7 +118,8 @@ impl OracleOutcome {
                     }
                 }
                 Err(format!(
-                    "unsupported oracle outcome '{name}'; expected 'gi_bleed', 'stroke', 'ami', 'death', \
+                    "unsupported oracle outcome '{name}'; expected 'gi_bleed', 'stroke', 'ami', \
+                     'chf', 'ckd', 'dementia', 'sepsis', 'nausea', 'death', \
                      'negative_control:<0..{}>', 'custom_tco:<name>', or a valid outcome concept_id",
                     MAX_NEGATIVE_CONTROLS - 1
                 ))
@@ -132,7 +148,17 @@ impl OracleOutcome {
             ));
         }
         if let Ok(cid) = lower.parse::<i32>() {
-            if !matches!(cid, COND_GIBLEED | COND_STROKE | COND_AMI) {
+            if !matches!(
+                cid,
+                COND_GIBLEED
+                    | COND_STROKE
+                    | COND_AMI
+                    | COND_CHF
+                    | COND_CKD
+                    | COND_DEMENTIA
+                    | COND_SEPSIS
+                    | COND_NAUSEA
+            ) {
                 if let Some(idx) = spec
                     .clinical
                     .custom_tcos
@@ -304,6 +330,8 @@ pub struct OracleCohortView<'a> {
     pub t2dm_rec_days: Option<&'a [i32]>,
     pub afib_rec_days: Option<&'a [i32]>,
     pub oa_rec_days: Option<&'a [i32]>,
+    pub dep_onset_days: Option<&'a [i32]>,
+    pub dep_rec_days: Option<&'a [i32]>,
     pub last_sccs_ev_days: Option<&'a [i32]>,
     pub sccs_recent_ev_days: Option<&'a [Vec<i32>]>,
     pub sccs_recent_exp_days: Option<&'a [Vec<i32>]>,
@@ -369,6 +397,8 @@ impl<'a> OracleCohortView<'a> {
             self.t2dm_rec_days,
             self.afib_rec_days,
             self.oa_rec_days,
+            self.dep_onset_days,
+            self.dep_rec_days,
             self.last_sccs_ev_days,
             self.bp_drug_start_days,
             self.met_start_days,
@@ -479,11 +509,13 @@ struct ForwardState<'a> {
     t2dm_day: Option<i32>,
     ckd_day: Option<i32>,
     cad_day: Option<i32>,
+    ami_day: Option<i32>,
     afib_day: Option<i32>,
     ulcer_day: Option<i32>,
     bp_drug_start: Option<i32>,
     met_start: Option<i32>,
     dm2_start: Option<i32>,
+    ad_nausea_window: Option<(i32, i32)>,
     nsaid_arm: NsaidArm,
     nsaid_window: Option<(i32, i32)>,
     nsaid_tx_start: i32,
@@ -661,7 +693,46 @@ fn build_competing_segments(
                 }
             }
         }
-        OracleOutcome::NegativeControl(_) | OracleOutcome::Death => {}
+        OracleOutcome::Chf => {
+            push_cut(age_gate_day(birth_day, 18.0));
+            if let Some(d) = state.ami_day {
+                push_cut(d);
+            }
+        }
+        OracleOutcome::Ckd => {
+            push_cut(age_gate_day(birth_day, 18.0));
+            if let Some(d) = state.t2dm_day {
+                push_cut(d);
+            }
+            if let Some(ou) = state.ou_chain {
+                let mut oc = Vec::with_capacity(32);
+                ou.push_knot_cuts(t_start_i, t_end_i, &mut oc);
+                for d in oc {
+                    push_cut(d);
+                }
+                for d in [
+                    state.htn_day,
+                    state.bp_drug_start,
+                    state.met_start,
+                    state.dm2_start,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    push_cut(d);
+                }
+            }
+        }
+        OracleOutcome::Dementia => {
+            push_cut(age_gate_day(birth_day, 55.0));
+        }
+        OracleOutcome::Nausea => {
+            if let Some((s, e)) = state.ad_nausea_window {
+                push_cut(s);
+                push_cut(e);
+            }
+        }
+        OracleOutcome::Sepsis | OracleOutcome::NegativeControl(_) | OracleOutcome::Death => {}
     }
     if !spec.clinical.calendar_shocks.is_empty() {
         let mut shock_cuts = Vec::new();
@@ -675,7 +746,16 @@ fn build_competing_segments(
             OracleOutcome::Ami => {
                 push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut shock_cuts);
             }
-            OracleOutcome::NegativeControl(_) | OracleOutcome::CustomTco(_) | OracleOutcome::Death => {}
+            OracleOutcome::Dementia => {
+                push_clinical_shock_cuts(spec, "aging_dementia", &mut shock_cuts);
+            }
+            OracleOutcome::Chf
+            | OracleOutcome::Ckd
+            | OracleOutcome::Sepsis
+            | OracleOutcome::Nausea
+            | OracleOutcome::NegativeControl(_)
+            | OracleOutcome::CustomTco(_)
+            | OracleOutcome::Death => {}
         }
         for d in shock_cuts {
             push_cut(d);
@@ -687,6 +767,9 @@ fn build_competing_segments(
 
     let age18_d = age_gate_day(birth_day, 18.0);
     let age25_d = age_gate_day(birth_day, 25.0);
+    let age55_d = age_gate_day(birth_day, 55.0);
+    let female_f = if is_female { 1.0 } else { 0.0 };
+    let nausea_rate = 0.11 * (0.25 * female_f + 0.25 * u[2] + 0.20 * u[4]).exp();
     let gi_refractory_end = if last_gi_day != NO_DAY {
         last_gi_day.saturating_add(GI_BLEED_REFRACTORY_DAYS)
     } else {
@@ -731,6 +814,32 @@ fn build_competing_segments(
             local_pid,
         );
         nonlinear_lab_log_hr(nl, LabHazardKind::Cardiovascular, hba1c, sbp, egfr).exp()
+    };
+    let renal_lab_mult = |s_i: i32| -> f64 {
+        let Some(ou) = state.ou_chain else {
+            return 1.0;
+        };
+        let hba1c = ou.hba1c_at(
+            s_i,
+            u,
+            state.t2dm_day,
+            state.met_start,
+            state.dm2_start,
+            true,
+            spec.seed,
+            local_pid,
+        );
+        let sbp = ou.sbp_at(
+            s_i,
+            birth_day,
+            u,
+            state.htn_day,
+            state.bp_drug_start,
+            true,
+            spec.seed,
+            local_pid,
+        );
+        nonlinear_lab_log_hr(nl, LabHazardKind::RenalMicro, hba1c, sbp, 90.0).exp()
     };
 
     let mut segs = Vec::with_capacity(cuts.len());
@@ -865,6 +974,49 @@ fn build_competing_segments(
                             * clinical_shock_multiplier(spec, "cardiometabolic_renal", s_i)
                     }
                 }
+                OracleOutcome::Chf => {
+                    if s_i < age18_d {
+                        0.0
+                    } else {
+                        chf_annual_rate(
+                            u,
+                            age.max(18.0),
+                            state.ami_day.is_some_and(|ad| s_i >= ad),
+                            spec,
+                        )
+                    }
+                }
+                OracleOutcome::Ckd => {
+                    if s_i < age18_d {
+                        0.0
+                    } else {
+                        ckd_annual_rate(
+                            u,
+                            age.max(18.0),
+                            state.t2dm_day.is_some_and(|td| s_i >= td),
+                            spec,
+                        ) * renal_lab_mult(s_i)
+                    }
+                }
+                OracleOutcome::Dementia => {
+                    if s_i < age55_d {
+                        0.0
+                    } else {
+                        dementia_annual_rate(u, age.max(55.0), spec)
+                            * clinical_shock_multiplier(spec, "aging_dementia", s_i)
+                    }
+                }
+                OracleOutcome::Nausea => {
+                    if state
+                        .ad_nausea_window
+                        .is_some_and(|(a, b)| s_i >= a && s_i < b)
+                    {
+                        nausea_rate
+                    } else {
+                        0.0
+                    }
+                }
+                OracleOutcome::Sepsis => 0.0,
                 OracleOutcome::NegativeControl(nc_idx) => {
                     negative_control_annual_rate(nc_idx, age, care_seeking, u[4], u_unobs, spec)
                 }
@@ -1032,6 +1184,144 @@ fn integrate_trajectory_checkpoints(
     exact_competing_risk_piecewise_checkpoints(birth_day, base_death_eta, &segs, checkpoints)
 }
 
+/// Exact discrete-jump competing-risk integrator for recurrent post-pneumonia Sepsis.
+///
+/// `sepsis_jumps` is a strictly sorted slice of `(day, cond_jump_prob)` pairs in
+/// `[win_start, t_end_f)` where `cond_jump_prob = P(sepsis on day | no sepsis on earlier days)`.
+/// Because Layer-1 truncates events via `onset_day <= true_death_day` (`T_death >= day`),
+/// a sepsis jump on integer day `d` survives competing mortality iff `T_death >= f64::from(d)`.
+/// Guarantees exact partition of unity `true_risk + true_competing_death_risk + true_survival == 1.0`.
+#[allow(clippy::too_many_arguments)]
+fn integrate_sepsis_discrete(
+    sepsis_jumps: &[(i32, f64)],
+    death_mods: &[DeathModifier],
+    win_start: i32,
+    t_end_f: f64,
+    cal_start: i32,
+    birth_day: i32,
+    base_death_eta: f64,
+    initial_event_rate: f64,
+    checkpoints: &[f64],
+) -> (CompetingRiskSummary, Vec<(f64, f64)>) {
+    let eff_start_f = f64::from(win_start).max(f64::from(cal_start));
+    if t_end_f <= eff_start_f {
+        return (
+            CompetingRiskSummary {
+                true_risk: 0.0,
+                true_survival: 1.0,
+                true_competing_death_risk: 0.0,
+                true_annual_hazard: initial_event_rate,
+            },
+            vec![(0.0, 1.0); checkpoints.len()],
+        );
+    }
+    let death_start_f = eff_start_f.max(f64::from(cal_start.saturating_add(1)));
+
+    let mut query_times = Vec::with_capacity(sepsis_jumps.len() + checkpoints.len() + 1);
+    for &(d, _) in sepsis_jumps {
+        let df = f64::from(d);
+        if df >= eff_start_f && df < t_end_f {
+            query_times.push(df);
+        }
+    }
+    for &cp in checkpoints {
+        query_times.push(cp.clamp(eff_start_f, t_end_f));
+    }
+    query_times.push(t_end_f);
+    query_times.sort_by(|a, b| a.total_cmp(b));
+    query_times.dedup();
+
+    let sd_vals: Vec<f64> = if t_end_f <= death_start_f {
+        vec![1.0; query_times.len()]
+    } else {
+        exact_all_cause_death_piecewise_checkpoints(
+            death_start_f,
+            t_end_f,
+            birth_day,
+            base_death_eta,
+            death_mods,
+            &query_times,
+        )
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
+    };
+    let lookup_sd = |t: f64| -> f64 {
+        if t <= death_start_f {
+            return 1.0;
+        }
+        match query_times.binary_search_by(|x| x.total_cmp(&t)) {
+            Ok(i) => sd_vals[i],
+            Err(i) => sd_vals[i.min(sd_vals.len() - 1)],
+        }
+    };
+
+    let mut cum_risk = 0.0_f64;
+    let mut cum_death = 0.0_f64;
+    let mut s_ev = 1.0_f64;
+    let mut prev_sd = 1.0_f64;
+    let mut cp_out = Vec::with_capacity(checkpoints.len());
+    let mut j_idx = 0_usize;
+    let n_jumps = sepsis_jumps.len();
+
+    for &raw_cp in checkpoints {
+        let cp_t = raw_cp.clamp(eff_start_f, t_end_f);
+        while j_idx < n_jumps {
+            let (d, q) = sepsis_jumps[j_idx];
+            let df = f64::from(d);
+            if df >= cp_t {
+                break;
+            }
+            if df >= eff_start_f && df < t_end_f {
+                let sd = lookup_sd(df);
+                if sd < prev_sd {
+                    cum_death += s_ev * (prev_sd - sd);
+                    prev_sd = sd;
+                }
+                cum_risk += s_ev * prev_sd * q;
+                s_ev *= 1.0 - q;
+            }
+            j_idx += 1;
+        }
+        let sd_cp = lookup_sd(cp_t);
+        if sd_cp < prev_sd {
+            cum_death += s_ev * (prev_sd - sd_cp);
+            prev_sd = sd_cp;
+        }
+        cp_out.push((cum_risk.clamp(0.0, 1.0), (s_ev * prev_sd).clamp(0.0, 1.0)));
+    }
+
+    while j_idx < n_jumps {
+        let (d, q) = sepsis_jumps[j_idx];
+        let df = f64::from(d);
+        if df >= eff_start_f && df < t_end_f {
+            let sd = lookup_sd(df);
+            if sd < prev_sd {
+                cum_death += s_ev * (prev_sd - sd);
+                prev_sd = sd;
+            }
+            cum_risk += s_ev * prev_sd * q;
+            s_ev *= 1.0 - q;
+        }
+        j_idx += 1;
+    }
+    let sd_end = lookup_sd(t_end_f);
+    if sd_end < prev_sd {
+        cum_death += s_ev * (prev_sd - sd_end);
+        prev_sd = sd_end;
+    }
+    let true_survival = (s_ev * prev_sd).clamp(0.0, 1.0);
+    (
+        CompetingRiskSummary {
+            true_risk: cum_risk.clamp(0.0, 1.0),
+            true_survival,
+            true_competing_death_risk: cum_death.clamp(0.0, 1.0),
+            true_annual_hazard: initial_event_rate,
+        },
+        cp_out,
+    )
+}
+
 /// Evaluate exact conditional risk (and optional single-pass curve checkpoints) strictly from `F_{t_0}`.
 #[inline]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1099,6 +1389,10 @@ fn eval_one_impl(
     let ever_nsaid = (flags & FLAG_EVER_NSAID) != 0;
     let init_on_ppi = (flags & FLAG_ON_PPI) != 0;
     let has_prior_nc = (flags & FLAG_HAS_PRIOR_TARGET_NC) != 0;
+    let has_depression = (flags & FLAG_HAS_DEPRESSION) != 0;
+    let has_nausea = (flags & FLAG_HAS_NAUSEA) != 0;
+    let ever_ad = (flags & FLAG_EVER_AD) != 0;
+    let active_ad = (flags & FLAG_ACTIVE_AD) != 0;
 
     let opt_day = |slice: Option<&[i32]>, fallback_has: bool| -> Option<i32> {
         match slice.map(|s| s[idx]) {
@@ -1112,6 +1406,7 @@ fn eval_one_impl(
     let init_ckd_onset = opt_day(cohort.ckd_onset_days, has_ckd);
     let init_afib_onset = opt_day(cohort.afib_onset_days, has_afib);
     let init_oa_onset = opt_day(cohort.oa_onset_days, has_oa);
+    let init_dep_onset = opt_day(cohort.dep_onset_days, has_depression);
     let init_htn_rec = match cohort.htn_rec_days.map(|s| s[idx]) {
         Some(d) if d != NO_DAY => Some(d),
         None if has_htn && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_htn_onset,
@@ -1130,6 +1425,13 @@ fn eval_one_impl(
     let init_oa_rec = match cohort.oa_rec_days.map(|s| s[idx]) {
         Some(d) if d != NO_DAY => Some(d),
         None if has_oa && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_oa_onset,
+        _ => None,
+    };
+    let init_dep_rec = match cohort.dep_rec_days.map(|s| s[idx]) {
+        Some(d) if d != NO_DAY => Some(d),
+        None if has_depression && spec.clinical.chronic_recognition_lag_days <= 0.0 => {
+            init_dep_onset
+        }
         _ => None,
     };
     let last_sccs_ev_day = cohort.last_sccs_ev_days.map_or(NO_DAY, |s| s[idx]);
@@ -1207,6 +1509,11 @@ fn eval_one_impl(
     let target_blocked = match outcome {
         OracleOutcome::Ami => has_ami,
         OracleOutcome::Stroke => has_stroke,
+        OracleOutcome::Chf => has_chf,
+        OracleOutcome::Ckd => has_ckd,
+        OracleOutcome::Dementia => has_dementia,
+        OracleOutcome::Nausea => has_nausea,
+        OracleOutcome::Sepsis => false,
         OracleOutcome::GiBleed => prior_gi_count >= 3,
         OracleOutcome::NegativeControl(nc_idx) => has_prior_nc || nc_idx >= effective_nc_len,
         OracleOutcome::CustomTco(tco_idx) => {
@@ -1372,6 +1679,32 @@ fn eval_one_impl(
     let age_t0 = year_bin_age(eff_t0, cal_start, birth_day);
     let age18_d = age_gate_day(birth_day, 18.0);
     let age25_d = age_gate_day(birth_day, 25.0);
+    let age55_d = age_gate_day(birth_day, 55.0);
+    let age_at_start =
+        ((i64::from(cal_start) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
+    let nausea_rate = 0.11 * (0.25 * female_f + 0.25 * u[2] + 0.20 * u[4]).exp();
+    let mut pending_sepsis_jumps: Vec<(i32, f64)> = Vec::new();
+    if outcome == OracleOutcome::Sepsis
+        && last_pneum_day != NO_DAY
+        && last_pneum_day <= t0
+        && t0 - last_pneum_day < 4
+        && (last_sepsis_day == NO_DAY || last_sepsis_day < last_pneum_day)
+    {
+        let age_p = ((i64::from(last_pneum_day) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR
+            - 50.0)
+            / 18.0;
+        let p_tot = sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4])
+            * sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p);
+        let elapsed = (t0 - last_pneum_day).clamp(0, 3) as usize;
+        let p_day = (p_tot * 0.25) / (1.0 - (elapsed as f64) * p_tot * 0.25).max(1e-12);
+        for r in 0..(4 - elapsed) {
+            let d = last_pneum_day + 1 + (elapsed + r) as i32;
+            if d >= win_start && d <= eff_cal_end && f64::from(d) < t_end_f {
+                let q = (p_day / (1.0 - (r as f64) * p_day).max(1e-12)).clamp(0.0, 1.0);
+                pending_sepsis_jumps.push((d, q));
+            }
+        }
+    }
     let eval_initial_rate = |ou_opt: Option<&AdaptedOuChain>| -> f64 {
         if target_blocked || win_start >= eff_cal_end_excl {
             return 0.0;
@@ -1571,6 +1904,84 @@ fn eval_one_impl(
                         * clinical_shock_multiplier(spec, "cardiometabolic_renal", eff_t0)
                 }
             }
+            OracleOutcome::Chf => {
+                if eff_t0 < age18_d {
+                    0.0
+                } else {
+                    chf_annual_rate(u, age_t0.max(18.0), has_ami, spec)
+                }
+            }
+            OracleOutcome::Ckd => {
+                if eff_t0 < age18_d {
+                    0.0
+                } else {
+                    let lab_mult = if let Some(ou) = ou_opt {
+                        let a1c = ou.hba1c_at(
+                            eff_t0,
+                            u,
+                            init_t2dm_onset,
+                            init_met_start,
+                            init_dm2_start,
+                            true,
+                            spec.seed,
+                            local_pid_i64,
+                        );
+                        let sbp = ou.sbp_at(
+                            eff_t0,
+                            birth_day,
+                            u,
+                            init_htn_onset,
+                            init_bp_start,
+                            true,
+                            spec.seed,
+                            local_pid_i64,
+                        );
+                        nonlinear_lab_log_hr(nl, LabHazardKind::RenalMicro, a1c, sbp, 90.0).exp()
+                    } else {
+                        1.0
+                    };
+                    ckd_annual_rate(u, age_t0.max(18.0), has_t2dm, spec) * lab_mult
+                }
+            }
+            OracleOutcome::Dementia => {
+                if eff_t0 < age55_d {
+                    0.0
+                } else {
+                    dementia_annual_rate(u, age_t0.max(55.0), spec)
+                        * clinical_shock_multiplier(spec, "aging_dementia", eff_t0)
+                }
+            }
+            OracleOutcome::Nausea => {
+                if active_ad {
+                    nausea_rate
+                } else {
+                    0.0
+                }
+            }
+            OracleOutcome::Sepsis => {
+                let pending_r = pending_sepsis_jumps
+                    .first()
+                    .filter(|&&(d, _)| d == eff_t0)
+                    .map_or(0.0, |&(_, q)| q * DAYS_PER_YEAR);
+                let pneum_ready = prior_pneum_count < 3
+                    && (last_pneum_day == NO_DAY || eff_t0 >= last_pneum_day.saturating_add(30));
+                let fut_r = if pneum_ready {
+                    let p_daily = pneumonia_base_daily_rate(u, age_t0, has_copd, spec)
+                        * clinical_shock_multiplier(spec, "respiratory_infection", eff_t0)
+                        + pneumonia_alpha_daily(u, age_at_start, has_copd)
+                            * hawkes_trigger_sum
+                            * (-0.14_f64).exp();
+                    let age_p = ((i64::from(eff_t0) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR
+                        - 50.0)
+                        / 18.0;
+                    let p_tot = sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4])
+                        * sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p);
+                    p_daily * DAYS_PER_YEAR * p_tot
+                } else {
+                    0.0
+                };
+                pending_r + fut_r
+            }
             OracleOutcome::NegativeControl(nc_idx) => {
                 negative_control_annual_rate(nc_idx, age_t0, care_seeking, u[4], u_unobs, spec)
             }
@@ -1647,11 +2058,17 @@ fn eval_one_impl(
         t2dm_day: init_t2dm_onset,
         ckd_day: init_ckd_onset,
         cad_day: if has_cad { Some(t0) } else { None },
+        ami_day: if has_ami { Some(t0) } else { None },
         afib_day: if has_afib { Some(t0) } else { None },
         ulcer_day: if has_ulcer { Some(t0) } else { None },
         bp_drug_start: init_bp_start,
         met_start: init_met_start,
         dm2_start: init_dm2_start,
+        ad_nausea_window: if active_ad {
+            Some((win_start, eff_cal_end_excl))
+        } else {
+            None
+        },
         nsaid_arm: base_nsaid_arm,
         nsaid_window: base_nsaid_win,
         nsaid_tx_start: base_nsaid_tx_start,
@@ -1665,26 +2082,24 @@ fn eval_one_impl(
         ou_chain: None,
         death_mods: base_death_mods.clone(),
     };
-    let base_summary = integrate_trajectory(
-        &base_state,
-        win_start,
-        t_end_f,
-        cal_start,
-        birth_day,
-        is_female,
-        u,
-        u_unobs,
-        care_seeking,
-        base_death_eta,
-        outcome,
-        target_blocked,
-        last_gi_day,
-        local_pid_i64,
-        initial_event_rate,
-        spec,
-    );
-    let base_curve = if n_cp > 0 && !nl.enabled {
-        integrate_trajectory_checkpoints(
+    let (base_summary, base_curve) = if outcome == OracleOutcome::Sepsis {
+        integrate_sepsis_discrete(
+            &pending_sepsis_jumps,
+            &base_state.death_mods,
+            win_start,
+            t_end_f,
+            cal_start,
+            birth_day,
+            base_death_eta,
+            initial_event_rate,
+            if n_cp > 0 && !nl.enabled {
+                &checkpoints_abs
+            } else {
+                &[]
+            },
+        )
+    } else {
+        let bs = integrate_trajectory(
             &base_state,
             win_start,
             t_end_f,
@@ -1699,11 +2114,32 @@ fn eval_one_impl(
             target_blocked,
             last_gi_day,
             local_pid_i64,
-            &checkpoints_abs,
+            initial_event_rate,
             spec,
-        )
-    } else {
-        Vec::new()
+        );
+        let bc = if n_cp > 0 && !nl.enabled {
+            integrate_trajectory_checkpoints(
+                &base_state,
+                win_start,
+                t_end_f,
+                cal_start,
+                birth_day,
+                is_female,
+                u,
+                u_unobs,
+                care_seeking,
+                base_death_eta,
+                outcome,
+                target_blocked,
+                last_gi_day,
+                local_pid_i64,
+                &checkpoints_abs,
+                spec,
+            )
+        } else {
+            Vec::new()
+        };
+        (bs, bc)
     };
 
     // Rao-Blackwellized forward conditioning over strictly future upstream transitions in
@@ -1711,10 +2147,9 @@ fn eval_one_impl(
     let f_start = win_start;
     let adult_f_start = f_start.max(age18_d);
     let age25_f_start = f_start.max(age25_d);
-    let age55_f_start = f_start.max(age_gate_day(birth_day, 55.0));
+    let age55_f_start = f_start.max(age55_d);
     let (resp_mult, _, _) = pathway_override(spec, "respiratory_infection");
-    let age_at_start =
-        ((i64::from(cal_start) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
+    let (dep_mult, _, _) = pathway_override(spec, "depression_mental_health");
     let covid_start = ymd_to_days(2020, 3, 1).max(f_start);
 
     let mut mean_risk = 0.0;
@@ -1905,6 +2340,8 @@ fn eval_one_impl(
         }
         let ckd_day = if has_ckd {
             init_ckd_onset
+        } else if outcome == OracleOutcome::Ckd {
+            None
         } else {
             let mut cuts: Vec<i32> = t2dm_day.into_iter().collect();
             if let Some(ref ou) = traj_ou {
@@ -2074,6 +2511,8 @@ fn eval_one_impl(
         };
         let dem_day = if has_dementia {
             Some(t0)
+        } else if outcome == OracleOutcome::Dementia {
+            None
         } else {
             let d = sample_pw_oracle(
                 &mut trng,
@@ -2501,8 +2940,8 @@ fn eval_one_impl(
         }
         let eff_ami_day = if has_ami { Some(t0) } else { future_ami };
 
-        // Future CHF -> chronic death shift
-        if !has_chf {
+        // Future CHF -> chronic death shift (self-excluded when target is CHF)
+        if outcome != OracleOutcome::Chf && !has_chf {
             let cuts: Vec<i32> = future_ami.into_iter().collect();
             if let Some(cd) = sample_pw_oracle(
                 &mut trng,
@@ -2786,7 +3225,8 @@ fn eval_one_impl(
 
         // Pre-index recent pneumonia (within 0..3 days before index, without prior post-pneumonia
         // sepsis) still carries a live 1..=4 day conditional probability of triggering sepsis.
-        if last_pneum_day != NO_DAY
+        if outcome != OracleOutcome::Sepsis
+            && last_pneum_day != NO_DAY
             && last_pneum_day <= t0
             && t0 - last_pneum_day < 4
             && (last_sepsis_day == NO_DAY || last_sepsis_day < last_pneum_day)
@@ -2819,6 +3259,11 @@ fn eval_one_impl(
             f_start.max(last_pneum_day.saturating_add(30))
         } else {
             f_start
+        };
+        let mut sepsis_jumps = if outcome == OracleOutcome::Sepsis {
+            pending_sepsis_jumps.clone()
+        } else {
+            Vec::new()
         };
         if rem_pneum > 0 && pneum_start < t_end {
             let mut p_cuts: Vec<i32> = copd_day.into_iter().collect();
@@ -2858,16 +3303,115 @@ fn eval_one_impl(
             for pd in p_days {
                 let age_p =
                     ((i64::from(pd) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR - 50.0) / 18.0;
-                let is_ip = trng.next_bernoulli(sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]));
-                if is_ip && trng.next_bernoulli(sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p)) {
-                    let sd = pd + 1 + (trng.next_uniform_open01() * 4.0) as i32;
-                    if sd <= eff_cal_end {
+                if outcome == OracleOutcome::Sepsis {
+                    let p_tot = sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4])
+                        * sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p);
+                    let p_day = p_tot * 0.25;
+                    for r in 0..4_usize {
+                        let d = pd + 1 + r as i32;
+                        if d >= win_start && d <= eff_cal_end && f64::from(d) < t_end_f {
+                            let q = (p_day / (1.0 - (r as f64) * p_day).max(1e-12)).clamp(0.0, 1.0);
+                            sepsis_jumps.push((d, q));
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let is_ip = trng.next_bernoulli(sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]));
+                    if is_ip && trng.next_bernoulli(sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p)) {
+                        let sd = pd + 1 + (trng.next_uniform_open01() * 4.0) as i32;
+                        if sd <= eff_cal_end {
+                            changed = true;
+                            death_mods.push(DeathModifier {
+                                start_day: sd,
+                                end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(eff_cal_end_excl),
+                                log_hr: DEATH_SPIKE_SEPSIS,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Future Depression -> SSRI/SNRI rollout strictly for `OracleOutcome::Nausea`
+        // (isolated behind `outcome == OracleOutcome::Nausea` so other outcomes' RNG streams are untouched)
+        let mut ad_nausea_win = if active_ad {
+            Some((win_start, eff_cal_end_excl))
+        } else {
+            None
+        };
+        if outcome == OracleOutcome::Nausea && !has_nausea {
+            let ad_stop_rate = 0.70 * (1.45 - adherence_pdc);
+            if active_ad {
+                if let Some(sd) = sample_piecewise_exp(
+                    &mut trng,
+                    &[HazardInterval {
+                        start_day: f_start,
+                        end_day: t_end,
+                        annual_rate: ad_stop_rate,
+                    }],
+                ) {
+                    ad_nausea_win = Some((win_start, sd.saturating_add(1)));
+                    changed = true;
+                }
+            } else if !ever_ad {
+                let dep_rec_opt = if let Some(dr) = init_dep_rec {
+                    Some(dr)
+                } else if has_depression {
+                    if lag_m > 0.0 {
+                        let onset = init_dep_onset.unwrap_or(t0);
+                        let cap = onset.saturating_add(1_095);
+                        if t0 < cap {
+                            let rem = (trng.next_exponential() * lag_m).round().max(1.0) as i32;
+                            Some(t0.saturating_add(rem).min(cap))
+                        } else {
+                            Some(cap)
+                        }
+                    } else {
+                        init_dep_onset
+                    }
+                } else {
+                    let mut dep_cuts = Vec::with_capacity(4);
+                    push_clinical_shock_cuts(spec, "depression_mental_health", &mut dep_cuts);
+                    sample_pw_oracle(
+                        &mut trng,
+                        adult_f_start,
+                        t_end,
+                        cal_start,
+                        birth_day,
+                        18.0,
+                        &dep_cuts,
+                        |s, _| {
+                            0.032
+                                * dep_mult
+                                * (0.80 * u[2] + 0.25 * female_f).exp()
+                                * clinical_shock_multiplier(spec, "depression_mental_health", s)
+                        },
+                    )
+                    .map(|dd| {
+                        if lag_m > 0.0 {
+                            dd.saturating_add(
+                                (trng.next_exponential() * lag_m).round().min(1_095.0) as i32,
+                            )
+                        } else {
+                            dd
+                        }
+                    })
+                };
+                if let Some(dr) = dep_rec_opt {
+                    let ad_start = dr.saturating_add(3);
+                    if ad_start <= eff_cal_end && ad_start.saturating_add(1) < t_end {
+                        let sd = sample_piecewise_exp(
+                            &mut trng,
+                            &[HazardInterval {
+                                start_day: ad_start.saturating_add(1),
+                                end_day: t_end,
+                                annual_rate: ad_stop_rate,
+                            }],
+                        )
+                        .unwrap_or(eff_cal_end)
+                        .max(ad_start);
+                        ad_nausea_win = Some((ad_start.saturating_add(1), sd.saturating_add(1)));
                         changed = true;
-                        death_mods.push(DeathModifier {
-                            start_day: sd,
-                            end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(eff_cal_end_excl),
-                            log_hr: DEATH_SPIKE_SEPSIS,
-                        });
                     }
                 }
             }
@@ -2939,17 +3483,38 @@ fn eval_one_impl(
                 }
             }
             base_summary
+        } else if outcome == OracleOutcome::Sepsis {
+            let (sum_s, cv_s) = integrate_sepsis_discrete(
+                &sepsis_jumps,
+                &death_mods,
+                win_start,
+                t_end_f,
+                cal_start,
+                birth_day,
+                base_death_eta,
+                initial_event_rate,
+                if n_cp > 0 { &checkpoints_abs } else { &[] },
+            );
+            if n_cp > 0 {
+                for (acc, &(rc, sc)) in sum_curve.iter_mut().zip(cv_s.iter()) {
+                    acc.0 += rc;
+                    acc.1 += sc;
+                }
+            }
+            sum_s
         } else {
             let st = ForwardState {
                 htn_day,
                 t2dm_day,
                 ckd_day,
                 cad_day,
+                ami_day: eff_ami_day,
                 afib_day,
                 ulcer_day,
                 bp_drug_start,
                 met_start,
                 dm2_start,
+                ad_nausea_window: ad_nausea_win,
                 nsaid_arm: ns_arm,
                 nsaid_window: ns_win,
                 nsaid_tx_start: ns_tx_start,
@@ -3266,6 +3831,11 @@ pub fn true_structural_hr(
             TreatmentIntervention::CustomTco(_),
         )
         | (OracleOutcome::Ami, _, _)
+        | (OracleOutcome::Chf, _, _)
+        | (OracleOutcome::Ckd, _, _)
+        | (OracleOutcome::Dementia, _, _)
+        | (OracleOutcome::Sepsis, _, _)
+        | (OracleOutcome::Nausea, _, _)
         | (OracleOutcome::CustomTco(_), _, _) => 0.0,
         _ => unreachable!(),
     };
@@ -3704,6 +4274,8 @@ mod tests {
                 causal_scenario: CausalScenarioSpec::default(),
                 custom_tcos: vec![],
                 overrides: vec![],
+                background_cluster_strength: None,
+                prescribing_shift: None,
             },
             site: SiteProfileSpec {
                 name: "gp".to_string(),
@@ -3729,6 +4301,9 @@ mod tests {
                 },
                 misclassification: MisclassificationSpec::default(),
                 inpatient: InpatientSpec::default(),
+                observation_weights: None,
+                er_visit_rate_scale: None,
+                capture_race_ethnicity: None,
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

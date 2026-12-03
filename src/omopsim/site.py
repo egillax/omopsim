@@ -164,6 +164,7 @@ class MisclassificationProfile:
     rule_out_fp_per_visit_prob: float = 0.0
     reverse_miscode_prob: float = 0.0
     ascertainment_scale: float = 1.0
+    rule_out_repeat_prob: float | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "MisclassificationProfile.enabled")
@@ -191,6 +192,17 @@ class MisclassificationProfile:
                 f"ascertainment_scale must be finite and in [0.05, 2.0], "
                 f"got {self.ascertainment_scale}"
             )
+        if self.rule_out_repeat_prob is not None:
+            rp = self.rule_out_repeat_prob
+            if (
+                isinstance(rp, bool)
+                or not isinstance(rp, (int, float))
+                or not math.isfinite(rp)
+                or not 0.0 <= rp <= 0.8
+            ):
+                raise SpecificationError(
+                    f"rule_out_repeat_prob must be finite and in [0, 0.8], got {rp!r}"
+                )
 
     @classmethod
     def none(cls) -> MisclassificationProfile:
@@ -223,6 +235,7 @@ class MisclassificationProfile:
     def from_spec_dict(cls, data: dict[str, Any]) -> MisclassificationProfile:
         """Reconstruct a validated ``MisclassificationProfile`` from a spec or config dict."""
         data = _require_mapping(data, "site.misclassification")
+        raw_rp = data.get("rule_out_repeat_prob")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "site.misclassification.enabled"),
             rule_out_fp_per_visit_prob=_require_float(
@@ -237,16 +250,94 @@ class MisclassificationProfile:
                 data.get("ascertainment_scale", 1.0),
                 "site.misclassification.ascertainment_scale",
             ),
+            rule_out_repeat_prob=(
+                None
+                if raw_rp is None
+                else _require_float(raw_rp, "site.misclassification.rule_out_repeat_prob")
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``MisclassificationSpec`` dictionary."""
-        return {
+        out: dict[str, Any] = {
             "enabled": self.enabled,
             "rule_out_fp_per_visit_prob": float(self.rule_out_fp_per_visit_prob),
             "reverse_miscode_prob": float(self.reverse_miscode_prob),
             "ascertainment_scale": float(self.ascertainment_scale),
         }
+        if self.rule_out_repeat_prob is not None:
+            out["rule_out_repeat_prob"] = float(self.rule_out_repeat_prob)
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationWeights:
+    """Optional 10-element Layer-2 observation-process log-hazard / log-rate weights.
+
+    Weight order matches ``[age_z, u1, u2, u3, u4, u5, deprivation, care_seeking,
+    comorbidity_z, u_unobs]`` with each element finite and in ``[-5.0, 5.0]``.
+    """
+
+    ltfu: tuple[float, ...] | None = None
+    visit: tuple[float, ...] | None = None
+    lab_order: tuple[float, ...] | None = None
+
+    def __post_init__(self) -> None:
+        for lbl, vec in (
+            ("ltfu", self.ltfu),
+            ("visit", self.visit),
+            ("lab_order", self.lab_order),
+        ):
+            if vec is None:
+                continue
+            if len(vec) != 10:
+                raise SpecificationError(
+                    f"ObservationWeights.{lbl} must have length 10, got {len(vec)}"
+                )
+            for idx, w in enumerate(vec):
+                if (
+                    isinstance(w, bool)
+                    or not isinstance(w, (int, float))
+                    or not math.isfinite(w)
+                    or not -5.0 <= w <= 5.0
+                ):
+                    raise SpecificationError(
+                        f"ObservationWeights.{lbl}[{idx}] must be finite and in [-5, 5], got {w!r}"
+                    )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> ObservationWeights:
+        """Reconstruct a validated ``ObservationWeights`` from a dictionary."""
+        mapping = _require_mapping(data, "site.observation_weights")
+
+        def _parse_vec(key: str) -> tuple[float, ...] | None:
+            raw = mapping.get(key)
+            if raw is None:
+                return None
+            if not isinstance(raw, (list, tuple)) or len(raw) != 10:
+                raise SpecificationError(
+                    f"site.observation_weights.{key} must be a 10-element sequence"
+                )
+            return tuple(
+                _require_float(v, f"site.observation_weights.{key}[{i}]") for i, v in enumerate(raw)
+            )
+
+        return cls(
+            ltfu=_parse_vec("ltfu"),
+            visit=_parse_vec("visit"),
+            lab_order=_parse_vec("lab_order"),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``ObservationWeightsSpec`` dictionary (omitting ``None``)."""
+        out: dict[str, Any] = {}
+        if self.ltfu is not None:
+            out["ltfu"] = [float(v) for v in self.ltfu]
+        if self.visit is not None:
+            out["visit"] = [float(v) for v in self.visit]
+        if self.lab_order is not None:
+            out["lab_order"] = [float(v) for v in self.lab_order]
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,6 +519,9 @@ class SiteProfile:
     quirks: EtlQuirks = EtlQuirks()
     misclassification: MisclassificationProfile = MisclassificationProfile()
     inpatient: InpatientConfig = InpatientConfig()
+    observation_weights: ObservationWeights | None = None
+    er_visit_rate_scale: float | None = None
+    capture_race_ethnicity: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -505,6 +599,26 @@ class SiteProfile:
                     f"SiteProfile.calendar_shocks elements must be SiteCalendarShock, "
                     f"got {type(sh).__name__}"
                 )
+        if self.observation_weights is not None and not isinstance(
+            self.observation_weights, ObservationWeights
+        ):
+            raise SpecificationError(
+                f"SiteProfile.observation_weights must be ObservationWeights or None, "
+                f"got {type(self.observation_weights).__name__}"
+            )
+        if self.er_visit_rate_scale is not None:
+            er_s = self.er_visit_rate_scale
+            if (
+                isinstance(er_s, bool)
+                or not isinstance(er_s, (int, float))
+                or not math.isfinite(er_s)
+                or not 0.0 <= er_s <= 5.0
+            ):
+                raise SpecificationError(
+                    f"SiteProfile.er_visit_rate_scale must be finite and in [0, 5], got {er_s!r}"
+                )
+        if self.capture_race_ethnicity is not None:
+            _require_bool(self.capture_race_ethnicity, "SiteProfile.capture_race_ethnicity")
 
     @classmethod
     def preset(
@@ -547,9 +661,22 @@ class SiteProfile:
                 "baseline_hazard_multiplier",
                 "staggered_entry_fraction",
                 "coding_granularity",
+                "er_visit_rate_scale",
             ):
                 if key in mapping and mapping[key] is not None:
                     overrides[key] = _require_float(mapping[key], f"site.{key}")
+            if (
+                "capture_race_ethnicity" in mapping
+                and mapping["capture_race_ethnicity"] is not None
+            ):
+                overrides["capture_race_ethnicity"] = _require_bool(
+                    mapping["capture_race_ethnicity"], "site.capture_race_ethnicity"
+                )
+            if "observation_weights" in mapping and mapping["observation_weights"] is not None:
+                raw_ow = _require_mapping(
+                    mapping["observation_weights"], "site.observation_weights"
+                )
+                overrides["observation_weights"] = ObservationWeights.from_spec_dict(raw_ow)
             if "calendar_shocks" in mapping and mapping["calendar_shocks"] is not None:
                 raw_shocks = mapping["calendar_shocks"]
                 if not isinstance(raw_shocks, (list, tuple)):
@@ -579,6 +706,22 @@ class SiteProfile:
         raw_icd = mapping.get("icd_transition_date")
         if raw_icd is not None:
             _require_str(raw_icd, "site.icd_transition_date")
+        raw_ow_full = mapping.get("observation_weights")
+        obs_weights = (
+            None
+            if raw_ow_full is None
+            else ObservationWeights.from_spec_dict(
+                _require_mapping(raw_ow_full, "site.observation_weights")
+            )
+        )
+        raw_er_s = mapping.get("er_visit_rate_scale")
+        er_scale = (
+            None if raw_er_s is None else _require_float(raw_er_s, "site.er_visit_rate_scale")
+        )
+        raw_cap_re = mapping.get("capture_race_ethnicity")
+        cap_re = (
+            None if raw_cap_re is None else _require_bool(raw_cap_re, "site.capture_race_ethnicity")
+        )
         return cls(
             name=_require_str(_require_key(mapping, "name", "SiteProfile config"), "site.name"),
             cdm_source_name=_require_str(
@@ -628,6 +771,9 @@ class SiteProfile:
             quirks=EtlQuirks.from_spec_dict(raw_quirks),
             misclassification=MisclassificationProfile.from_spec_dict(raw_mc),
             inpatient=InpatientConfig.from_spec_dict(raw_ip),
+            observation_weights=obs_weights,
+            er_visit_rate_scale=er_scale,
+            capture_race_ethnicity=cap_re,
         )
 
     def with_quirks(self, quirks: EtlQuirks) -> SiteProfile:
@@ -654,7 +800,7 @@ class SiteProfile:
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``SiteProfileSpec`` dictionary."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "cdm_source_name": self.cdm_source_name,
             "observation_mode": self.observation_mode,
@@ -673,3 +819,10 @@ class SiteProfile:
             "misclassification": self.misclassification.to_spec_dict(),
             "inpatient": self.inpatient.to_spec_dict(),
         }
+        if self.observation_weights is not None:
+            out["observation_weights"] = self.observation_weights.to_spec_dict()
+        if self.er_visit_rate_scale is not None:
+            out["er_visit_rate_scale"] = float(self.er_visit_rate_scale)
+        if self.capture_race_ethnicity is not None:
+            out["capture_race_ethnicity"] = self.capture_race_ethnicity
+        return out

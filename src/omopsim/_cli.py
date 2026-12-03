@@ -205,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     spec_cmd.add_argument(
         "--dgp-version",
         type=int,
-        choices=(1, 2),
+        choices=(1, 2, 3),
         default=DEFAULT_DGP_VERSION,
         help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
     )
@@ -240,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen_cmd.add_argument(
         "--dgp-version",
         type=int,
-        choices=(1, 2),
+        choices=(1, 2, 3),
         default=None,
         help=(
             f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "
@@ -343,7 +343,7 @@ def build_parser() -> argparse.ArgumentParser:
     build_cmd.add_argument(
         "--dgp-version",
         type=int,
-        choices=(1, 2),
+        choices=(1, 2, 3),
         default=DEFAULT_DGP_VERSION,
         help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
     )
@@ -424,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     net_gen.add_argument(
         "--dgp-version",
         type=int,
-        choices=(1, 2),
+        choices=(1, 2, 3),
         default=None,
         help=(
             f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "

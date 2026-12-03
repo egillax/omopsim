@@ -1077,6 +1077,8 @@ class ClinicalModel:
     causal_scenario: CausalScenarioConfig = CausalScenarioConfig()
     custom_tcos: tuple[CustomTcoPathway, ...] = ()
     overrides: tuple[PathwayOverride, ...] = ()
+    background_cluster_strength: float | None = None
+    prescribing_shift: tuple[float, float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.model != "general_population":
@@ -1173,6 +1175,32 @@ class ClinicalModel:
             if tco.name in seen_tco:
                 raise SpecificationError(f"Duplicate CustomTcoPathway name {tco.name!r}")
             seen_tco.add(tco.name)
+        if self.background_cluster_strength is not None:
+            bcs = self.background_cluster_strength
+            if (
+                isinstance(bcs, bool)
+                or not isinstance(bcs, (int, float))
+                or not math.isfinite(bcs)
+                or not 0.0 <= bcs <= 2.0
+            ):
+                raise SpecificationError(
+                    f"background_cluster_strength must be finite and in [0, 2], got {bcs!r}"
+                )
+        if self.prescribing_shift is not None:
+            if len(self.prescribing_shift) != 4:
+                raise SpecificationError(
+                    f"prescribing_shift must have length 4, got {len(self.prescribing_shift)}"
+                )
+            for idx, val in enumerate(self.prescribing_shift):
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not math.isfinite(val)
+                    or not -5.0 <= val <= 5.0
+                ):
+                    raise SpecificationError(
+                        f"prescribing_shift[{idx}] must be finite and in [-5, 5], got {val!r}"
+                    )
 
     @classmethod
     def general_population(
@@ -1191,6 +1219,8 @@ class ClinicalModel:
         nonlinear_hazards: NonlinearHazardConfig = NonlinearHazardConfig(),
         causal_scenario: CausalScenarioConfig = CausalScenarioConfig(),
         custom_tcos: tuple[CustomTcoPathway, ...] = (),
+        background_cluster_strength: float | None = None,
+        prescribing_shift: tuple[float, float, float, float] | None = None,
     ) -> ClinicalModel:
         """Return the default unified general-population clinical model."""
         return cls(
@@ -1208,6 +1238,8 @@ class ClinicalModel:
             nonlinear_hazards=nonlinear_hazards,
             causal_scenario=causal_scenario,
             custom_tcos=custom_tcos,
+            background_cluster_strength=background_cluster_strength,
+            prescribing_shift=prescribing_shift,
         )
 
     @classmethod
@@ -1248,6 +1280,23 @@ class ClinicalModel:
                 "clinical.custom_tcos must be a list of CustomTcoPathway dicts"
             )
         custom_tcos = tuple(CustomTcoPathway.from_spec_dict(t) for t in raw_tcos)
+        raw_bcs = mapping.get("background_cluster_strength")
+        bcs_val = (
+            None
+            if raw_bcs is None
+            else _require_float(raw_bcs, "clinical.background_cluster_strength")
+        )
+        raw_ps = mapping.get("prescribing_shift")
+        ps_val: tuple[float, float, float, float] | None = None
+        if raw_ps is not None:
+            if not isinstance(raw_ps, (list, tuple)) or len(raw_ps) != 4:
+                raise SpecificationError("clinical.prescribing_shift must be a 4-element sequence")
+            ps_val = (
+                _require_float(raw_ps[0], "clinical.prescribing_shift[0]"),
+                _require_float(raw_ps[1], "clinical.prescribing_shift[1]"),
+                _require_float(raw_ps[2], "clinical.prescribing_shift[2]"),
+                _require_float(raw_ps[3], "clinical.prescribing_shift[3]"),
+            )
         return cls(
             model=_require_str(mapping.get("model", "general_population"), "clinical.model"),
             unmeasured_confounding=_require_float(
@@ -1279,6 +1328,8 @@ class ClinicalModel:
             causal_scenario=CausalScenarioConfig.from_spec_dict(raw_cs),
             custom_tcos=custom_tcos,
             overrides=overrides,
+            background_cluster_strength=bcs_val,
+            prescribing_shift=ps_val,
         )
 
     def with_override(
@@ -1322,7 +1373,7 @@ class ClinicalModel:
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``ClinicalSpec`` dictionary."""
-        return {
+        out: dict[str, Any] = {
             "model": self.model,
             "unmeasured_confounding": float(self.unmeasured_confounding),
             "negative_control_count": self.negative_control_count,
@@ -1343,3 +1394,8 @@ class ClinicalModel:
             "custom_tcos": [t.to_spec_dict() for t in self.custom_tcos],
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }
+        if self.background_cluster_strength is not None:
+            out["background_cluster_strength"] = float(self.background_cluster_strength)
+        if self.prescribing_shift is not None:
+            out["prescribing_shift"] = [float(v) for v in self.prescribing_shift]
+        return out
