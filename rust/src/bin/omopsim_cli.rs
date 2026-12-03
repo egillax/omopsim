@@ -13,8 +13,8 @@ use std::sync::Arc;
 use _native::biology::BG_COND_MAX_COUNT;
 use _native::calendar::{days_to_ymd, parse_iso_date};
 use _native::core_vocab::{
-    athena_dir_content_sha256, core_vocab_content_sha256, write_embedded_core_vocab,
-    V54_CORE_VOCAB_FILES, V55_EXTRA_CORE_VOCAB_FILES,
+    athena_dir_content_sha256, core_vocab_content_sha256, is_legacy_core_vocab_sha256,
+    write_embedded_core_vocab, V54_CORE_VOCAB_FILES, V55_EXTRA_CORE_VOCAB_FILES,
 };
 use _native::oracle::evaluate_risk_batch;
 use _native::oracle_prep::prepare_oracle_cohort_from_parquet;
@@ -292,9 +292,13 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         let computed = core_vocab_content_sha256();
         if let Some(ref expected) = spec.vocab.content_sha256 {
             if expected != &computed {
-                return Err(format!(
-                    "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
-                ));
+                if is_legacy_core_vocab_sha256(expected) {
+                    spec.vocab.content_sha256 = Some(computed);
+                } else {
+                    return Err(format!(
+                        "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
+                    ));
+                }
             }
         } else {
             spec.vocab.content_sha256 = Some(computed);

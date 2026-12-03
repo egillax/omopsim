@@ -16,9 +16,10 @@ use crate::biology::{
     COND_DEPRESSION, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_MALIGNANCY,
     COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE, COND_T2DM,
     DRUG_AMLODIPINE, DRUG_APIXABAN, DRUG_ATORVASTATIN, DRUG_CELECOXIB, DRUG_CITALOPRAM,
-    DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_IBUPROFEN,
-    DRUG_LISINOPRIL, DRUG_METFORMIN, DRUG_NAPROXEN, DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN,
-    DRUG_SERTRALINE, DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
+    DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_HCTZ,
+    DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_LOSARTAN, DRUG_METFORMIN, DRUG_NAPROXEN,
+    DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN, DRUG_SEMAGLUTIDE, DRUG_SERTRALINE, DRUG_SITAGLIPTIN,
+    DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::oracle::{
     OracleCohortView, FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID,
@@ -41,6 +42,9 @@ pub struct OwnedOracleCohort {
     pub u4: Vec<f64>,
     pub u5: Vec<f64>,
     pub u_unobs: Vec<f64>,
+    pub u_unobs_2: Vec<f64>,
+    pub u_unobs_3: Vec<f64>,
+    pub u_unobs_4: Vec<f64>,
     pub deprivation: Vec<f64>,
     pub care_seeking: Vec<f64>,
     pub adherence_pdc: Vec<f64>,
@@ -94,6 +98,9 @@ impl OwnedOracleCohort {
             u4: &self.u4,
             u5: &self.u5,
             u_unobs: &self.u_unobs,
+            u_unobs_2: Some(&self.u_unobs_2),
+            u_unobs_3: Some(&self.u_unobs_3),
+            u_unobs_4: Some(&self.u_unobs_4),
             deprivation: &self.deprivation,
             care_seeking: &self.care_seeking,
             adherence_pdc: &self.adherence_pdc,
@@ -274,6 +281,9 @@ pub fn prepare_oracle_cohort_from_parquet(
         u4: vec![0.0; n],
         u5: vec![0.0; n],
         u_unobs: vec![0.0; n],
+        u_unobs_2: vec![0.0; n],
+        u_unobs_3: vec![0.0; n],
+        u_unobs_4: vec![0.0; n],
         deprivation: vec![0.0; n],
         care_seeking: vec![0.0; n],
         adherence_pdc: vec![0.0; n],
@@ -377,6 +387,15 @@ pub fn prepare_oracle_cohort_from_parquet(
                 .column_by_name("u_unobs")
                 .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
                 .ok_or("missing u_unobs")?;
+            let col_uu2 = batch
+                .column_by_name("u_unobs_2")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            let col_uu3 = batch
+                .column_by_name("u_unobs_3")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+            let col_uu4 = batch
+                .column_by_name("u_unobs_4")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
             let col_dep = batch
                 .column_by_name("deprivation")
                 .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
@@ -419,6 +438,15 @@ pub fn prepare_oracle_cohort_from_parquet(
                     cohort.u4[r] = col_u4.value(i);
                     cohort.u5[r] = col_u5.value(i);
                     cohort.u_unobs[r] = col_uu.value(i);
+                    if let Some(c) = col_uu2 {
+                        cohort.u_unobs_2[r] = c.value(i);
+                    }
+                    if let Some(c) = col_uu3 {
+                        cohort.u_unobs_3[r] = c.value(i);
+                    }
+                    if let Some(c) = col_uu4 {
+                        cohort.u_unobs_4[r] = c.value(i);
+                    }
                     cohort.deprivation[r] = col_dep.value(i);
                     cohort.care_seeking[r] = col_cs.value(i);
                     cohort.adherence_pdc[r] = col_pdc.value(i);
@@ -769,8 +797,10 @@ pub fn prepare_oracle_cohort_from_parquet(
                         && active
                     {
                         cohort.state_flags[r] |= FLAG_ON_PPI;
-                    } else if (pw.is_empty() || pw == "cardiometabolic_renal")
-                        && (ing == DRUG_LISINOPRIL.1 || ing == DRUG_AMLODIPINE.1)
+                    } else if ((pw.is_empty() || pw == "cardiometabolic_renal")
+                        && (ing == DRUG_LISINOPRIL.1 || ing == DRUG_AMLODIPINE.1))
+                        || (pw == "cardiometabolic_renal"
+                            && (ing == DRUG_LOSARTAN.1 || ing == DRUG_HCTZ.1))
                     {
                         if cohort.bp_drug_start_days[r] == NO_DAY
                             || tx_start < cohort.bp_drug_start_days[r]
@@ -785,7 +815,10 @@ pub fn prepare_oracle_cohort_from_parquet(
                             cohort.met_start_days[r] = tx_start;
                         }
                     } else if (pw.is_empty() || pw == "cardiometabolic_renal")
-                        && (ing == DRUG_GLIPIZIDE.1 || ing == DRUG_EMPAGLIFLOZIN.1)
+                        && (ing == DRUG_GLIPIZIDE.1
+                            || ing == DRUG_EMPAGLIFLOZIN.1
+                            || ing == DRUG_SITAGLIPTIN.1
+                            || ing == DRUG_SEMAGLUTIDE.1)
                     {
                         if cohort.dm2_start_days[r] == NO_DAY || tx_start < cohort.dm2_start_days[r]
                         {

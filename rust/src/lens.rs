@@ -16,7 +16,7 @@ use crate::biology::{
     COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM,
     DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_AMOXICILLIN, DRUG_ASPIRIN, DRUG_ATORVASTATIN,
     DRUG_EMPAGLIFLOZIN, DRUG_FUROSEMIDE, DRUG_GLIPIZIDE, DRUG_LISINOPRIL, DRUG_METFORMIN,
-    DRUG_METOPROLOL, DRUG_OMEPRAZOLE, GENDER_FEMALE,
+    DRUG_METOPROLOL, DRUG_OMEPRAZOLE, DRUG_SEMAGLUTIDE, DRUG_SITAGLIPTIN, GENDER_FEMALE,
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::sigmoid;
@@ -2668,7 +2668,11 @@ pub fn project_to_omop(
             bp_wins.push(win);
         } else if ing == DRUG_METFORMIN.1 {
             met_wins.push(win);
-        } else if ing == DRUG_EMPAGLIFLOZIN.1 || ing == DRUG_GLIPIZIDE.1 {
+        } else if ing == DRUG_EMPAGLIFLOZIN.1
+            || ing == DRUG_GLIPIZIDE.1
+            || ing == DRUG_SITAGLIPTIN.1
+            || ing == DRUG_SEMAGLUTIDE.1
+        {
             dm2_wins.push(win);
         } else if ing == DRUG_ATORVASTATIN.1 {
             statin_wins.push(win);

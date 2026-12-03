@@ -14,29 +14,32 @@ use crate::biology::{
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
-    afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
-    cad_annual_rate, chf_annual_rate, ckd_annual_rate, clinical_shock_multiplier,
-    constant_causal_log_hr, constant_custom_tco_log_hr, copd_annual_rate,
-    custom_tco_effective_log_hr, custom_tco_has_non_ph_or_hte, death_linear_predictor,
-    dementia_annual_rate, effective_causal_log_hr, exact_all_cause_death_piecewise,
+    acuity_annual_rate, acuity_hazard_multiplier, afib_annual_rate, age_gate_day, ami_annual_rate,
+    ami_unobs_extra_v3, anticoag_stop_annual_rate, build_breakpoints, cad_annual_rate,
+    chf_annual_rate, ckd_annual_rate, clinical_shock_multiplier, constant_causal_log_hr,
+    constant_custom_tco_log_hr, copd_annual_rate, custom_tco_effective_log_hr,
+    custom_tco_has_non_ph_or_hte, death_linear_predictor, dementia_annual_rate,
+    dm2_escalation_annual_rate_v3, effective_causal_log_hr, exact_all_cause_death_piecewise,
     exact_all_cause_death_piecewise_checkpoints, exact_competing_risk_piecewise,
     exact_competing_risk_piecewise_checkpoints, gi_bleed_annual_rate, gi_bleed_celecoxib_log_hr,
-    htn_annual_rate, lipid_annual_rate, malignancy_annual_rate, negative_control_annual_rate,
-    nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn, p_afib_treat_fn, p_celecoxib_fn,
-    p_ppi_fn, pathway_has_non_ph_or_hte, pathway_override, pneumonia_alpha_daily,
-    pneumonia_base_daily_rate, push_clinical_shock_cuts, sample_hawkes_events_piecewise,
-    sample_piecewise_exp, sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid,
-    stroke_annual_rate, stroke_anticoag_log_hr, t2dm_annual_rate, ulcer_annual_rate, year_bin_age,
+    gi_bleed_unobs_extra_v3, htn_annual_rate, is_in_acuity_window, lipid_annual_rate,
+    malignancy_annual_rate, negative_control_annual_rate, negative_control_annual_rate_v3,
+    nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn, p_afib_doac_fn_v3, p_afib_treat_fn,
+    p_celecoxib_fn, p_celecoxib_fn_v3, p_ppi_fn, pathway_has_non_ph_or_hte, pathway_override,
+    pneumonia_alpha_daily, pneumonia_base_daily_rate, push_clinical_shock_cuts,
+    sample_hawkes_events_piecewise, sample_piecewise_exp, sample_piecewise_recurrent,
+    sample_seasonal_recurrent, sigmoid, stroke_annual_rate, stroke_anticoag_log_hr,
+    stroke_unobs_extra_v3, t2dm_annual_rate, ulcer_annual_rate, year_bin_age, AcuityTarget,
     AnticoagArm, CompetingRiskSummary, CompetingSegment, DeathModifier, HazardInterval, NsaidArm,
-    PpiArm, DEATH_SHIFT_CHF, DEATH_SHIFT_CKD, DEATH_SHIFT_DEMENTIA, DEATH_SHIFT_MALIG,
-    DEATH_SPIKE_AMI, DEATH_SPIKE_AMI_DAYS, DEATH_SPIKE_COVID, DEATH_SPIKE_COVID_DAYS,
-    DEATH_SPIKE_GIBLEED, DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_SEPSIS, DEATH_SPIKE_SEPSIS_DAYS,
-    DEATH_SPIKE_STROKE, DEATH_SPIKE_STROKE_DAYS, GI_BLEED_ANTICOAG_LOG_HR,
-    GI_BLEED_NONSELECTIVE_LOG_HR, GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS,
-    OA_NSAID_INIT_ANNUAL_RATE,
+    PpiArm, ACUITY_DURATION_DAYS, ACUITY_MAX_EVENTS, ACUITY_REFRACTORY_DAYS, DEATH_SHIFT_CHF,
+    DEATH_SHIFT_CKD, DEATH_SHIFT_DEMENTIA, DEATH_SHIFT_MALIG, DEATH_SPIKE_AMI,
+    DEATH_SPIKE_AMI_DAYS, DEATH_SPIKE_COVID, DEATH_SPIKE_COVID_DAYS, DEATH_SPIKE_GIBLEED,
+    DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_SEPSIS, DEATH_SPIKE_SEPSIS_DAYS, DEATH_SPIKE_STROKE,
+    DEATH_SPIKE_STROKE_DAYS, GI_BLEED_ANTICOAG_LOG_HR, GI_BLEED_NONSELECTIVE_LOG_HR,
+    GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS, OA_NSAID_INIT_ANNUAL_RATE,
 };
 use crate::ou_labs::{nonlinear_lab_log_hr, AdaptedOuChain, LabHazardKind};
-use crate::rng::{Pcg64, StreamDomain};
+use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::sccs::simulate_sccs_from_state;
 use crate::spec::{SimulationSpec, MAX_NEGATIVE_CONTROLS};
 
@@ -298,6 +301,9 @@ pub struct OracleCohortView<'a> {
     pub u4: &'a [f64],
     pub u5: &'a [f64],
     pub u_unobs: &'a [f64],
+    pub u_unobs_2: Option<&'a [f64]>,
+    pub u_unobs_3: Option<&'a [f64]>,
+    pub u_unobs_4: Option<&'a [f64]>,
     pub deprivation: &'a [f64],
     pub care_seeking: &'a [f64],
     pub adherence_pdc: &'a [f64],
@@ -386,6 +392,17 @@ impl<'a> OracleCohortView<'a> {
             return Err(
                 "all cohort feature arrays passed to oracle must have identical length".to_string(),
             );
+        }
+        for s in [self.u_unobs_2, self.u_unobs_3, self.u_unobs_4]
+            .into_iter()
+            .flatten()
+        {
+            if s.len() != n {
+                return Err(
+                    "optional u_unobs_2..4 cohort feature arrays must match person_ids length"
+                        .to_string(),
+                );
+            }
         }
         for s in [
             self.htn_onset_days,
@@ -526,6 +543,7 @@ struct ForwardState<'a> {
     ppi_window: Option<(i32, i32)>,
     custom_tco_target_win: Option<(i32, i32)>,
     custom_tco_tx_start: i32,
+    acuity_starts: &'a [i32],
     ou_chain: Option<&'a AdaptedOuChain>,
     death_mods: Vec<DeathModifier>,
 }
@@ -541,7 +559,7 @@ fn build_competing_segments(
     birth_day: i32,
     is_female: bool,
     u: [f64; 5],
-    u_unobs: f64,
+    u_unobs_4: [f64; 4],
     care_seeking: f64,
     outcome: OracleOutcome,
     target_blocked: bool,
@@ -583,6 +601,22 @@ fn build_competing_segments(
     }
     let cs = &spec.clinical.causal_scenario;
     let nl = &spec.clinical.nonlinear_hazards;
+    let v3 = spec.dgp_version >= 3;
+    let u_unobs = u_unobs_4[0];
+    if v3
+        && matches!(
+            outcome,
+            OracleOutcome::GiBleed
+                | OracleOutcome::Stroke
+                | OracleOutcome::Ami
+                | OracleOutcome::Chf
+        )
+    {
+        for &a in state.acuity_starts {
+            push_cut(a);
+            push_cut(a.saturating_add(ACUITY_DURATION_DAYS));
+        }
+    }
     match outcome {
         OracleOutcome::GiBleed => {
             if last_gi_day != NO_DAY {
@@ -778,6 +812,9 @@ fn build_competing_segments(
     let gi_causal_active = cs.enabled && cs.pathway == "oa_nsaid_gibleed";
     let stroke_causal_active = cs.enabled && cs.pathway == "afib_stroke";
     let base_cel_log_hr = gi_bleed_celecoxib_log_hr(spec);
+    let gi_unobs_mult = gi_bleed_unobs_extra_v3(u_unobs_4, spec).exp();
+    let stroke_unobs_mult = stroke_unobs_extra_v3(u_unobs_4, spec).exp();
+    let ami_unobs_mult = ami_unobs_extra_v3(u_unobs_4, spec).exp();
 
     let cvd_lab_mult = |s_i: i32| -> f64 {
         let Some(ou) = state.ou_chain else {
@@ -907,6 +944,11 @@ fn build_competing_segments(
                             spec,
                         ) * causal_mult
                             * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s_i)
+                            * gi_unobs_mult
+                            * acuity_hazard_multiplier(
+                                AcuityTarget::GiBleed,
+                                v3 && is_in_acuity_window(state.acuity_starts, s_i),
+                            )
                     }
                 }
                 OracleOutcome::Stroke => {
@@ -957,6 +999,11 @@ fn build_competing_segments(
                         ) * causal_mult
                             * cvd_lab_mult(s_i)
                             * clinical_shock_multiplier(spec, "afib_stroke", s_i)
+                            * stroke_unobs_mult
+                            * acuity_hazard_multiplier(
+                                AcuityTarget::Stroke,
+                                v3 && is_in_acuity_window(state.acuity_starts, s_i),
+                            )
                     }
                 }
                 OracleOutcome::Ami => {
@@ -972,6 +1019,11 @@ fn build_competing_segments(
                             spec,
                         ) * cvd_lab_mult(s_i)
                             * clinical_shock_multiplier(spec, "cardiometabolic_renal", s_i)
+                            * ami_unobs_mult
+                            * acuity_hazard_multiplier(
+                                AcuityTarget::Ami,
+                                v3 && is_in_acuity_window(state.acuity_starts, s_i),
+                            )
                     }
                 }
                 OracleOutcome::Chf => {
@@ -983,6 +1035,9 @@ fn build_competing_segments(
                             age.max(18.0),
                             state.ami_day.is_some_and(|ad| s_i >= ad),
                             spec,
+                        ) * acuity_hazard_multiplier(
+                            AcuityTarget::Chf,
+                            v3 && is_in_acuity_window(state.acuity_starts, s_i),
                         )
                     }
                 }
@@ -1018,7 +1073,18 @@ fn build_competing_segments(
                 }
                 OracleOutcome::Sepsis => 0.0,
                 OracleOutcome::NegativeControl(nc_idx) => {
-                    negative_control_annual_rate(nc_idx, age, care_seeking, u[4], u_unobs, spec)
+                    if v3 {
+                        negative_control_annual_rate_v3(
+                            nc_idx,
+                            age,
+                            care_seeking,
+                            u,
+                            u_unobs_4,
+                            spec,
+                        )
+                    } else {
+                        negative_control_annual_rate(nc_idx, age, care_seeking, u[4], u_unobs, spec)
+                    }
                 }
                 OracleOutcome::CustomTco(tco_idx) => {
                     if s_i < age18_d {
@@ -1069,7 +1135,7 @@ fn integrate_trajectory(
     birth_day: i32,
     is_female: bool,
     u: [f64; 5],
-    u_unobs: f64,
+    u_unobs_4: [f64; 4],
     care_seeking: f64,
     base_death_eta: f64,
     outcome: OracleOutcome,
@@ -1117,7 +1183,7 @@ fn integrate_trajectory(
         birth_day,
         is_female,
         u,
-        u_unobs,
+        u_unobs_4,
         care_seeking,
         outcome,
         target_blocked,
@@ -1139,7 +1205,7 @@ fn integrate_trajectory_checkpoints(
     birth_day: i32,
     is_female: bool,
     u: [f64; 5],
-    u_unobs: f64,
+    u_unobs_4: [f64; 4],
     care_seeking: f64,
     base_death_eta: f64,
     outcome: OracleOutcome,
@@ -1172,7 +1238,7 @@ fn integrate_trajectory_checkpoints(
         birth_day,
         is_female,
         u,
-        u_unobs,
+        u_unobs_4,
         care_seeking,
         outcome,
         target_blocked,
@@ -1364,6 +1430,16 @@ fn eval_one_impl(
         cohort.u5[idx],
     ];
     let u_unobs = cohort.u_unobs[idx];
+    let v3 = spec.dgp_version >= 3;
+    let u_unobs_4 = [
+        u_unobs,
+        cohort.u_unobs_2.map_or(0.0, |s| s[idx]),
+        cohort.u_unobs_3.map_or(0.0, |s| s[idx]),
+        cohort.u_unobs_4.map_or(0.0, |s| s[idx]),
+    ];
+    let gi_unobs_mult = gi_bleed_unobs_extra_v3(u_unobs_4, spec).exp();
+    let stroke_unobs_mult = stroke_unobs_extra_v3(u_unobs_4, spec).exp();
+    let ami_unobs_mult = ami_unobs_extra_v3(u_unobs_4, spec).exp();
     let deprivation = cohort.deprivation[idx];
     let care_seeking = cohort.care_seeking[idx];
     let adherence_pdc = cohort.adherence_pdc[idx];
@@ -1705,6 +1781,48 @@ fn eval_one_impl(
             }
         }
     }
+    // Prefix-exact replay of Layer-1 adapted prodromal acuity W_i(t) strictly on `[cal_start, t0 + 1)`
+    // (depends solely on baseline `(seed, local_pid, cal_start, birth_day, u)` — zero future leakage!)
+    let (pre_acuity, active_pre_acuity): (Vec<i32>, Vec<i32>) = if v3 && t0 >= cal_start {
+        let mut ac_rng = Pcg64::for_person_feature(
+            spec.seed,
+            local_pid_i64 as u64,
+            StreamDomain::Biology,
+            FeatureTag::BioProdromalAcuity,
+        );
+        let pre_end = t0.saturating_add(1).min(cal_end_excl);
+        let pre_pts = build_breakpoints(cal_start, pre_end, cal_start, &[]);
+        let mut pre_ints = Vec::with_capacity(pre_pts.len());
+        for win in pre_pts.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            let age = year_bin_age(s, cal_start, birth_day);
+            pre_ints.push(HazardInterval {
+                start_day: s,
+                end_day: e,
+                annual_rate: acuity_annual_rate(u, age),
+            });
+        }
+        let pre = sample_piecewise_recurrent(
+            &mut ac_rng,
+            &pre_ints,
+            ACUITY_REFRACTORY_DAYS,
+            ACUITY_MAX_EVENTS,
+        );
+        let active: Vec<i32> = pre
+            .iter()
+            .copied()
+            .filter(|&a| a.saturating_add(ACUITY_DURATION_DAYS) > win_start)
+            .collect();
+        (pre, active)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let rem_acuity = ACUITY_MAX_EVENTS.saturating_sub(pre_acuity.len());
+    let ac_next_start = pre_acuity.last().map_or(win_start.max(cal_start), |&last| {
+        win_start.max(last.saturating_add(ACUITY_REFRACTORY_DAYS))
+    });
+
     let eval_initial_rate = |ou_opt: Option<&AdaptedOuChain>| -> f64 {
         if target_blocked || win_start >= eff_cal_end_excl {
             return 0.0;
@@ -1782,6 +1900,11 @@ fn eval_one_impl(
                         spec,
                     ) * causal_mult
                         * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", eff_t0)
+                        * gi_unobs_mult
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::GiBleed,
+                            v3 && is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
                 }
             }
             OracleOutcome::Stroke => {
@@ -1857,6 +1980,11 @@ fn eval_one_impl(
                     ) * causal_mult
                         * lab_mult
                         * clinical_shock_multiplier(spec, "afib_stroke", eff_t0)
+                        * stroke_unobs_mult
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Stroke,
+                            v3 && is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
                 }
             }
             OracleOutcome::Ami => {
@@ -1902,6 +2030,11 @@ fn eval_one_impl(
                     ami_annual_rate(u, age_t0.max(25.0), has_cad, has_htn, has_t2dm, spec)
                         * lab_mult
                         * clinical_shock_multiplier(spec, "cardiometabolic_renal", eff_t0)
+                        * ami_unobs_mult
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Ami,
+                            v3 && is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
                 }
             }
             OracleOutcome::Chf => {
@@ -1909,6 +2042,10 @@ fn eval_one_impl(
                     0.0
                 } else {
                     chf_annual_rate(u, age_t0.max(18.0), has_ami, spec)
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Chf,
+                            v3 && is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
                 }
             }
             OracleOutcome::Ckd => {
@@ -1968,6 +2105,10 @@ fn eval_one_impl(
                 let fut_r = if pneum_ready {
                     let p_daily = pneumonia_base_daily_rate(u, age_t0, has_copd, spec)
                         * clinical_shock_multiplier(spec, "respiratory_infection", eff_t0)
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Pneumonia,
+                            v3 && is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
                         + pneumonia_alpha_daily(u, age_at_start, has_copd)
                             * hawkes_trigger_sum
                             * (-0.14_f64).exp();
@@ -1983,7 +2124,11 @@ fn eval_one_impl(
                 pending_r + fut_r
             }
             OracleOutcome::NegativeControl(nc_idx) => {
-                negative_control_annual_rate(nc_idx, age_t0, care_seeking, u[4], u_unobs, spec)
+                if v3 {
+                    negative_control_annual_rate_v3(nc_idx, age_t0, care_seeking, u, u_unobs_4, spec)
+                } else {
+                    negative_control_annual_rate(nc_idx, age_t0, care_seeking, u[4], u_unobs, spec)
+                }
             }
             OracleOutcome::CustomTco(tco_idx) => {
                 if eff_t0 < age18_d {
@@ -2079,6 +2224,7 @@ fn eval_one_impl(
         ppi_window: base_ppi_win,
         custom_tco_target_win: base_custom_win,
         custom_tco_tx_start: base_custom_tx_start,
+        acuity_starts: &active_pre_acuity,
         ou_chain: None,
         death_mods: base_death_mods.clone(),
     };
@@ -2107,7 +2253,7 @@ fn eval_one_impl(
             birth_day,
             is_female,
             u,
-            u_unobs,
+            u_unobs_4,
             care_seeking,
             base_death_eta,
             outcome,
@@ -2126,7 +2272,7 @@ fn eval_one_impl(
                 birth_day,
                 is_female,
                 u,
-                u_unobs,
+                u_unobs_4,
                 care_seeking,
                 base_death_eta,
                 outcome,
@@ -2164,6 +2310,9 @@ fn eval_one_impl(
     let gi_causal_active = cs.enabled && cs.pathway == "oa_nsaid_gibleed";
     let stroke_causal_active = cs.enabled && cs.pathway == "afib_stroke";
     let base_cel_log_hr = gi_bleed_celecoxib_log_hr(spec);
+    let gi_unobs_mult = gi_bleed_unobs_extra_v3(u_unobs_4, spec).exp();
+    let stroke_unobs_mult = stroke_unobs_extra_v3(u_unobs_4, spec).exp();
+    let ami_unobs_mult = ami_unobs_extra_v3(u_unobs_4, spec).exp();
 
     let local_pid = local_pid_i64 as u64;
     for m in 0..RB_TRAJECTORIES {
@@ -2190,6 +2339,45 @@ fn eval_one_impl(
             sum_init_rate += eval_initial_rate(traj_ou.as_ref());
         }
         let mut changed = traj_ou.is_some();
+
+        // 0. Future adapted prodromal acuity episodes W_i(t) on [ac_next_start, t_end) (dgp_version >= 3)
+        let mut traj_acuity: Vec<i32> = if v3 {
+            active_pre_acuity.clone()
+        } else {
+            Vec::new()
+        };
+        if v3 && rem_acuity > 0 && ac_next_start < t_end {
+            let ac_pts = build_breakpoints(ac_next_start, t_end, cal_start, &[]);
+            let mut ac_ints = Vec::with_capacity(ac_pts.len());
+            for win in ac_pts.windows(2) {
+                let s = win[0];
+                let e = win[1];
+                let age = year_bin_age(s, cal_start, birth_day);
+                ac_ints.push(HazardInterval {
+                    start_day: s,
+                    end_day: e,
+                    annual_rate: acuity_annual_rate(u, age),
+                });
+            }
+            let fut_ac = sample_piecewise_recurrent(
+                &mut trng,
+                &ac_ints,
+                ACUITY_REFRACTORY_DAYS,
+                rem_acuity,
+            );
+            if !fut_ac.is_empty() {
+                traj_acuity.extend(fut_ac);
+                changed = true;
+            }
+        }
+        let push_traj_acuity_cuts = |cuts: &mut Vec<i32>| {
+            if v3 {
+                for &a in &traj_acuity {
+                    cuts.push(a);
+                    cuts.push(a.saturating_add(ACUITY_DURATION_DAYS));
+                }
+            }
+        };
 
         // 1. Future upstream chronic diseases (only if absent at t0)
         let htn_day = if has_htn {
@@ -2321,17 +2509,48 @@ fn eval_one_impl(
                         }
                     }
                     if dm2_start.is_none() {
-                        let sec = rec.saturating_add(180);
-                        if sec > t0 && sec <= eff_cal_end {
-                            let prior_htn = htn_day.is_some_and(|hd| hd <= sec);
-                            let p_sec = sigmoid(
-                                -1.25
-                                    + if prior_htn { 0.35 } else { 0.0 }
-                                    + 0.40 * spec.clinical.unmeasured_confounding * u_unobs,
-                            );
-                            if trng.next_bernoulli(p_sec) {
-                                dm2_start = Some(sec);
-                                changed = true;
+                        if v3 {
+                            let esc_s = f_start.max(rec.saturating_add(60));
+                            if esc_s < t_end {
+                                let mut esc_cuts = Vec::with_capacity(1);
+                                if let Some(hd) = htn_day {
+                                    esc_cuts.push(hd);
+                                }
+                                if let Some(sec) = sample_pw_oracle(
+                                    &mut trng,
+                                    esc_s,
+                                    t_end,
+                                    cal_start,
+                                    birth_day,
+                                    18.0,
+                                    &esc_cuts,
+                                    |s, _| {
+                                        dm2_escalation_annual_rate_v3(
+                                            u,
+                                            htn_day.is_some_and(|hd| s >= hd),
+                                            has_cad,
+                                            u_unobs_4,
+                                            spec,
+                                        )
+                                    },
+                                ) {
+                                    dm2_start = Some(sec);
+                                    changed = true;
+                                }
+                            }
+                        } else {
+                            let sec = rec.saturating_add(180);
+                            if sec > t0 && sec <= eff_cal_end {
+                                let prior_htn = htn_day.is_some_and(|hd| hd <= sec);
+                                let p_sec = sigmoid(
+                                    -1.25
+                                        + if prior_htn { 0.35 } else { 0.0 }
+                                        + 0.40 * spec.clinical.unmeasured_confounding * u_unobs,
+                                );
+                                if trng.next_bernoulli(p_sec) {
+                                    dm2_start = Some(sec);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -2633,8 +2852,21 @@ fn eval_one_impl(
                         spec,
                     );
                     if trng.next_bernoulli(p_tr) {
-                        let is_doac =
-                            trng.next_bernoulli(p_afib_doac_fn(af_rec, prov_iv_anticoag));
+                        let p_doac = if v3 {
+                            p_afib_doac_fn_v3(
+                                af_rec,
+                                age_init,
+                                ckd_day.is_some_and(|x| x <= af_rec),
+                                ulcer_day.is_some_and(|x| x <= af_rec),
+                                deprivation,
+                                u_unobs_4,
+                                prov_iv_anticoag,
+                                spec,
+                            )
+                        } else {
+                            p_afib_doac_fn(af_rec, prov_iv_anticoag)
+                        };
+                        let is_doac = trng.next_bernoulli(p_doac);
                         let sd = sample_piecewise_exp(
                             &mut trng,
                             &[HazardInterval {
@@ -2729,15 +2961,27 @@ fn eval_one_impl(
                         let age_init = ((i64::from(init_d) - i64::from(birth_day)) as f64
                             / DAYS_PER_YEAR)
                             .max(18.0);
-                        let p_cel = p_celecoxib_fn(
-                            age_init,
-                            ulcer_day.is_some_and(|x| x <= init_d),
-                            htn_day.is_some_and(|x| x <= init_d),
-                            cad_day.is_some_and(|x| x <= init_d),
-                            u_unobs,
-                            prov_iv_nsaid,
-                            spec,
-                        );
+                        let p_cel = if v3 {
+                            p_celecoxib_fn_v3(
+                                age_init,
+                                ulcer_day.is_some_and(|x| x <= init_d),
+                                htn_day.is_some_and(|x| x <= init_d),
+                                cad_day.is_some_and(|x| x <= init_d),
+                                u_unobs_4,
+                                prov_iv_nsaid,
+                                spec,
+                            )
+                        } else {
+                            p_celecoxib_fn(
+                                age_init,
+                                ulcer_day.is_some_and(|x| x <= init_d),
+                                htn_day.is_some_and(|x| x <= init_d),
+                                cad_day.is_some_and(|x| x <= init_d),
+                                u_unobs,
+                                prov_iv_nsaid,
+                                spec,
+                            )
+                        };
                         let is_cel = trng.next_bernoulli(p_cel);
                         let sd = sample_piecewise_exp(
                             &mut trng,
@@ -2881,6 +3125,7 @@ fn eval_one_impl(
                 cuts.extend([ckd_day, bp_drug_start, met_start, dm2_start].into_iter().flatten());
             }
             push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut cuts);
+            push_traj_acuity_cuts(&mut cuts);
             sample_pw_oracle(
                 &mut trng,
                 age25_f_start,
@@ -2897,7 +3142,12 @@ fn eval_one_impl(
                         htn_day.is_some_and(|x| s >= x),
                         t2dm_day.is_some_and(|x| s >= x),
                         spec,
-                    ) * clinical_shock_multiplier(spec, "cardiometabolic_renal", s);
+                    ) * clinical_shock_multiplier(spec, "cardiometabolic_renal", s)
+                        * ami_unobs_mult
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Ami,
+                            v3 && is_in_acuity_window(&traj_acuity, s),
+                        );
                     if let Some(ref ou) = traj_ou {
                         let a1c = ou.hba1c_at(
                             s, u, t2dm_day, met_start, dm2_start, true, spec.seed, local_pid_i64,
@@ -2942,7 +3192,8 @@ fn eval_one_impl(
 
         // Future CHF -> chronic death shift (self-excluded when target is CHF)
         if outcome != OracleOutcome::Chf && !has_chf {
-            let cuts: Vec<i32> = future_ami.into_iter().collect();
+            let mut cuts: Vec<i32> = future_ami.into_iter().collect();
+            push_traj_acuity_cuts(&mut cuts);
             if let Some(cd) = sample_pw_oracle(
                 &mut trng,
                 adult_f_start,
@@ -2951,7 +3202,13 @@ fn eval_one_impl(
                 birth_day,
                 18.0,
                 &cuts,
-                |s, age| chf_annual_rate(u, age, eff_ami_day.is_some_and(|ad| s >= ad), spec),
+                |s, age| {
+                    chf_annual_rate(u, age, eff_ami_day.is_some_and(|ad| s >= ad), spec)
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Chf,
+                            v3 && is_in_acuity_window(&traj_acuity, s),
+                        )
+                },
             ) {
                 changed = true;
                 death_mods.push(DeathModifier {
@@ -2998,6 +3255,7 @@ fn eval_one_impl(
                 );
             }
             push_clinical_shock_cuts(spec, "afib_stroke", &mut cuts);
+            push_traj_acuity_cuts(&mut cuts);
             if let Some(d) = sample_pw_oracle(
                 &mut trng,
                 age25_f_start,
@@ -3049,7 +3307,12 @@ fn eval_one_impl(
                         ac_now,
                         spec,
                     ) * causal_mult
-                        * clinical_shock_multiplier(spec, "afib_stroke", s);
+                        * clinical_shock_multiplier(spec, "afib_stroke", s)
+                        * stroke_unobs_mult
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Stroke,
+                            v3 && is_in_acuity_window(&traj_acuity, s),
+                        );
                     if let Some(ref ou) = traj_ou {
                         let a1c = ou.hba1c_at(
                             s, u, t2dm_day, met_start, dm2_start, true, spec.seed, local_pid_i64,
@@ -3119,6 +3382,7 @@ fn eval_one_impl(
                     cuts.push(e);
                 }
                 push_clinical_shock_cuts(spec, "oa_nsaid_gibleed", &mut cuts);
+                push_traj_acuity_cuts(&mut cuts);
                 let pts = build_breakpoints(gi_start, t_end, cal_start, &cuts);
                 let mut gi_ints = Vec::with_capacity(pts.len());
                 for win in pts.windows(2) {
@@ -3161,7 +3425,12 @@ fn eval_one_impl(
                             ns_now,
                             spec,
                         ) * causal_mult
-                            * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s),
+                            * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s)
+                            * gi_unobs_mult
+                            * acuity_hazard_multiplier(
+                                AcuityTarget::GiBleed,
+                                v3 && is_in_acuity_window(&traj_acuity, s),
+                            ),
                     });
                 }
                 for bd in sample_piecewise_recurrent(
@@ -3268,6 +3537,7 @@ fn eval_one_impl(
         if rem_pneum > 0 && pneum_start < t_end {
             let mut p_cuts: Vec<i32> = copd_day.into_iter().collect();
             push_clinical_shock_cuts(spec, "respiratory_infection", &mut p_cuts);
+            push_traj_acuity_cuts(&mut p_cuts);
             let p_pts = build_breakpoints(pneum_start, t_end, cal_start, &p_cuts);
             let mut p_base = Vec::with_capacity(p_pts.len());
             for win in p_pts.windows(2) {
@@ -3282,7 +3552,11 @@ fn eval_one_impl(
                         age,
                         copd_day.is_some_and(|x| s >= x),
                         spec,
-                    ) * clinical_shock_multiplier(spec, "respiratory_infection", s),
+                    ) * clinical_shock_multiplier(spec, "respiratory_infection", s)
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Pneumonia,
+                            v3 && is_in_acuity_window(&traj_acuity, s),
+                        ),
                 });
             }
             let p_days = sample_hawkes_events_piecewise(
@@ -3525,6 +3799,7 @@ fn eval_one_impl(
                 ppi_window: ppi_win,
                 custom_tco_target_win: custom_win,
                 custom_tco_tx_start: custom_tx_start,
+                acuity_starts: &traj_acuity,
                 ou_chain: traj_ou.as_ref(),
                 death_mods,
             };
@@ -3537,7 +3812,7 @@ fn eval_one_impl(
                     birth_day,
                     is_female,
                     u,
-                    u_unobs,
+                    u_unobs_4,
                     care_seeking,
                     base_death_eta,
                     outcome,
@@ -3560,7 +3835,7 @@ fn eval_one_impl(
                 birth_day,
                 is_female,
                 u,
-                u_unobs,
+                u_unobs_4,
                 care_seeking,
                 base_death_eta,
                 outcome,

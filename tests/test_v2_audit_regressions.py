@@ -1501,7 +1501,7 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
         assert (
             r1.fingerprint
             == r4.fingerprint
-            == ("50adb71e6e11d32df31c8c288d7b929cc2e24a77106cfe1a21f27df19911fb45")
+            == ("94bcf442742844d7c594d16df1707a6726522c1489c640ad7bfe55e88aa7992a")
         )
         assert (
             r1.row_counts
@@ -1575,7 +1575,7 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
         assert (
             r2_1.fingerprint
             == r2_4.fingerprint
-            == ("c490c1aaa48270378d2932766e57b05340515aa98c2d6a2c91ad32390e0d726d")
+            == ("ffadc85079cbe9695f077a4461b55e23cae0578fa4bc551bdad6efc18050bcb2")
         )
         assert (
             r2_1.row_counts

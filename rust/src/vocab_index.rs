@@ -10,9 +10,15 @@ use std::path::Path;
 
 use arrow_array::{Array, Float64Array, Int32Array, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::biology::{BG_COND_BASE_ID, NEGATIVE_CONTROL_CONDITIONS};
+use crate::biology::{
+    BG_COND_BASE_ID, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA, COND_CAD, COND_CHF, COND_CKD,
+    COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION, COND_DIAB_NEPHRO, COND_DIAB_NEURO,
+    COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_INSOMNIA,
+    COND_LIVER, COND_MALIGNANCY, COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA,
+    COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM, NEGATIVE_CONTROL_CONDITIONS,
+};
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
 
@@ -59,6 +65,8 @@ pub struct VocabIndex {
     background_cloud: Vec<BgTarget>,
     bg_by_concept: FxHashMap<i32, usize>,
     nc_sources: FxHashMap<i32, BgTarget>,
+    pathway_excluded: FxHashSet<i32>,
+    bg_clusters: Vec<Vec<usize>>,
 }
 
 impl VocabIndex {
@@ -111,7 +119,62 @@ impl VocabIndex {
         if vocab_path.is_file() {
             idx.vocabulary_version = Self::read_vocab_version(&vocab_path).ok().flatten();
         }
+        idx.build_bg_clusters();
         Ok(idx)
+    }
+
+    fn build_bg_clusters(&mut self) {
+        let usable = if self.background_cloud.len() > 4 {
+            self.background_cloud.len() - 4
+        } else {
+            self.background_cloud.len()
+        };
+        let mut clusters: Vec<Vec<usize>> = vec![Vec::new(); 32];
+        let mut eligible: Vec<usize> = Vec::with_capacity(usable);
+        for (slot, bg) in self.background_cloud.iter().take(usable).enumerate() {
+            if self.pathway_excluded.contains(&bg.concept_id)
+                || self.nc_sources.contains_key(&bg.concept_id)
+            {
+                continue;
+            }
+            eligible.push(slot);
+            let ch = bg
+                .icd10_code
+                .as_bytes()
+                .first()
+                .copied()
+                .map(|b| b.to_ascii_uppercase())
+                .unwrap_or(b'R');
+            let cid_mix = (bg.concept_id as u32).wrapping_mul(0x9E37_79B1) as usize;
+            let k = match ch {
+                b'L' => cid_mix % 4,             // 0..4: Dermatology
+                b'M' | b'S' | b'T' => 4 + (cid_mix % 4), // 4..8: Ortho/MSK
+                b'J' => 8 + (cid_mix % 3),       // 8..11: ENT / Upper Resp
+                b'H' => 11 + (cid_mix % 3),      // 11..14: Ophth / Ear
+                b'K' => 14 + (cid_mix % 3),      // 14..17: Benign GI
+                b'N' => 17 + (cid_mix % 3),      // 17..20: Urology / GU
+                b'D' | b'E' => 20 + (cid_mix % 2), // 20..22: Endocrine / Anemia / Gyn
+                b'G' | b'F' => 22 + (cid_mix % 2), // 22..24: Benign Neuro / Headache / Sleep
+                _ => 24 + (cid_mix % 8),         // 24..32: Mildly-coupled specialty/symptom/prev
+            };
+            clusters[k].push(slot);
+        }
+        // Guarantee no cluster is starved on tiny custom Athena subsets
+        if !eligible.is_empty() {
+            for (k, cl) in clusters.iter_mut().enumerate() {
+                if cl.is_empty() {
+                    for (pos, &slot) in eligible.iter().enumerate() {
+                        if pos % 32 == k {
+                            cl.push(slot);
+                        }
+                    }
+                    if cl.is_empty() {
+                        cl.push(eligible[k % eligible.len()]);
+                    }
+                }
+            }
+        }
+        self.bg_clusters = clusters;
     }
 
     fn read_vocab_version(path: &Path) -> Result<Option<String>, String> {
@@ -202,6 +265,8 @@ impl VocabIndex {
                     Some(col) if !col.is_null(i) => col.value(i),
                     _ => if leaves.value(i) == anchors.value(i) { 0 } else { 1 },
                 };
+                self.pathway_excluded.insert(anchors.value(i));
+                self.pathway_excluded.insert(leaves.value(i));
                 self.leaves_by_anchor
                     .entry(anchors.value(i))
                     .or_default()
@@ -440,6 +505,56 @@ impl VocabIndex {
         self.background_cloud.get(slot).map(|t| t.concept_id)
     }
 
+    /// Return `true` when `cid` is a Layer-1 pathway anchor condition or any of its loaded Athena
+    /// descendants (enforces `(Pathway + Descendants) ∩ (BG/Clusters) = ∅` in `dgp_version >= 3`).
+    #[inline]
+    pub fn is_pathway_or_descendant(&self, cid: i32) -> bool {
+        if self.pathway_excluded.contains(&cid) {
+            return true;
+        }
+        matches!(
+            cid,
+            COND_HTN
+                | COND_T2DM
+                | COND_DIAB_NEPHRO
+                | COND_DIAB_RETINO
+                | COND_DIAB_NEURO
+                | COND_HYPERLIPID
+                | COND_CKD
+                | COND_CAD
+                | COND_AMI
+                | COND_CHF
+                | COND_PVD
+                | COND_AFIB
+                | COND_STROKE
+                | COND_OA
+                | COND_PEPTIC_ULCER
+                | COND_GIBLEED
+                | COND_DEPRESSION
+                | COND_ANXIETY
+                | COND_INSOMNIA
+                | COND_NAUSEA
+                | COND_COPD
+                | COND_ASTHMA
+                | COND_INFLUENZA
+                | COND_COVID19
+                | COND_PNEUMONIA
+                | COND_SEPSIS
+                | COND_DEMENTIA
+                | COND_MALIGNANCY
+                | COND_LIVER
+                | COND_RA
+                | 4_245_975
+                | 374_022
+        )
+    }
+
+    /// Return the pre-partitioned Tier-1 background slots belonging to domain cluster `k in 0..32`.
+    #[inline]
+    pub fn cluster_slots(&self, k: usize) -> &[usize] {
+        self.bg_clusters.get(k).map_or(&[], Vec::as_slice)
+    }
+
     /// Effective Zipf cloud support size for the active vocabulary.
     ///
     /// Under Tier-1 Athena with > 4 background concepts, reserves the trailing 4 slots strictly
@@ -484,7 +599,9 @@ impl VocabIndex {
                     if pool.len() >= target_n {
                         break;
                     }
-                    if !pool.contains(&bg.concept_id) {
+                    if !pool.contains(&bg.concept_id)
+                        && (spec.dgp_version < 3 || !self.is_pathway_or_descendant(bg.concept_id))
+                    {
                         pool.push(bg.concept_id);
                     }
                 }

@@ -38,6 +38,12 @@ __all__ = [
 VocabTier = Literal["core", "athena"]
 
 _CORE_VOCAB_DIR: Path = Path(__file__).resolve().parent / "_core"
+# Previously shipped Tier-0 core vocabulary digests accepted when loading legacy study.json configs
+LEGACY_CORE_VOCAB_SHA256S: frozenset[str] = frozenset(
+    {
+        "5c730930c584c55bbabc1b6e27e8df60734fe346e1c91544e6aad029fb9cbc94",
+    }
+)
 
 
 def core_vocab_dir() -> Path:
@@ -127,7 +133,9 @@ class Vocab:
                     f"Cannot verify vocab.content_sha256={raw_sha!r}: vocabulary directory "
                     f"missing or unreadable at {vocab.path!r}"
                 )
-            if raw_sha != actual:
+            if raw_sha != actual and not (
+                vocab.tier == "core" and raw_sha in LEGACY_CORE_VOCAB_SHA256S
+            ):
                 raise VocabularyError(
                     f"vocab.content_sha256 mismatch: expected {raw_sha!r}, got {actual!r}"
                 )
