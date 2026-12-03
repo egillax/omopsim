@@ -240,6 +240,15 @@ mod pybindings {
         Bound<'py, PyArray1<f64>>,
     )> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        if matches!(
+            outcome.trim().to_ascii_lowercase().as_str(),
+            "nausea" | "31967"
+        ) {
+            return Err(PyValueError::new_err(
+                "legacy oracle_evaluate_risk does not accept depression/antidepressant arrays \
+                 required for 'nausea'; use oracle_evaluate_from_parquet instead",
+            ));
+        }
         if spec.clinical.nonlinear_hazards.enabled
             || spec.clinical.causal_scenario.enabled
             || !spec.clinical.custom_tcos.is_empty()
@@ -292,6 +301,8 @@ mod pybindings {
             t2dm_rec_days: None,
             afib_rec_days: None,
             oa_rec_days: None,
+            dep_onset_days: None,
+            dep_rec_days: None,
             last_sccs_ev_days: None,
             sccs_recent_ev_days: None,
             sccs_recent_exp_days: None,

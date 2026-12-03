@@ -8,8 +8,8 @@ from typing import Any, Literal
 from omopsim._errors import SpecificationError
 
 SPEC_SCHEMA_VERSION: int = 1
-DEFAULT_DGP_VERSION: Literal[1, 2] = 2
-DgpVersion = Literal[1, 2]
+DEFAULT_DGP_VERSION: Literal[1, 2, 3] = 2
+DgpVersion = Literal[1, 2, 3]
 
 
 def canonical_spec_json(payload: dict[str, Any]) -> str:

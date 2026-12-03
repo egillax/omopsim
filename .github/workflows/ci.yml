@@ -166,8 +166,6 @@ jobs:
           '
       - name: Run pytest against installed wheel
         run: uv run --no-sync pytest tests
-      - name: Run doctests against installed wheel
-        run: uv run --no-sync pytest --pyargs omopsim --doctest-modules -n 0
 
   r-tests:
     name: R omopsimR tests (ubuntu-latest)

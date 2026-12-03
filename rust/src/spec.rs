@@ -376,6 +376,10 @@ pub struct ClinicalSpec {
     #[serde(default)]
     pub custom_tcos: Vec<CustomTcoSpec>,
     pub overrides: Vec<PathwayOverrideSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_cluster_strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prescribing_shift: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -397,6 +401,8 @@ pub struct MisclassificationSpec {
     pub reverse_miscode_prob: f64,
     #[serde(default = "default_one")]
     pub ascertainment_scale: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_out_repeat_prob: Option<f64>,
 }
 
 impl Default for MisclassificationSpec {
@@ -406,8 +412,21 @@ impl Default for MisclassificationSpec {
             rule_out_fp_per_visit_prob: 0.0,
             reverse_miscode_prob: 0.0,
             ascertainment_scale: 1.0,
+            rule_out_repeat_prob: None,
         }
     }
+}
+
+/// Optional 10-element Layer-2 observation-process log-hazard/log-rate weights over
+/// `[age_z, u1, u2, u3, u4, u5, deprivation, care_seeking, comorbidity_z, u_unobs]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ObservationWeightsSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ltfu: Option<[f64; 10]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit: Option<[f64; 10]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_order: Option<[f64; 10]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -476,6 +495,12 @@ pub struct SiteProfileSpec {
     pub misclassification: MisclassificationSpec,
     #[serde(default)]
     pub inpatient: InpatientSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_weights: Option<ObservationWeightsSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub er_visit_rate_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_race_ethnicity: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -521,9 +546,9 @@ impl SimulationSpec {
                 self.schema_version, SPEC_SCHEMA_VERSION
             ));
         }
-        if !matches!(self.dgp_version, 1 | 2) {
+        if !matches!(self.dgp_version, 1..=3) {
             return Err(format!(
-                "unsupported dgp_version {} (expected 1 or 2)",
+                "unsupported dgp_version {} (expected 1, 2, or 3)",
                 self.dgp_version
             ));
         }
@@ -576,7 +601,12 @@ impl SimulationSpec {
         }
         if !matches!(
             self.population.age_dist.as_str(),
-            "general_adult" | "us_adult" | "eu_gp" | "elderly_medicare" | "all_ages"
+            "general_adult"
+                | "us_adult"
+                | "us_commercial"
+                | "eu_gp"
+                | "elderly_medicare"
+                | "all_ages"
         ) {
             return Err(format!(
                 "unknown population.age_dist '{}'",
@@ -890,6 +920,22 @@ impl SimulationSpec {
                     .to_string(),
             );
         }
+        if let Some(bcs) = self.clinical.background_cluster_strength {
+            if !bcs.is_finite() || !(0.0..=2.0).contains(&bcs) {
+                return Err(format!(
+                    "clinical.background_cluster_strength must be finite and in [0.0, 2.0], got {bcs}"
+                ));
+            }
+        }
+        if let Some(ps) = self.clinical.prescribing_shift {
+            for (idx, &v) in ps.iter().enumerate() {
+                if !v.is_finite() || !(-5.0..=5.0).contains(&v) {
+                    return Err(format!(
+                        "clinical.prescribing_shift[{idx}] must be finite and in [-5.0, 5.0], got {v}"
+                    ));
+                }
+            }
+        }
         for sh in &self.clinical.calendar_shocks {
             let s = parse_iso_date(&sh.start_date)?;
             let e = parse_iso_date(&sh.end_date)?;
@@ -1075,6 +1121,13 @@ impl SimulationSpec {
                     .to_string(),
             );
         }
+        if let Some(rp) = mc.rule_out_repeat_prob {
+            if !rp.is_finite() || !(0.0..=0.8).contains(&rp) {
+                return Err(format!(
+                    "site.misclassification.rule_out_repeat_prob must be finite and in [0.0, 0.8], got {rp}"
+                ));
+            }
+        }
         if !self.site.staggered_entry_fraction.is_finite()
             || !(0.0..=0.95).contains(&self.site.staggered_entry_fraction)
         {
@@ -1124,6 +1177,30 @@ impl SimulationSpec {
                 "site.inpatient.readmission_30d_rate_multiplier must be finite and in [0.0, 5.0], got {}",
                 ip.readmission_30d_rate_multiplier
             ));
+        }
+        if let Some(ref ow) = self.site.observation_weights {
+            for (lbl, opt) in [
+                ("ltfu", ow.ltfu),
+                ("visit", ow.visit),
+                ("lab_order", ow.lab_order),
+            ] {
+                if let Some(arr) = opt {
+                    for (idx, &w) in arr.iter().enumerate() {
+                        if !w.is_finite() || !(-5.0..=5.0).contains(&w) {
+                            return Err(format!(
+                                "site.observation_weights.{lbl}[{idx}] must be finite and in [-5.0, 5.0], got {w}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(er_s) = self.site.er_visit_rate_scale {
+            if !er_s.is_finite() || !(0.0..=5.0).contains(&er_s) {
+                return Err(format!(
+                    "site.er_visit_rate_scale must be finite and in [0.0, 5.0], got {er_s}"
+                ));
+            }
         }
         match self.vocab.tier.as_str() {
             "core" => {}
@@ -1181,6 +1258,8 @@ mod tests {
                 causal_scenario: CausalScenarioSpec::default(),
                 custom_tcos: vec![],
                 overrides: vec![],
+                background_cluster_strength: None,
+                prescribing_shift: None,
             },
             site: SiteProfileSpec {
                 name: "gp".to_string(),
@@ -1206,6 +1285,9 @@ mod tests {
                 },
                 misclassification: MisclassificationSpec::default(),
                 inpatient: InpatientSpec::default(),
+                observation_weights: None,
+                er_visit_rate_scale: None,
+                capture_race_ethnicity: None,
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

@@ -32,6 +32,9 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
             inpatient: InpatientSpec::default(),
+            observation_weights: None,
+            er_visit_rate_scale: None,
+            capture_race_ethnicity: None,
         },
         "claims" => SiteProfileSpec {
             name: "claims".to_string(),
@@ -51,6 +54,9 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
             inpatient: InpatientSpec::default(),
+            observation_weights: None,
+            er_visit_rate_scale: None,
+            capture_race_ethnicity: None,
         },
         "ehr" => SiteProfileSpec {
             name: "ehr".to_string(),
@@ -70,6 +76,9 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
             inpatient: InpatientSpec::default(),
+            observation_weights: None,
+            er_visit_rate_scale: None,
+            capture_race_ethnicity: None,
         },
         "linked" => SiteProfileSpec {
             name: "linked".to_string(),
@@ -89,6 +98,9 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
             inpatient: InpatientSpec::default(),
+            observation_weights: None,
+            er_visit_rate_scale: None,
+            capture_race_ethnicity: None,
         },
         other => {
             return Err(format!(
@@ -151,6 +163,8 @@ pub fn default_simulation_spec(
             causal_scenario: CausalScenarioSpec::default(),
             custom_tcos: Vec::new(),
             overrides: Vec::new(),
+            background_cluster_strength: None,
+            prescribing_shift: None,
         },
         site: site_preset(site_name, None)?,
         vocab: VocabSpec {

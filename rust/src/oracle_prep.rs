@@ -13,17 +13,19 @@ use rustc_hash::FxHashMap;
 
 use crate::biology::{
     COND_AFIB, COND_AMI, COND_CAD, COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA,
-    COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_MALIGNANCY, COND_OA,
-    COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE, COND_T2DM, DRUG_AMLODIPINE,
-    DRUG_APIXABAN, DRUG_ATORVASTATIN, DRUG_CELECOXIB, DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN,
-    DRUG_GLIPIZIDE, DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_METFORMIN, DRUG_NAPROXEN,
-    DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
+    COND_DEPRESSION, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_MALIGNANCY,
+    COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE, COND_T2DM,
+    DRUG_AMLODIPINE, DRUG_APIXABAN, DRUG_ATORVASTATIN, DRUG_CELECOXIB, DRUG_CITALOPRAM,
+    DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_IBUPROFEN,
+    DRUG_LISINOPRIL, DRUG_METFORMIN, DRUG_NAPROXEN, DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN,
+    DRUG_SERTRALINE, DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::oracle::{
-    OracleCohortView, FLAG_DEAD_AT_INDEX, FLAG_EVER_NSAID, FLAG_FEMALE, FLAG_HAS_AFIB,
-    FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD, FLAG_HAS_COPD, FLAG_HAS_DEMENTIA,
-    FLAG_HAS_HTN, FLAG_HAS_LIPID, FLAG_HAS_MALIG, FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC,
-    FLAG_HAS_STROKE, FLAG_HAS_T2DM, FLAG_HAS_ULCER, FLAG_ON_PPI, NO_DAY,
+    OracleCohortView, FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID,
+    FLAG_FEMALE, FLAG_HAS_AFIB, FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD,
+    FLAG_HAS_COPD, FLAG_HAS_DEMENTIA, FLAG_HAS_DEPRESSION, FLAG_HAS_HTN, FLAG_HAS_LIPID,
+    FLAG_HAS_MALIG, FLAG_HAS_NAUSEA, FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC, FLAG_HAS_STROKE,
+    FLAG_HAS_T2DM, FLAG_HAS_ULCER, FLAG_ON_PPI, NO_DAY,
 };
 use crate::spec::SimulationSpec;
 
@@ -66,6 +68,8 @@ pub struct OwnedOracleCohort {
     pub t2dm_rec_days: Vec<i32>,
     pub afib_rec_days: Vec<i32>,
     pub oa_rec_days: Vec<i32>,
+    pub dep_onset_days: Vec<i32>,
+    pub dep_rec_days: Vec<i32>,
     pub last_sccs_ev_days: Vec<i32>,
     pub sccs_recent_ev_days: Vec<Vec<i32>>,
     pub sccs_recent_exp_days: Vec<Vec<i32>>,
@@ -116,6 +120,8 @@ impl OwnedOracleCohort {
             t2dm_rec_days: Some(&self.t2dm_rec_days),
             afib_rec_days: Some(&self.afib_rec_days),
             oa_rec_days: Some(&self.oa_rec_days),
+            dep_onset_days: Some(&self.dep_onset_days),
+            dep_rec_days: Some(&self.dep_rec_days),
             last_sccs_ev_days: Some(&self.last_sccs_ev_days),
             sccs_recent_ev_days: Some(&self.sccs_recent_ev_days),
             sccs_recent_exp_days: Some(&self.sccs_recent_exp_days),
@@ -210,7 +216,17 @@ pub fn normalize_outcome_name(outcome: &str, meta: &OracleParquetMeta) -> (Strin
         }
     }
     if let Ok(cid) = low.parse::<i32>() {
-        if !matches!(cid, COND_GIBLEED | COND_STROKE | COND_AMI) {
+        if !matches!(
+            cid,
+            COND_GIBLEED
+                | COND_STROKE
+                | COND_AMI
+                | COND_CHF
+                | COND_CKD
+                | COND_DEMENTIA
+                | COND_SEPSIS
+                | COND_NAUSEA
+        ) {
             // Check custom_tcos BEFORE nc_concepts (matching `OracleOutcome::parse_with_spec`)
             if let Some(idx) = meta
                 .spec
@@ -284,6 +300,8 @@ pub fn prepare_oracle_cohort_from_parquet(
         t2dm_rec_days: vec![NO_DAY; n],
         afib_rec_days: vec![NO_DAY; n],
         oa_rec_days: vec![NO_DAY; n],
+        dep_onset_days: vec![NO_DAY; n],
+        dep_rec_days: vec![NO_DAY; n],
         last_sccs_ev_days: vec![NO_DAY; n],
         sccs_recent_ev_days: vec![Vec::new(); n],
         sccs_recent_exp_days: vec![Vec::new(); n],
@@ -570,6 +588,18 @@ pub fn prepare_oracle_cohort_from_parquet(
                         COND_CHF => cohort.state_flags[r] |= FLAG_HAS_CHF,
                         COND_MALIGNANCY => cohort.state_flags[r] |= FLAG_HAS_MALIG,
                         COND_DEMENTIA => cohort.state_flags[r] |= FLAG_HAS_DEMENTIA,
+                        COND_DEPRESSION => {
+                            cohort.state_flags[r] |= FLAG_HAS_DEPRESSION;
+                            if cohort.dep_onset_days[r] == NO_DAY || td < cohort.dep_onset_days[r] {
+                                cohort.dep_onset_days[r] = td;
+                            }
+                            if rd <= t0
+                                && (cohort.dep_rec_days[r] == NO_DAY || rd < cohort.dep_rec_days[r])
+                            {
+                                cohort.dep_rec_days[r] = rd;
+                            }
+                        }
+                        COND_NAUSEA => cohort.state_flags[r] |= FLAG_HAS_NAUSEA,
                         COND_AMI => {
                             cohort.state_flags[r] |= FLAG_HAS_AMI;
                             if cohort.last_ami_days[r] == NO_DAY || td > cohort.last_ami_days[r] {
@@ -763,6 +793,16 @@ pub fn prepare_oracle_cohort_from_parquet(
                         }
                     } else if ing == DRUG_ATORVASTATIN.1 {
                         // Statin tracked for completeness
+                    } else if (pw.is_empty() || pw == "depression_mental_health")
+                        && (ing == DRUG_SERTRALINE.1
+                            || ing == DRUG_FLUOXETINE.1
+                            || ing == DRUG_CITALOPRAM.1
+                            || ing == DRUG_VENLAFAXINE.1)
+                    {
+                        cohort.state_flags[r] |= FLAG_EVER_AD;
+                        if active {
+                            cohort.state_flags[r] |= FLAG_ACTIVE_AD;
+                        }
                     }
 
                     if let (Some((t_ing, c_ing)), Some(want_pw)) =

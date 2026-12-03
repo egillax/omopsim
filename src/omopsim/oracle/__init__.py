@@ -50,7 +50,9 @@ from omopsim.oracle.sccs import SccsTruthReport, compute_true_irr
 
 _EPOCH = date(1970, 1, 1)
 _NO_DAY = -(2**31)
-_PRIMARY_OUTCOME_CIDS: frozenset[int] = frozenset({192671, 443454, 312327})
+_PRIMARY_OUTCOME_CIDS: frozenset[int] = frozenset(
+    {192671, 443454, 312327, 316139, 46271022, 4182210, 132797, 31967}
+)
 
 __all__ = [
     "CONDITION_ALIASES",

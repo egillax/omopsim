@@ -57,6 +57,10 @@ pub enum FeatureTag {
     BioSccs = 0x100A_524E_475F_5343,
     BioDus = 0x100C_524E_475F_4455,
     BioCustomTco = 0x100D_524E_475F_5443,
+    BioUnobsExtra = 0x100E_524E_475F_5545,
+    BioSyndromeClusters = 0x100F_524E_475F_5343,
+    BioLabPanels = 0x1010_524E_475F_4C50,
+    BioProdromalAcuity = 0x1011_524E_475F_5041,
     SiteObsPeriods = 0x2001_524E_475F_4F50,
     SiteDeath = 0x2002_524E_475F_4454,
     SiteConditions = 0x2003_524E_475F_434E,
@@ -72,6 +76,9 @@ pub enum FeatureTag {
     SiteInpatient = 0x200D_524E_475F_4950,
     SiteSccs = 0x200E_524E_475F_5343,
     SiteCustomTco = 0x200F_524E_475F_5443,
+    SiteSecondaryIpCoding = 0x2010_524E_475F_5349,
+    SiteErVisits = 0x2011_524E_475F_4552,
+    SiteLabPanels = 0x2012_524E_475F_4C50,
 }
 
 /// SplitMix64 mixing generator used solely for deterministic key expansion.

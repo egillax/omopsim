@@ -210,7 +210,8 @@
 #' @param cohort A `data.frame` containing `person_id` (or `subject_id`) and
 #'   `cohort_start_date` (or `index_date`) as `Date`, `POSIXt`, or ISO `YYYY-MM-DD` strings.
 #' @param outcome Target outcome name or standard OMOP `concept_id`
-#'   (e.g., `"gi_bleed"`, `"stroke"`, `"ami"`, `"death"`, `"negative_control:0"`,
+#'   (e.g., `"gi_bleed"`, `"stroke"`, `"ami"`, `"chf"`, `"ckd"`, `"dementia"`,
+#'   `"sepsis"`, `"nausea"`, `"death"`, `"negative_control:0"`,
 #'   or `"custom_tco:<name>"`).
 #' @param horizonDays Positive numeric forward prediction horizon in days (default `365`).
 #' @param intervention `"observed"` (default) or a sustained counterfactual

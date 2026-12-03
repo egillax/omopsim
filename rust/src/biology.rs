@@ -245,6 +245,16 @@ fn sample_baseline_age(rng: &mut Pcg64, age_dist: &str, shift_years: f64) -> f64
                 63.0 + 30.0 * (1.0 - (1.0 - t).powf(0.55))
             }
         }
+        // US commercial insured working-age pyramid: strictly 18..=64
+        "us_commercial" => {
+            if u < 0.25 {
+                18.0 + 12.0 * (u / 0.25)
+            } else if u < 0.62 {
+                30.0 + 18.0 * ((u - 0.25) / 0.37)
+            } else {
+                48.0 + 16.0 * ((u - 0.62) / 0.38)
+            }
+        }
         // European GP pyramid: older primary-care panel (median ~52)
         "eu_gp" => {
             if u < 0.22 {
@@ -268,7 +278,11 @@ fn sample_baseline_age(rng: &mut Pcg64, age_dist: &str, shift_years: f64) -> f64
             }
         }
     };
-    (base + shift_years).clamp(1.0, 96.0)
+    if age_dist == "us_commercial" {
+        (base + shift_years).clamp(18.0, 64.0)
+    } else {
+        (base + shift_years).clamp(1.0, 96.0)
+    }
 }
 
 /// Draw a Zipf-distributed index in `0..n` with exponent `alpha = 1.15` and offset `q = 2.5`.
