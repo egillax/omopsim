@@ -51,10 +51,11 @@ def _find_cli() -> Path:
         p = Path(env)
         if p.is_file():
             return p
-    repo_bin = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / "omopsim-cli"
+    exe_name = "omopsim-cli.exe" if os.name == "nt" else "omopsim-cli"
+    repo_bin = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / exe_name
     if repo_bin.is_file():
         return repo_bin
-    on_path = shutil.which("omopsim-cli")
+    on_path = shutil.which(exe_name) or shutil.which("omopsim-cli")
     if on_path:
         return Path(on_path)
     pytest.fail(
