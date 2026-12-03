@@ -605,13 +605,7 @@ def fit_stratified_cox_log_hr(
         s_valid = np.isfinite(s_flt)
         s_raw = np.where(s_valid, s_flt, 0.0).astype(np.int64)
 
-    mask = (
-        np.isfinite(a_raw)
-        & np.isfinite(t_raw)
-        & (t_raw > 0.0)
-        & np.isfinite(e_raw)
-        & s_valid
-    )
+    mask = np.isfinite(a_raw) & np.isfinite(t_raw) & (t_raw > 0.0) & np.isfinite(e_raw) & s_valid
     a = (a_raw[mask] > 0.5).astype(np.int64)
     t = t_raw[mask]
     e = (e_raw[mask] > 0.5).astype(np.int64)
@@ -1120,9 +1114,7 @@ class GbdtLogisticModel:
         x_arr = np.asarray(x, dtype=np.float64)
         n_rows, n_feats = x_arr.shape
         if n_feats != len(self.bin_edges):
-            raise ValueError(
-                f"Expected {len(self.bin_edges)} features, got {n_feats}"
-            )
+            raise ValueError(f"Expected {len(self.bin_edges)} features, got {n_feats}")
         bins = _apply_bin_edges(x_arr, self.bin_edges)
         eta = np.full(n_rows, self.init_log_odds, dtype=np.float64)
         row_idx = np.arange(n_rows, dtype=np.int64)

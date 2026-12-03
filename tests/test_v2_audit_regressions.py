@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 from datetime import date, timedelta
 from pathlib import Path
@@ -49,7 +50,8 @@ from omopsim.site import (
 from omopsim.validate import validate_parquet
 from omopsim.vocab import Vocab, compile_athena, core_vocab_dir
 
-_CLI_BIN = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / "omopsim-cli"
+_CLI_NAME = "omopsim-cli.exe" if os.name == "nt" else "omopsim-cli"
+_CLI_BIN = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / _CLI_NAME
 
 
 def _require_cli() -> Path:
@@ -1515,8 +1517,25 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
                 "payer_plan_period": 0,
             }
         )
-        assert _sha256_file(r1.parquet_dir / "oracle" / "oracle_person.parquet") == (
-            "0e06113b7033093278214a63bf83349b5cc4d7dc54a52dd30559bafa3846f5f4"
+        # Cross-OS golden freeze of oracle_person logical content (raw Parquet Zstd bytes and
+        # 1-ULP libm floats vary across glibc/macOS/MSVC while logical records stay frozen).
+        orc_p = pq.read_table(r1.parquet_dir / "oracle" / "oracle_person.parquet")
+        assert orc_p.num_rows == 64
+        exact_cols = [
+            "person_id",
+            "gender_concept_id",
+            "true_birth_date",
+            "true_death_date",
+            "provider_id",
+        ]
+        exact_payload = {c: [str(v) for v in orc_p[c].to_pylist()] for c in exact_cols}
+        assert hashlib.sha256(
+            json.dumps(exact_payload, sort_keys=True).encode("utf-8")
+        ).hexdigest() == ("19bd1cd953503a1a082d475fceef6da472c9e44fe4402487acc306e1ee6e7d4a")
+        assert float(orc_p["u1"].to_numpy().sum()) == pytest.approx(-1.526371502170, abs=1e-10)
+        assert float(orc_p["u5"].to_numpy().sum()) == pytest.approx(-6.773946287500, abs=1e-10)
+        assert float(orc_p["adherence_pdc"].to_numpy().sum()) == pytest.approx(
+            46.587130245602, abs=1e-10
         )
         for fname in ("person.parquet", "condition_occurrence.parquet", "drug_exposure.parquet"):
             assert _sha256_file(r1.parquet_dir / "cdm" / fname) == _sha256_file(

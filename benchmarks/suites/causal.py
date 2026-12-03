@@ -458,9 +458,7 @@ def _fit_cohortmethod_estimators(
     iptw = fit_iptw_poisson_log_rr(a, ev, py, weights=w)
     crude_cox = fit_stratified_cox_log_hr(a, py, ev, strata=None)
 
-    matched_idx, _matched_strata = match_propensity_scores(
-        ps, a, caliper=caliper, seed=match_seed
-    )
+    matched_idx, _matched_strata = match_propensity_scores(ps, a, caliper=caliper, seed=match_seed)
     if matched_idx.size >= 4:
         # CohortMethod 1:1 PS matching uses unstratified Cox (`stratified = FALSE`), preserving
         # all matched-cohort events rather than discarding events after partner censoring.

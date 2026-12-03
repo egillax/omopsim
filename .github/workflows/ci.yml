@@ -71,4 +71,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --python ${{ matrix.python }}
+      - run: cargo build --release --manifest-path rust/Cargo.toml --bin omopsim-cli
       - run: uv run --no-sync pytest
