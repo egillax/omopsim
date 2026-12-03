@@ -194,14 +194,15 @@ pub fn spec_canonical_json_and_sha256(spec: &SimulationSpec) -> Result<(String, 
 }
 
 /// Compute biological-only SHA-256 over Layer-1 inputs (`dgp_version`, `seed`, `population`
-/// excluding `person_id_offset`, `clinical` with effective `baseline_hazard_multiplier`, and
-/// `effective_bg_cloud_size`).
+/// excluding `person_id_offset`, `clinical` with effective `baseline_hazard_multiplier`,
+/// `effective_bg_cloud_size`, and the resolved `nc_pool`).
 ///
 /// Two coupled sites with identical `bio_spec_sha256` are guaranteed to generate identical
 /// latent patients and biological timelines regardless of `SiteProfile` observation lenses.
 pub fn bio_spec_sha256(
     spec: &SimulationSpec,
     effective_bg_cloud_size: usize,
+    resolved_nc_pool: &[i32],
 ) -> Result<String, String> {
     let mut pop = spec.population.clone();
     pop.person_id_offset = 0;
@@ -215,6 +216,7 @@ pub fn bio_spec_sha256(
         "seed": spec.seed,
         "population": pop,
         "clinical": clin,
+        "resolved_nc_pool": resolved_nc_pool,
     });
     let json = canonical_json_string(&payload)?;
     Ok(sha256_hex(json.as_bytes()))

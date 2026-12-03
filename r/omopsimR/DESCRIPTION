@@ -3,6 +3,8 @@ Title: Fast Deterministic Synthetic OMOP CDM v5.4/v5.5 Generator for OHDSI HADES
 Version: 0.1.0
 Authors@R:
     person("The omopsim authors", role = c("aut", "cre"), email = "omopsim@example.org")
+Author: The omopsim authors [aut, cre]
+Maintainer: The omopsim authors <omopsim@example.org>
 Description: Thin zero-Python R interface to the standalone native Rust `omopsim-cli`
     engine for generating 100% DQD-compliant synthetic OMOP CDM v5.4/v5.5 databases in
     DuckDB, SQLite, and Parquet with an isolated biological/counterfactual oracle schema.
@@ -11,11 +13,12 @@ Description: Thin zero-Python R interface to the standalone native Rust `omopsim
     `omopgenerics`, `IncidencePrevalence`, `DrugUtilisation`).
 License: Apache License (>= 2)
 Encoding: UTF-8
-RoxygenNote: 7.3.2
 Imports:
     DBI,
     duckdb,
-    jsonlite
+    jsonlite,
+    tools,
+    utils
 Suggests:
     Achilles,
     CDMConnector,
@@ -28,6 +31,9 @@ Suggests:
     RSQLite,
     SelfControlledCaseSeries,
     Strategus,
+    bit64,
+    dplyr,
     omopgenerics,
     testthat (>= 3.0.0)
 Config/testthat/edition: 3
+Config/roxygen2/version: 8.0.0

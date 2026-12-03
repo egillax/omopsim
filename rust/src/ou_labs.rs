@@ -71,30 +71,6 @@ pub fn exp_relax(day: i32, start_day: Option<i32>, tau_days: f64) -> f64 {
     1.0 - (-dt / tau_days.max(1.0)).exp()
 }
 
-/// Exact analytical exponential-filter response to a bounded window `[start_day, stop_day]`.
-#[inline]
-pub fn exp_relax_window(
-    day: i32,
-    start_day: Option<i32>,
-    stop_day: Option<i32>,
-    tau_days: f64,
-) -> f64 {
-    let Some(ts) = start_day else {
-        return 0.0;
-    };
-    if day < ts {
-        return 0.0;
-    }
-    let tau = tau_days.max(1.0);
-    match stop_day {
-        Some(te) if day > te => {
-            let at_stop = 1.0 - (-f64::from((te - ts).max(0)) / tau).exp();
-            at_stop * (-f64::from(day - te) / tau).exp()
-        }
-        _ => 1.0 - (-f64::from(day - ts) / tau).exp(),
-    }
-}
-
 /// Deterministic SplitMix64 normal for site-invariant forward intra-knot day evaluation.
 #[inline]
 pub fn det_day_normal(seed: u64, person_id: i64, tag: u64, day: i32) -> f64 {

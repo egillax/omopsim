@@ -42,6 +42,14 @@ _NON_SELECTIVE_NSAID_INGS: tuple[int, ...] = (1_124_300, 1_115_008, 1_177_480)
 _GI_BLEED_CID: int = 192_671
 _PC_NAME: str = "pc_2x"
 _PC_TRUE_HR: float = 2.0
+# Clean RxNorm concepts for pc_2x that do NOT collide with Pneumonia Amoxicillin (1713332):
+# Prednisone (1551170 / 1551099, 0% background when SCCS disabled) vs
+# Donepezil (40223778 / 715997), outcome Acute Hepatic Failure (4245975).
+_PC_TARGET_DRUG: int = 1_551_170
+_PC_TARGET_ING: int = 1_551_099
+_PC_COMPARATOR_DRUG: int = 40_223_778
+_PC_COMPARATOR_ING: int = 715_997
+_PC_OUTCOME_CID: int = 4_245_975
 
 __all__ = ["run_causal_bench"]
 
@@ -128,17 +136,25 @@ def _extract_tco_table(
         """
 
     sql = f"""
-    WITH by_arm AS (
+    WITH arm_eras AS (
         SELECT
             person_id,
             CASE WHEN drug_concept_id IN ({target_ings_sql}) THEN 1.0 ELSE 0.0 END AS treated,
-            MIN(drug_era_start_date) AS idx_date,
-            MAX(drug_era_end_date) AS span_end
+            drug_era_start_date AS idx_date,
+            drug_era_end_date AS span_end,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    person_id,
+                    CASE WHEN drug_concept_id IN ({target_ings_sql}) THEN 1.0 ELSE 0.0 END
+                ORDER BY drug_era_start_date ASC, drug_era_end_date DESC
+            ) AS arm_rn
         FROM drug_era
         WHERE drug_concept_id IN ({all_ings_sql})
-        GROUP BY
-            person_id,
-            CASE WHEN drug_concept_id IN ({target_ings_sql}) THEN 1.0 ELSE 0.0 END
+    ),
+    by_arm AS (
+        SELECT person_id, treated, idx_date, span_end
+        FROM arm_eras
+        WHERE arm_rn = 1
     ),
     ranked_arm AS (
         SELECT
@@ -159,7 +175,7 @@ def _extract_tco_table(
         FROM ranked_arm
         WHERE rn = 2
     ),
-    coh AS (
+    coh_raw AS (
         SELECT
             f.person_id,
             f.treated,
@@ -167,6 +183,7 @@ def _extract_tco_table(
             LEAST(
                 f.span_end,
                 op.observation_period_end_date,
+                COALESCE(d.death_date, op.observation_period_end_date),
                 COALESCE(oa.switch_date - INTERVAL '1 DAY', op.observation_period_end_date)
             ) AS follow_end,
             op.observation_period_end_date AS obs_end
@@ -181,6 +198,11 @@ def _extract_tco_table(
           AND (oa.switch_date IS NULL OR oa.switch_date > f.idx_date)
           AND (d.death_date IS NULL OR d.death_date > f.idx_date)
           {prior_exclude_sql}
+    ),
+    coh AS (
+        SELECT person_id, treated, idx_date, follow_end, obs_end
+        FROM coh_raw
+        WHERE follow_end > idx_date
     ),
     cov_cond AS (
         SELECT
@@ -217,13 +239,12 @@ def _extract_tco_table(
     SELECT
         c.person_id,
         c.idx_date AS cohort_start_date,
+        c.follow_end,
         c.obs_end,
         c.treated,
         COALESCE(ev.events, 0.0)::DOUBLE AS events,
-        GREATEST(
-            1,
-            DATE_DIFF('day', c.idx_date, COALESCE(ev.censor_date, c.follow_end)) + 1
-        )::DOUBLE / 365.25 AS py,
+        DATE_DIFF('day', c.idx_date, COALESCE(ev.censor_date, c.follow_end))::DOUBLE / 365.25
+            AS py,
         DATE_DIFF(
             'day',
             MAKE_DATE(
@@ -307,7 +328,15 @@ def _run_single_seed(
     l2: float,
     n_negative_controls: int,
 ) -> SeedMetric:
-    pc_tco = osim.CustomTcoPathway.positive_control(_PC_NAME, true_hr=_PC_TRUE_HR)
+    pc_tco = osim.CustomTcoPathway.positive_control(
+        _PC_NAME,
+        true_hr=_PC_TRUE_HR,
+        target_drug_concept_id=_PC_TARGET_DRUG,
+        target_ingredient_concept_id=_PC_TARGET_ING,
+        comparator_drug_concept_id=_PC_COMPARATOR_DRUG,
+        comparator_ingredient_concept_id=_PC_COMPARATOR_ING,
+        outcome_concept_id=_PC_OUTCOME_CID,
+    )
     sim = osim.Simulation(
         population=osim.Population(n=n, calendar=("2016-01-01", "2024-12-31")),
         clinical=(
@@ -315,7 +344,7 @@ def _run_single_seed(
                 unmeasured_confounding=0.0,
                 baseline_hazard_multiplier=2.5,
                 negative_control_count=n_negative_controls,
-                negative_control_rate_scale=2.5,
+                negative_control_rate_scale=6.0,
                 custom_tcos=(pc_tco,),
             ).with_override("oa_nsaid_gibleed", prevalence_multiplier=3.0)
         ),
@@ -333,13 +362,13 @@ def _run_single_seed(
         fingerprint = run.fingerprint
         con = run.to_duckdb(":memory:", materialize=False)
         try:
-            # 1. OA/NSAID GI bleed (Celecoxib vs Non-Selective NSAIDs)
+            # 1. OA/NSAID GI bleed (Celecoxib vs Non-Selective NSAIDs, time-to-first-event)
             nsaid_tbl = _extract_tco_table(
                 con,
                 target_ings=(_CELECOXIB_ING,),
                 comparator_ings=_NON_SELECTIVE_NSAID_INGS,
                 outcome_cid=_GI_BLEED_CID,
-                recurrent=True,
+                recurrent=False,
             )
             nsaid_x = _extract_covariate_matrix(nsaid_tbl)
             nsaid_a = np.asarray(nsaid_tbl["treated"].to_numpy(), dtype=np.float64)
@@ -417,14 +446,16 @@ def _run_single_seed(
             )
 
             # 3. Empirical negative-control null distribution on the NSAID new-user cohort
+            #    using the exact same on-treatment TAR (`follow_end`) and refitted IPTW weights
+            #    on each NC's eligible risk set (`prior_nc IS NULL`).
             nc_ids = run.oracle.negative_control_concepts()
             nc_cohort_tbl = pa.table(
                 {
+                    "row_idx": pa.array(range(nsaid_tbl.num_rows), type=pa.int64()),
                     "person_id": nsaid_tbl["person_id"],
                     "cohort_start_date": nsaid_tbl["cohort_start_date"],
-                    "obs_end": nsaid_tbl["obs_end"],
+                    "follow_end": nsaid_tbl["follow_end"],
                     "treated": nsaid_tbl["treated"],
-                    "weight": pa.array(nsaid_w, type=pa.float64()),
                 }
             )
             con.register("_nc_coh", nc_cohort_tbl)
@@ -441,38 +472,41 @@ def _run_single_seed(
                             GROUP BY person_id
                         )
                         SELECT
+                            c.row_idx,
                             c.treated,
-                            c.weight,
                             CASE
                                 WHEN f.onset IS NOT NULL
                                  AND f.onset > c.cohort_start_date
-                                 AND f.onset <= c.obs_end
+                                 AND f.onset <= c.follow_end
                                 THEN 1.0 ELSE 0.0
                             END AS ev,
-                            GREATEST(
-                                1,
-                                DATE_DIFF(
-                                    'day',
-                                    c.cohort_start_date,
-                                    CASE
-                                        WHEN f.onset IS NOT NULL
-                                         AND f.onset > c.cohort_start_date
-                                         AND f.onset <= c.obs_end
-                                        THEN f.onset
-                                        ELSE c.obs_end
-                                    END
-                                ) + 1
+                            DATE_DIFF(
+                                'day',
+                                c.cohort_start_date,
+                                CASE
+                                    WHEN f.onset IS NOT NULL
+                                     AND f.onset > c.cohort_start_date
+                                     AND f.onset <= c.follow_end
+                                    THEN f.onset
+                                    ELSE c.follow_end
+                                END
                             )::DOUBLE / 365.25 AS py
                         FROM _nc_coh c
                         LEFT JOIN first_nc f ON f.person_id = c.person_id
                         WHERE f.onset IS NULL OR f.onset > c.cohort_start_date
+                        ORDER BY c.row_idx
                         """
                     ).to_arrow_table()
+                    elig_idx = np.asarray(nc_rows["row_idx"].to_numpy(), dtype=np.int64)
+                    nc_a = np.asarray(nc_rows["treated"].to_numpy(), dtype=np.float64)
+                    if elig_idx.size < 4 or np.all(nc_a > 0.5) or np.all(nc_a <= 0.5):
+                        continue
+                    nc_w = _stabilized_iptw(nsaid_x[elig_idx], nc_a, l2=l2)
                     nc_est = fit_iptw_poisson_log_rr(
-                        nc_rows["treated"].to_numpy(),
+                        nc_a,
                         nc_rows["ev"].to_numpy(),
                         nc_rows["py"].to_numpy(),
-                        weights=nc_rows["weight"].to_numpy(),
+                        weights=nc_w,
                     )
                     if math.isfinite(nc_est.log_rr):
                         nc_log_rrs.append(nc_est.log_rr)

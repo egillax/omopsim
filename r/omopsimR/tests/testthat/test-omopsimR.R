@@ -54,7 +54,8 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
     on.exit(CDMConnector::cdmDisconnect(cdm), add = TRUE)
     expect_true(inherits(cdm, "cdm_reference"))
     expect_equal(CDMConnector::cdmVersion(cdm), "5.4")
-    if (requireNamespace("IncidencePrevalence", quietly = TRUE)) {
+    if (requireNamespace("IncidencePrevalence", quietly = TRUE) &&
+        requireNamespace("dplyr", quietly = TRUE)) {
       cdm <- IncidencePrevalence::generateDenominatorCohortSet(
         cdm = cdm,
         name = "denominator",
@@ -302,4 +303,539 @@ test_that("omopsimEvaluateOracleRisk evaluates exact observed and counterfactual
   expect_error(omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "not_a_real_outcome"), "omopsim-cli oracle failed")
   expect_error(omopsimEvaluateOracleRisk(ds, data.frame(id = 1L, dt = as.Date("2018-01-01")), outcome = "gi_bleed"))
   expect_error(omopsimEvaluateOracleRisk(file.path(td, "nonexistent"), cohort_date, outcome = "gi_bleed"))
+})
+
+
+test_that("spaces in paths and shell metacharacters are safely handled in CLI calls", {
+  td <- tempfile("omopsimR_shell_test_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # 1. outDir containing spaces works for both omopsimGenerate and omopsimEvaluateOracleRisk
+  spaced_dir <- file.path(td, "my study dir")
+  ds <- omopsimGenerate(
+    outDir = spaced_dir,
+    n = 100L,
+    site = "gp",
+    cdmVersion = "5.4",
+    seed = 42L,
+    format = "parquet"
+  )
+  expect_true(dir.exists(spaced_dir))
+  expect_equal(ds$persons, 100L)
+
+  orc <- omopsimOracleTables(ds)
+  cohort <- data.frame(
+    person_id = head(orc$oracle_person$person_id, 5L),
+    cohort_start_date = as.Date("2018-06-01"),
+    stringsAsFactors = FALSE
+  )
+  res <- omopsimEvaluateOracleRisk(ds, cohort, outcome = "gi_bleed", horizonDays = 365)
+  expect_equal(nrow(res), 5L)
+  expect_true(all(is.finite(res$true_risk)))
+
+  # 2. Shell metacharacters cannot inject commands in outDir, ageDist, or outcome
+  pwn_marker <- file.path(td, "pwned_marker")
+  evil_dir <- file.path(td, paste0("study; touch ", basename(pwn_marker)))
+  ds_meta <- omopsimGenerate(
+    outDir = evil_dir,
+    n = 50L,
+    site = "gp",
+    seed = 7L,
+    format = "parquet"
+  )
+  expect_false(file.exists(pwn_marker))
+  expect_equal(ds_meta$persons, 50L)
+
+  expect_error(
+    omopsimGenerate(
+      outDir = file.path(td, "bad_age"),
+      n = 50L,
+      ageDist = paste0("general_adult; touch ", shQuote(pwn_marker)),
+      format = "parquet"
+    ),
+    "omopsim-cli generate failed"
+  )
+  expect_false(file.exists(pwn_marker))
+
+  expect_error(
+    omopsimEvaluateOracleRisk(
+      ds,
+      cohort,
+      outcome = paste0("gi_bleed; touch ", shQuote(pwn_marker))
+    ),
+    "omopsim-cli oracle failed"
+  )
+  expect_false(file.exists(pwn_marker))
+})
+
+test_that("SQL identifiers are validated and rogue parquet files are never loaded", {
+  td <- tempfile("omopsimR_sql_test_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "base"),
+    n = 50L,
+    site = "gp",
+    seed = 11L,
+    format = "parquet"
+  )
+
+  # Plant rogue parquet files (both SQL-injection-named and benign-named non-OMOP)
+  file.copy(
+    file.path(ds$parquet_dir, "cdm", "person.parquet"),
+    file.path(ds$parquet_dir, "cdm", "rogue_table.parquet")
+  )
+  file.copy(
+    file.path(ds$parquet_dir, "cdm", "person.parquet"),
+    file.path(ds$parquet_dir, "cdm", 'evil"; DROP TABLE main.person; --.parquet')
+  )
+  file.copy(
+    file.path(ds$parquet_dir, "oracle", "oracle_person.parquet"),
+    file.path(ds$parquet_dir, "oracle", "rogue_oracle.parquet")
+  )
+
+  # Malicious schema names are rejected before touching DuckDB
+  expect_error(
+    omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(td, "bad.duckdb"), resultsSchema = "results; DROP TABLE person"),
+    "Invalid SQL identifier"
+  )
+  expect_error(
+    omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(td, "bad2.duckdb"), cdmSchema = "1bad"),
+    "Invalid SQL identifier"
+  )
+  expect_error(
+    omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(td, "bad3.duckdb"), oracleSchema = "main"),
+    "must be distinct"
+  )
+
+  # Valid load ignores rogue parquet files in both DuckDB and SQLite
+  ddb <- omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(td, "clean.duckdb"))
+  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ddb, read_only = TRUE)
+  on.exit(if (DBI::dbIsValid(con)) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  main_tbls <- DBI::dbGetQuery(con, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'")$table_name
+  orc_tbls <- DBI::dbGetQuery(con, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'oracle'")$table_name
+  expect_false("rogue_table" %in% main_tbls)
+  expect_false(any(grepl("evil|DROP", main_tbls)))
+  expect_false("rogue_oracle" %in% orc_tbls)
+  expect_equal(as.integer(DBI::dbGetQuery(con, "SELECT COUNT(*) AS n FROM main.person")$n[1]), 50L)
+  DBI::dbDisconnect(con, shutdown = TRUE)
+
+  if (requireNamespace("RSQLite", quietly = TRUE)) {
+    sq <- omopsimLoadParquetToSqlite(ds$parquet_dir, file.path(td, "clean.sqlite"))
+    scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq, flags = RSQLite::SQLITE_RO)
+    on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+    sq_tbls <- DBI::dbListTables(scon)
+    expect_false("rogue_table" %in% sq_tbls)
+    expect_false(any(grepl("evil|DROP", sq_tbls)))
+    DBI::dbDisconnect(scon)
+  }
+})
+
+test_that("64-bit seeds (> 2^31 - 1) work in omopsimGenerate and omopsimNetwork with exact JSON integers", {
+  td <- tempfile("omopsimR_u64_test_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  large_seed <- 3000000001
+  ds1 <- omopsimGenerate(
+    outDir = file.path(td, "gen_num"),
+    n = 60L,
+    site = "gp",
+    seed = large_seed,
+    format = "parquet"
+  )
+  ds2 <- omopsimGenerate(
+    outDir = file.path(td, "gen_chr"),
+    n = 60L,
+    site = "gp",
+    seed = "3000000001",
+    format = "parquet"
+  )
+  expect_equal(ds1$spec_sha256, ds2$spec_sha256)
+  expect_equal(ds1$persons, 60L)
+
+  if (requireNamespace("bit64", quietly = TRUE)) {
+    ds3 <- omopsimGenerate(
+      outDir = file.path(td, "gen_i64"),
+      n = 60L,
+      site = "gp",
+      seed = bit64::as.integer64("3000000001"),
+      format = "parquet"
+    )
+    expect_equal(ds1$spec_sha256, ds3$spec_sha256)
+  }
+
+  # Full u64 max seed as decimal string
+  ds_max <- omopsimGenerate(
+    outDir = file.path(td, "gen_u64max"),
+    n = 50L,
+    site = "gp",
+    seed = "18446744073709551615",
+    format = "parquet"
+  )
+  expect_equal(ds_max$persons, 50L)
+
+  # omopsimNetwork with large seed writes exact JSON integer tokens (no scientific notation or .0)
+  net <- omopsimNetwork(
+    outDir = file.path(td, "net_u64"),
+    sites = c("eu_gp", "hospital_ehr"),
+    nPerSite = 50L,
+    mode = "independent",
+    format = "parquet",
+    seed = large_seed
+  )
+  expect_s3_class(net, "omopsim_network")
+  manifest_txt <- paste(readLines(net$manifest_path, warn = FALSE), collapse = "\n")
+  expect_true(grepl('"seed": 3000000001,', manifest_txt, fixed = TRUE))
+  expect_false(grepl('"seed": [0-9.]+[eE]', manifest_txt))
+  expect_false(grepl('"seed": [0-9]+\\.0', manifest_txt))
+  # Verify Python-exact FNV-1a + SplitMix64 derived site seeds
+  gp_cfg <- paste(readLines(file.path(net$root_dir, "eu_gp", "study.json"), warn = FALSE), collapse = "\n")
+  ehr_cfg <- paste(readLines(file.path(net$root_dir, "hospital_ehr", "study.json"), warn = FALSE), collapse = "\n")
+  expect_true(grepl('"seed": 7687652531335827709,', gp_cfg, fixed = TRUE))
+  expect_true(grepl('"seed": 7657372459787962096,', ehr_cfg, fixed = TRUE))
+})
+
+test_that("omopsimLoadParquetToSqlite stores strict INTEGER/DATE types via bounded streaming", {
+  skip_if_not_installed("RSQLite")
+  td <- tempfile("omopsimR_sqlite_types_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "pq"),
+    n = 120L,
+    site = "gp",
+    seed = 19L,
+    format = "parquet"
+  )
+  sq_path <- omopsimLoadParquetToSqlite(
+    ds$parquet_dir,
+    file.path(td, "typed.sqlite"),
+    chunkSize = 25L
+  )
+
+  scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq_path, flags = RSQLite::SQLITE_RO)
+  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+
+  p_info <- DBI::dbGetQuery(scon, "PRAGMA table_info(person)")
+  expect_equal(p_info$type[p_info$name == "person_id"], "INTEGER")
+  expect_equal(p_info$type[p_info$name == "year_of_birth"], "INTEGER")
+  expect_equal(p_info$type[p_info$name == "birth_datetime"], "REAL")
+  expect_equal(p_info$type[p_info$name == "person_source_value"], "TEXT")
+
+  op_info <- DBI::dbGetQuery(scon, "PRAGMA table_info(observation_period)")
+  expect_equal(op_info$type[op_info$name == "person_id"], "INTEGER")
+  expect_equal(op_info$type[op_info$name == "observation_period_start_date"], "DATE")
+
+  p_types <- DBI::dbGetQuery(scon, "SELECT DISTINCT typeof(person_id) AS t FROM person")$t
+  expect_equal(p_types, "integer")
+  op_types <- DBI::dbGetQuery(
+    scon,
+    "SELECT DISTINCT typeof(observation_period_start_date) AS t FROM observation_period"
+  )$t
+  expect_equal(op_types, "integer")
+
+  # Verify chunked streaming preserved exact row count
+  expect_equal(as.integer(DBI::dbGetQuery(scon, "SELECT COUNT(*) AS n FROM person")$n[1]), 120L)
+  DBI::dbDisconnect(scon)
+})
+
+test_that("omopsimConnectionDetails handles hyphenated and spaced DuckDB filenames", {
+  skip_if_not_installed("DatabaseConnector")
+  td <- tempfile("omopsimR_hyphen_ddb_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "pq"),
+    n = 80L,
+    site = "gp",
+    seed = 23L,
+    format = "duckdb",
+    dbPath = file.path(td, "gp-10k.duckdb")
+  )
+  hades <- omopsimConnectionDetails(ds)
+  expect_equal(hades$qualifiedCdmDatabaseSchema, '"gp-10k".main')
+  expect_equal(hades$qualifiedResultsDatabaseSchema, '"gp-10k".results')
+
+  con <- DatabaseConnector::connect(hades$connectionDetails)
+  on.exit(DatabaseConnector::disconnect(con), add = TRUE)
+  cnt <- DatabaseConnector::querySql(
+    con,
+    sprintf("SELECT COUNT(*) AS N FROM %s.person", hades$qualifiedCdmDatabaseSchema)
+  )
+  expect_equal(as.integer(cnt$N[1]), 80L)
+  ach <- DatabaseConnector::querySql(
+    con,
+    sprintf("SELECT COUNT(*) AS N FROM %s.achilles_results", hades$qualifiedResultsDatabaseSchema)
+  )
+  expect_equal(as.integer(ach$N[1]), 0L)
+})
+
+test_that("omopsimEvaluateOracleRisk preserves non-UTC POSIXct dates and person_id > 2^53", {
+  td <- tempfile("omopsimR_oracle_prec_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # 1. Non-UTC POSIXct date preservation (Europe/Amsterdam 00:30 CEST = previous day 22:30 UTC)
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "tz_ds"),
+    n = 80L,
+    site = "gp",
+    seed = 42L,
+    format = "parquet"
+  )
+  orc <- omopsimOracleTables(ds)
+  alive <- orc$oracle_person[
+    is.na(orc$oracle_person$true_death_date) | orc$oracle_person$true_death_date > as.Date("2018-06-15"),
+  ]
+  pids <- head(alive$person_id, 5L)
+
+  cohort_date <- data.frame(
+    person_id = pids,
+    cohort_start_date = rep(as.Date("2018-06-15"), length(pids)),
+    stringsAsFactors = FALSE
+  )
+  cohort_ams <- data.frame(
+    person_id = pids,
+    cohort_start_date = rep(as.POSIXct("2018-06-15 00:30:00", tz = "Europe/Amsterdam"), length(pids)),
+    stringsAsFactors = FALSE
+  )
+  res_date <- omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "gi_bleed", horizonDays = 365)
+  res_ams <- omopsimEvaluateOracleRisk(ds, cohort_ams, outcome = "gi_bleed", horizonDays = 365)
+  expect_equal(res_ams$cohort_start_date, rep(as.Date("2018-06-15"), length(pids)))
+  expect_lt(max(abs(res_ams$true_risk - res_date$true_risk)), 1e-12)
+
+  # 2. person_id > 2^53 precision preservation (9007199254740993 vs 9007199254740992)
+  spec_json <- paste0(
+    '{\n',
+    '  "schema_version": 1,\n',
+    '  "dgp_version": 2,\n',
+    '  "cdm_version": "5.4",\n',
+    '  "seed": 42,\n',
+    '  "chunk_size": 8192,\n',
+    '  "allow_int64_keys": true,\n',
+    '  "population": {\n',
+    '    "n": 10,\n',
+    '    "calendar_start": "2016-01-01",\n',
+    '    "calendar_end": "2024-12-31",\n',
+    '    "age_dist": "general_adult",\n',
+    '    "female_fraction": 0.51,\n',
+    '    "deprivation_std": 1.0,\n',
+    '    "age_shift_years": 0.0,\n',
+    '    "latent_shift": [0.0, 0.0, 0.0, 0.0, 0.0],\n',
+    '    "person_id_offset": 9007199254740992\n',
+    '  },\n',
+    '  "clinical": {\n',
+    '    "model": "general_population",\n',
+    '    "unmeasured_confounding": 0.5,\n',
+    '    "negative_control_count": 25,\n',
+    '    "background_cloud_size": 500,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "chronic_recognition_lag_days": 0.0,\n',
+    '    "calendar_shocks": [],\n',
+    '    "overrides": []\n',
+    '  },\n',
+    '  "site": {\n',
+    '    "name": "gp",\n',
+    '    "cdm_source_name": "omopsim_int64",\n',
+    '    "observation_mode": "registration",\n',
+    '    "median_obs_years": 7.5,\n',
+    '    "lab_value_completeness": 0.82,\n',
+    '    "inpatient_death_capture": 0.90,\n',
+    '    "outpatient_death_capture": 0.82,\n',
+    '    "discharge_coding_lag_days": 14.0,\n',
+    '    "ltfu_frailty_slope": 0.10,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "staggered_entry_fraction": 0.25,\n',
+    '    "icd_transition_date": null,\n',
+    '    "coding_granularity": 0.55,\n',
+    '    "calendar_shocks": [],\n',
+    '    "quirks": {\n',
+    '      "drop_unit_concept_id": false,\n',
+    '      "drop_reference_ranges": false,\n',
+    '      "drop_death_table": false,\n',
+    '      "truncate_lookback_days": null,\n',
+    '      "day0_outcome_leakage_prob": 0.0\n',
+    '    },\n',
+    '    "misclassification": {\n',
+    '      "enabled": false,\n',
+    '      "rule_out_fp_per_visit_prob": 0.0,\n',
+    '      "reverse_miscode_prob": 0.0,\n',
+    '      "ascertainment_scale": 1.0\n',
+    '    }\n',
+    '  },\n',
+    '  "vocab": { "tier": "core", "path": null, "content_sha256": null }\n',
+    '}\n'
+  )
+  cfg_path <- file.path(td, "int64_study.json")
+  writeLines(spec_json, cfg_path, useBytes = TRUE)
+
+  ds_i64 <- omopsimGenerate(
+    outDir = file.path(td, "i64_ds"),
+    configPath = cfg_path,
+    format = "parquet"
+  )
+  big_ids <- c("9007199254740993", "9007199254740994", "9007199254740995")
+  cohort_chr <- data.frame(
+    person_id = big_ids,
+    cohort_start_date = as.Date("2018-06-01"),
+    stringsAsFactors = FALSE
+  )
+  res_chr <- omopsimEvaluateOracleRisk(ds_i64, cohort_chr, outcome = "gi_bleed", horizonDays = 365)
+  expect_type(res_chr$person_id, "character")
+  expect_equal(res_chr$person_id, big_ids)
+
+  if (requireNamespace("bit64", quietly = TRUE)) {
+    cohort_i64 <- data.frame(
+      person_id = bit64::as.integer64(big_ids),
+      cohort_start_date = as.Date("2018-06-01"),
+      stringsAsFactors = FALSE
+    )
+    res_i64 <- omopsimEvaluateOracleRisk(ds_i64, cohort_i64, outcome = "gi_bleed", horizonDays = 365)
+    expect_s3_class(res_i64$person_id, "integer64")
+    expect_equal(as.character(res_i64$person_id), big_ids)
+    expect_lt(max(abs(res_i64$true_risk - res_chr$true_risk)), 1e-12)
+  }
+})
+
+test_that("omopsimNetwork is order-independent and matches Python per-site seed derivation", {
+  td <- tempfile("omopsimR_net_order_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  fwd_sites <- c("eu_gp", "hospital_ehr")
+  rev_sites <- rev(fwd_sites)
+
+  net_fwd <- omopsimNetwork(
+    outDir = file.path(td, "fwd"),
+    sites = fwd_sites,
+    nPerSite = 80L,
+    mode = "independent",
+    format = "parquet",
+    seed = 42L
+  )
+  net_rev <- omopsimNetwork(
+    outDir = file.path(td, "rev"),
+    sites = rev_sites,
+    nPerSite = 80L,
+    mode = "independent",
+    format = "parquet",
+    seed = 42L
+  )
+
+  for (sid in fwd_sites) {
+    expect_equal(net_fwd$sites[[sid]]$spec_sha256, net_rev$sites[[sid]]$spec_sha256)
+    expect_equal(net_fwd$sites[[sid]]$bio_spec_sha256, net_rev$sites[[sid]]$bio_spec_sha256)
+    expect_equal(net_fwd$manifest$sites[[sid]]$seed, net_rev$manifest$sites[[sid]]$seed)
+    expect_equal(
+      net_fwd$manifest$sites[[sid]]$person_id_offset,
+      net_rev$manifest$sites[[sid]]$person_id_offset
+    )
+    expect_equal(
+      omopsimOracleTables(net_fwd$sites[[sid]])$oracle_person,
+      omopsimOracleTables(net_rev$sites[[sid]])$oracle_person
+    )
+  }
+
+  # Exact parity with Python `_derive_site_seed(42, site_id)`
+  expect_equal(net_fwd$manifest$sites[["eu_gp"]]$seed, "4409653975017894336")
+  expect_equal(net_fwd$manifest$sites[["hospital_ehr"]]$seed, "7066384113496593094")
+})
+
+test_that("atomic staging preserves pre-existing DB files on load failure and cleans stage files", {
+  td <- tempfile("omopsimR_atomic_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # Build a corrupt parquet directory that triggers a DuckDB read_parquet error mid-load
+  bad_pq <- file.path(td, "corrupt_pq")
+  dir.create(file.path(bad_pq, "cdm"), recursive = TRUE)
+  writeBin(charToRaw("NOT A VALID PARQUET FILE"), file.path(bad_pq, "cdm", "person.parquet"))
+
+  # DuckDB pre-existing file survives failure untouched
+  ddb_path <- file.path(td, "existing.duckdb")
+  sentinel <- "ORIGINAL_DUCKDB_SENTINEL_CONTENT"
+  writeLines(sentinel, ddb_path)
+  expect_error(omopsimLoadParquetToDuckdb(bad_pq, ddb_path, overwrite = TRUE))
+  expect_true(file.exists(ddb_path))
+  expect_equal(readLines(ddb_path), sentinel)
+  expect_equal(length(list.files(td, pattern = "stage_", all.files = TRUE)), 0L)
+
+  # SQLite pre-existing file survives failure untouched
+  if (requireNamespace("RSQLite", quietly = TRUE)) {
+    sq_path <- file.path(td, "existing.sqlite")
+    writeLines(sentinel, sq_path)
+    expect_error(omopsimLoadParquetToSqlite(bad_pq, sq_path, overwrite = TRUE))
+    expect_true(file.exists(sq_path))
+    expect_equal(readLines(sq_path), sentinel)
+    expect_equal(length(list.files(td, pattern = "stage_", all.files = TRUE)), 0L)
+  }
+})
+
+test_that("omopsimOracleTables errors consistently when missing and reads SQLite oracle files", {
+  td <- tempfile("omopsimR_oracle_tbls_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds_no_orc <- omopsimGenerate(
+    outDir = file.path(td, "no_orc"),
+    n = 50L,
+    site = "gp",
+    seed = 5L,
+    oracle = FALSE,
+    format = "duckdb"
+  )
+  expect_error(omopsimOracleTables(ds_no_orc), "No oracle tables found")
+  expect_error(omopsimOracleTables(ds_no_orc$db_path), "No oracle tables found")
+  expect_error(omopsimOracleTables(ds_no_orc$parquet_dir), "No oracle tables found")
+
+  if (requireNamespace("RSQLite", quietly = TRUE)) {
+    sq_no_orc <- omopsimLoadParquetToSqlite(ds_no_orc$parquet_dir, file.path(td, "cdm.sqlite"))
+    expect_error(omopsimOracleTables(sq_no_orc), "No oracle tables found in SQLite database")
+
+    # Reading an isolated SQLite oracle database succeeds cleanly via RSQLite
+    orc_sq <- file.path(td, "oracle.sqlite")
+    scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = orc_sq)
+    DBI::dbWriteTable(scon, "oracle_metadata", data.frame(spec_sha256 = "abc123", dgp_version = 2L))
+    DBI::dbWriteTable(scon, "oracle_person", data.frame(person_id = 1:3))
+    DBI::dbDisconnect(scon)
+
+    loaded <- omopsimOracleTables(orc_sq)
+    expect_equal(sort(names(loaded)), c("oracle_metadata", "oracle_person"))
+    expect_equal(nrow(loaded$oracle_person), 3L)
+  }
+})
+
+test_that("omopsimCdm closes DuckDB connection on error and auto-tempdir cleans up on failure", {
+  td <- tempfile("omopsimR_cleanup_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  if (requireNamespace("CDMConnector", quietly = TRUE)) {
+    ds <- omopsimGenerate(
+      outDir = file.path(td, "cdm_ds"),
+      n = 50L,
+      site = "gp",
+      seed = 9L,
+      format = "duckdb"
+    )
+    # Trigger a cdmFromCon failure with a nonexistent writeSchema; must not leak DuckDB write lock
+    expect_error(omopsimCdm(ds, writeSchema = "nonexistent_schema_xyz"))
+    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = FALSE)
+    expect_true(DBI::dbIsValid(con))
+    DBI::dbDisconnect(con, shutdown = TRUE)
+  }
+
+  # Auto-created tempdir for omopsimGenerate() is cleaned up on CLI error
+  before_dirs <- list.files(tempdir(), pattern = "^omopsimR_", full.names = TRUE)
+  expect_error(
+    omopsimGenerate(outDir = NULL, n = 50L, ageDist = "not_a_real_age_dist", format = "parquet"),
+    "omopsim-cli generate failed"
+  )
+  after_dirs <- list.files(tempdir(), pattern = "^omopsimR_", full.names = TRUE)
+  expect_equal(setdiff(after_dirs, before_dirs), character(0))
 })

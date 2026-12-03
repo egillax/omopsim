@@ -40,6 +40,52 @@
   )
 }
 
+.signed_dec_fits <- function(s_vec, max_pos_str, max_neg_abs_str) {
+  if (length(s_vec) == 0L) {
+    return(TRUE)
+  }
+  for (s in s_vec) {
+    if (is.na(s) || !grepl("^-?[0-9]+$", s)) {
+      return(FALSE)
+    }
+    if (startsWith(s, "-")) {
+      mag <- sub("^0+([0-9])", "\\1", substr(s, 2L, nchar(s)))
+      if (!.dec_str_le(mag, max_neg_abs_str)) {
+        return(FALSE)
+      }
+    } else {
+      mag <- sub("^0+([0-9])", "\\1", s)
+      if (!.dec_str_le(mag, max_pos_str)) {
+        return(FALSE)
+      }
+    }
+  }
+  TRUE
+}
+
+.restore_oracle_person_id <- function(pid_chr, pid_kind) {
+  pid_chr <- trimws(as.character(pid_chr))
+  if (identical(pid_kind, "integer64")) {
+    if (requireNamespace("bit64", quietly = TRUE)) {
+      return(bit64::as.integer64(pid_chr))
+    }
+    return(pid_chr)
+  }
+  if (identical(pid_kind, "character")) {
+    return(pid_chr)
+  }
+  if (length(pid_chr) == 0L) {
+    return(integer(0))
+  }
+  if (.signed_dec_fits(pid_chr, "2147483647", "2147483647")) {
+    return(as.integer(pid_chr))
+  }
+  if (.signed_dec_fits(pid_chr, "9007199254740991", "9007199254740991")) {
+    return(as.numeric(pid_chr))
+  }
+  pid_chr
+}
+
 .format_cohort_for_cli <- function(cohort) {
   if (!is.data.frame(cohort)) {
     stop("`cohort` must be a data.frame with `person_id`/`subject_id` and `cohort_start_date`/`index_date`.", call. = FALSE)
@@ -60,11 +106,26 @@
   raw_pid <- cohort[[pid_pos[1L]]]
   raw_date <- cohort[[date_pos[1L]]]
 
+  pid_kind <- if (inherits(raw_pid, "integer64")) {
+    "integer64"
+  } else if (is.integer(raw_pid)) {
+    "integer"
+  } else if (is.numeric(raw_pid)) {
+    "numeric"
+  } else if (is.character(raw_pid) || is.factor(raw_pid)) {
+    "character"
+  } else {
+    stop("`cohort` person_id/subject_id column must be integer, numeric, integer64, or integer string.", call. = FALSE)
+  }
+
   if (nrow(cohort) == 0L) {
-    return(data.frame(
-      person_id = character(0),
-      cohort_start_date = character(0),
-      stringsAsFactors = FALSE
+    return(list(
+      df = data.frame(
+        person_id = character(0),
+        cohort_start_date = character(0),
+        stringsAsFactors = FALSE
+      ),
+      pid_kind = pid_kind
     ))
   }
 
@@ -75,28 +136,40 @@
     stop("`cohort` cohort_start_date/index_date column cannot contain NA values.", call. = FALSE)
   }
 
-  if (inherits(raw_pid, "integer64")) {
+  if (pid_kind == "integer64") {
+    if (!requireNamespace("bit64", quietly = TRUE)) {
+      stop("Package `bit64` is required to format integer64 `person_id` values.", call. = FALSE)
+    }
     pid_str <- as.character(raw_pid)
-  } else if (is.integer(raw_pid)) {
+  } else if (pid_kind == "integer") {
     pid_str <- as.character(raw_pid)
-  } else if (is.numeric(raw_pid)) {
+  } else if (pid_kind == "numeric") {
     if (any(!is.finite(raw_pid)) || any(raw_pid != floor(raw_pid))) {
       stop("`cohort` person_id/subject_id column must contain integer values.", call. = FALSE)
     }
+    if (any(abs(raw_pid) > 9007199254740992)) {
+      stop(
+        "`cohort` numeric person_id values exceed exact IEEE-754 double precision (2^53); ",
+        "pass `person_id` as character or bit64::integer64 instead.",
+        call. = FALSE
+      )
+    }
     pid_str <- sprintf("%.0f", as.numeric(raw_pid))
-  } else if (is.character(raw_pid) || is.factor(raw_pid)) {
+  } else {
     pid_str <- trimws(as.character(raw_pid))
     if (any(!grepl("^-?[0-9]+$", pid_str))) {
       stop("`cohort` person_id/subject_id column must contain integer values.", call. = FALSE)
     }
-  } else {
-    stop("`cohort` person_id/subject_id column must be integer, numeric, or integer string.", call. = FALSE)
+    if (!.signed_dec_fits(pid_str, "9223372036854775807", "9223372036854775808")) {
+      stop("`cohort` person_id/subject_id values exceed signed 64-bit integer range.", call. = FALSE)
+    }
   }
 
   if (inherits(raw_date, "Date")) {
     date_str <- format(raw_date, "%Y-%m-%d")
   } else if (inherits(raw_date, "POSIXt")) {
-    date_str <- format(as.Date(raw_date), "%Y-%m-%d")
+    # Format directly to preserve the POSIXt timezone rather than shifting via UTC as.Date().
+    date_str <- format(raw_date, "%Y-%m-%d")
   } else if (is.character(raw_date) || is.factor(raw_date)) {
     d_chr <- trimws(as.character(raw_date))
     parsed <- as.Date(d_chr, format = "%Y-%m-%d")
@@ -105,13 +178,16 @@
     }
     date_str <- format(parsed, "%Y-%m-%d")
   } else {
-    stop("`cohort` cohort_start_date/index_date column must be a Date or ISO 'YYYY-MM-DD' character vector.", call. = FALSE)
+    stop("`cohort` cohort_start_date/index_date column must be a Date, POSIXt, or ISO 'YYYY-MM-DD' character vector.", call. = FALSE)
   }
 
-  data.frame(
-    person_id = pid_str,
-    cohort_start_date = date_str,
-    stringsAsFactors = FALSE
+  list(
+    df = data.frame(
+      person_id = pid_str,
+      cohort_start_date = date_str,
+      stringsAsFactors = FALSE
+    ),
+    pid_kind = pid_kind
   )
 }
 
@@ -124,10 +200,15 @@
 #' annual hazard (`true_annual_hazard`) conditioned strictly on history
 #' `<= cohort_start_date`.
 #'
+#' Preserves timezone-local calendar dates for `POSIXt` inputs and lossless 64-bit
+#' `person_id` precision (returning `integer` when numeric/integer inputs fit in
+#' 32-bit integers, `bit64::integer64` for `integer64` inputs, and exact `character`
+#' for `character` inputs or values exceeding `2^53`).
+#'
 #' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or a character
 #'   path to an `oracle/` directory or dataset root containing `oracle/`.
 #' @param cohort A `data.frame` containing `person_id` (or `subject_id`) and
-#'   `cohort_start_date` (or `index_date`) as `Date` or ISO `YYYY-MM-DD` strings.
+#'   `cohort_start_date` (or `index_date`) as `Date`, `POSIXt`, or ISO `YYYY-MM-DD` strings.
 #' @param outcome Target outcome name or standard OMOP `concept_id`
 #'   (e.g., `"gi_bleed"`, `"stroke"`, `"ami"`, `"death"`, `"negative_control:0"`,
 #'   or `"custom_tco:<name>"`).
@@ -152,10 +233,13 @@ omopsimEvaluateOracleRisk <- function(
     peerIntervention = NULL,
     cliPath = NULL) {
   oracle_dir <- .resolve_oracle_dir(x)
-  cohort_df <- .format_cohort_for_cli(cohort)
+  formatted <- .format_cohort_for_cli(cohort)
+  cohort_df <- formatted$df
 
-  if (is.numeric(outcome) && length(outcome) == 1L && is.finite(outcome) && outcome == floor(outcome) && outcome > 0) {
-    outcome_str <- sprintf("%.0f", as.numeric(outcome))
+  if (inherits(outcome, "integer64") && length(outcome) == 1L && !is.na(outcome)) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
+  } else if (is.numeric(outcome) && length(outcome) == 1L && is.finite(outcome) && outcome == floor(outcome) && outcome > 0) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
   } else if (is.character(outcome) && length(outcome) == 1L && !is.na(outcome) && nzchar(trimws(outcome))) {
     outcome_str <- trimws(outcome)
   } else {
@@ -165,13 +249,10 @@ omopsimEvaluateOracleRisk <- function(
   if (!is.numeric(horizonDays) || length(horizonDays) != 1L || !is.finite(horizonDays) || horizonDays <= 0) {
     stop("`horizonDays` must be a finite positive numeric scalar.", call. = FALSE)
   }
-  if (!is.character(intervention) || length(intervention) != 1L || is.na(intervention) || !nzchar(trimws(intervention))) {
-    stop("`intervention` must be a non-empty character scalar.", call. = FALSE)
-  }
+  intervention_str <- .validate_non_empty_scalar_chr(intervention, "intervention")
+  peer_str <- NULL
   if (!is.null(peerIntervention)) {
-    if (!is.character(peerIntervention) || length(peerIntervention) != 1L || is.na(peerIntervention) || !nzchar(trimws(peerIntervention))) {
-      stop("`peerIntervention` must be NULL or a non-empty character scalar.", call. = FALSE)
-    }
+    peer_str <- .validate_non_empty_scalar_chr(peerIntervention, "peerIntervention")
   }
 
   in_csv <- tempfile(pattern = "omopsim_cohort_", fileext = ".csv")
@@ -187,25 +268,30 @@ omopsimEvaluateOracleRisk <- function(
     "--cohort", in_csv,
     "--outcome", outcome_str,
     "--horizon", format(as.numeric(horizonDays), scientific = FALSE, digits = 15, trim = TRUE),
-    "--intervention", trimws(intervention),
+    "--intervention", intervention_str,
     "--out", out_csv
   )
-  if (!is.null(peerIntervention)) {
-    args <- c(args, "--peer-intervention", trimws(peerIntervention))
+  if (!is.null(peer_str)) {
+    args <- c(args, "--peer-intervention", peer_str)
   }
 
-  out <- suppressWarnings(system2(bin, args = args, stdout = TRUE, stderr = TRUE))
-  status <- attr(out, "status")
-  if (!is.null(status) && status != 0L) {
-    stop("omopsim-cli oracle failed:\n", paste(out, collapse = "\n"), call. = FALSE)
-  }
+  .run_omopsim_cli(bin, args = args, action = "oracle")
   if (!file.exists(out_csv)) {
     stop("omopsim-cli oracle completed without writing output file: ", out_csv, call. = FALSE)
   }
 
-  res <- utils::read.csv(out_csv, stringsAsFactors = FALSE)
+  col_classes <- c(
+    person_id = "character",
+    cohort_start_date = "character",
+    true_risk = "numeric",
+    true_risk_se = "numeric",
+    true_survival = "numeric",
+    true_competing_death_risk = "numeric",
+    true_annual_hazard = "numeric"
+  )
+  res <- utils::read.csv(out_csv, colClasses = col_classes, stringsAsFactors = FALSE)
+  res$person_id <- .restore_oracle_person_id(res$person_id, formatted$pid_kind)
   if (nrow(res) == 0L) {
-    res$person_id <- integer(0)
     res$cohort_start_date <- as.Date(character(0))
     for (col in c(
       "true_risk",

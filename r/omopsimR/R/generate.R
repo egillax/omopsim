@@ -1,35 +1,193 @@
+.OMOP_CDM_ALLOWED_TABLES <- c(
+  # Clinical tables
+  "cdm_source",
+  "person",
+  "observation_period",
+  "death",
+  "visit_occurrence",
+  "visit_detail",
+  "condition_occurrence",
+  "condition_era",
+  "drug_exposure",
+  "drug_era",
+  "measurement",
+  "observation",
+  "procedure_occurrence",
+  "payer_plan_period",
+  "location",
+  "care_site",
+  "provider",
+  # Vocabulary tables (CDM v5.4 + v5.5 extra)
+  "concept",
+  "vocabulary",
+  "domain",
+  "concept_class",
+  "concept_relationship",
+  "relationship",
+  "concept_synonym",
+  "concept_ancestor",
+  "drug_strength",
+  "pack_content",
+  "concept_metadata",
+  "concept_relationship_metadata",
+  # Stub and cohort tables
+  "device_exposure",
+  "specimen",
+  "note",
+  "note_nlp",
+  "cost",
+  "dose_era",
+  "episode",
+  "episode_event",
+  "fact_relationship",
+  "metadata",
+  "source_to_concept_map",
+  "cohort",
+  "cohort_definition"
+)
+
+.OMOP_ORACLE_ALLOWED_TABLES <- c(
+  "oracle_metadata",
+  "oracle_person",
+  "oracle_disease_onset",
+  "oracle_treatment",
+  "oracle_coded_event"
+)
+
+.SQLITE_CDM_INDEX_SPECS <- list(
+  list(name = "idx_person_id", table = "person", cols = c("person_id")),
+  list(name = "idx_obs_period_pid", table = "observation_period", cols = c("person_id")),
+  list(name = "idx_visit_pid", table = "visit_occurrence", cols = c("person_id")),
+  list(name = "idx_visit_detail_pid", table = "visit_detail", cols = c("person_id", "visit_occurrence_id")),
+  list(name = "idx_cond_occ_pid", table = "condition_occurrence", cols = c("person_id", "condition_concept_id")),
+  list(name = "idx_cond_era_pid", table = "condition_era", cols = c("person_id", "condition_concept_id")),
+  list(name = "idx_drug_exp_pid", table = "drug_exposure", cols = c("person_id", "drug_concept_id")),
+  list(name = "idx_drug_era_pid", table = "drug_era", cols = c("person_id", "drug_concept_id")),
+  list(name = "idx_meas_pid", table = "measurement", cols = c("person_id", "measurement_concept_id")),
+  list(name = "idx_obs_pid", table = "observation", cols = c("person_id", "observation_concept_id")),
+  list(name = "idx_proc_pid", table = "procedure_occurrence", cols = c("person_id", "procedure_concept_id")),
+  list(name = "idx_death_pid", table = "death", cols = c("person_id")),
+  list(name = "idx_concept_id", table = "concept", cols = c("concept_id")),
+  list(name = "idx_concept_code_vocab", table = "concept", cols = c("concept_code", "vocabulary_id", "domain_id")),
+  list(name = "idx_ca_anc_desc", table = "concept_ancestor", cols = c("ancestor_concept_id", "descendant_concept_id")),
+  list(name = "idx_ca_desc", table = "concept_ancestor", cols = c("descendant_concept_id")),
+  list(name = "idx_cr_c1", table = "concept_relationship", cols = c("concept_id_1", "relationship_id")),
+  list(name = "idx_cr_c2", table = "concept_relationship", cols = c("concept_id_2", "relationship_id"))
+)
+
+.validate_sql_ident <- function(name, label = "identifier") {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !grepl("^[A-Za-z_][A-Za-z0-9_]*$", name)) {
+    stop(
+      sprintf("Invalid SQL identifier for %s: %s", label, paste(deparse(name), collapse = "")),
+      call. = FALSE
+    )
+  }
+  name
+}
+
+.quote_schema_table <- function(con, schema, table) {
+  .validate_sql_ident(schema, "schema")
+  .validate_sql_ident(table, "table")
+  paste0(
+    as.character(DBI::dbQuoteIdentifier(con, schema)),
+    ".",
+    as.character(DBI::dbQuoteIdentifier(con, table))
+  )
+}
+
 .sql_quote_path <- function(path) {
   p <- normalizePath(path, winslash = "/", mustWork = FALSE)
   paste0("'", gsub("'", "''", p, fixed = TRUE), "'")
 }
 
+.make_stage_path <- function(dbPath) {
+  token <- sprintf("%d_%08x", Sys.getpid(), sample.int(.Machine$integer.max, 1L))
+  file.path(dirname(dbPath), paste0(".", basename(dbPath), ".stage_", token))
+}
+
+.duckdb_type_to_sqlite <- function(duckdb_type) {
+  t_up <- toupper(trimws(as.character(duckdb_type)))
+  if (t_up %in% c("BIGINT", "INTEGER", "INT", "INT4", "INT8", "SMALLINT", "TINYINT",
+                  "HUGEINT", "UINTEGER", "USMALLINT", "UTINYINT", "BOOLEAN", "BOOL")) {
+    return("INTEGER")
+  }
+  if (t_up %in% c("UBIGINT", "UHUGEINT")) {
+    # SQLite INTEGER is signed 64-bit; TEXT preserves full unsigned 64-bit values losslessly.
+    return("TEXT")
+  }
+  if (t_up %in% c("DOUBLE", "FLOAT", "REAL", "FLOAT4", "FLOAT8") || grepl("^DECIMAL", t_up)) {
+    return("REAL")
+  }
+  if (t_up == "DATE") {
+    # Eunomia-compatible DATE affinity storing integer Unix epoch seconds (days * 86400).
+    return("DATE")
+  }
+  if (t_up %in% c("TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS",
+                  "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")) {
+    return("REAL")
+  }
+  if (t_up %in% c("VARCHAR", "TEXT", "STRING", "UUID")) {
+    return("TEXT")
+  }
+  stop(sprintf("Unsupported DuckDB column type for SQLite DDL: %s", duckdb_type), call. = FALSE)
+}
+
+.duckdb_select_expr_for_sqlite <- function(dcon, col_name, duckdb_type) {
+  q_col <- as.character(DBI::dbQuoteIdentifier(dcon, col_name))
+  t_up <- toupper(trimws(as.character(duckdb_type)))
+  if (t_up == "DATE") {
+    return(sprintf("CAST(EPOCH(%s) AS BIGINT) AS %s", q_col, q_col))
+  }
+  if (t_up %in% c("TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS",
+                  "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")) {
+    return(sprintf("CAST(EPOCH(%s) AS DOUBLE) AS %s", q_col, q_col))
+  }
+  if (t_up %in% c("BOOLEAN", "BOOL")) {
+    return(sprintf("CAST(%s AS INTEGER) AS %s", q_col, q_col))
+  }
+  if (t_up %in% c("UBIGINT", "UHUGEINT")) {
+    return(sprintf("CAST(%s AS VARCHAR) AS %s", q_col, q_col))
+  }
+  q_col
+}
+
 .init_achilles_duckdb <- function(con, resultsSchema = "results") {
+  .validate_sql_ident(resultsSchema, "resultsSchema")
+  q_analysis <- .quote_schema_table(con, resultsSchema, "achilles_analysis")
+  q_results <- .quote_schema_table(con, resultsSchema, "achilles_results")
+  q_dist <- .quote_schema_table(con, resultsSchema, "achilles_results_dist")
+
   DBI::dbExecute(con, sprintf(
-    "CREATE TABLE IF NOT EXISTS %s.achilles_analysis (analysis_id INTEGER, analysis_name VARCHAR, stratum_1_name VARCHAR, stratum_2_name VARCHAR, stratum_3_name VARCHAR, stratum_4_name VARCHAR, stratum_5_name VARCHAR, is_default INTEGER, category VARCHAR)",
-    resultsSchema
+    "CREATE TABLE IF NOT EXISTS %s (analysis_id INTEGER, analysis_name VARCHAR, stratum_1_name VARCHAR, stratum_2_name VARCHAR, stratum_3_name VARCHAR, stratum_4_name VARCHAR, stratum_5_name VARCHAR, is_default INTEGER, category VARCHAR)",
+    q_analysis
   ))
   DBI::dbExecute(con, sprintf(
-    "CREATE TABLE IF NOT EXISTS %s.achilles_results (analysis_id INTEGER, stratum_1 VARCHAR, stratum_2 VARCHAR, stratum_3 VARCHAR, stratum_4 VARCHAR, stratum_5 VARCHAR, count_value BIGINT)",
-    resultsSchema
+    "CREATE TABLE IF NOT EXISTS %s (analysis_id INTEGER, stratum_1 VARCHAR, stratum_2 VARCHAR, stratum_3 VARCHAR, stratum_4 VARCHAR, stratum_5 VARCHAR, count_value BIGINT)",
+    q_results
   ))
   DBI::dbExecute(con, sprintf(
-    "CREATE TABLE IF NOT EXISTS %s.achilles_results_dist (analysis_id INTEGER, stratum_1 VARCHAR, stratum_2 VARCHAR, stratum_3 VARCHAR, stratum_4 VARCHAR, stratum_5 VARCHAR, count_value BIGINT, min_value DOUBLE, max_value DOUBLE, avg_value DOUBLE, stdev_value DOUBLE, median_value DOUBLE, p10_value DOUBLE, p25_value DOUBLE, p75_value DOUBLE, p90_value DOUBLE)",
-    resultsSchema
+    "CREATE TABLE IF NOT EXISTS %s (analysis_id INTEGER, stratum_1 VARCHAR, stratum_2 VARCHAR, stratum_3 VARCHAR, stratum_4 VARCHAR, stratum_5 VARCHAR, count_value BIGINT, min_value DOUBLE, max_value DOUBLE, avg_value DOUBLE, stdev_value DOUBLE, median_value DOUBLE, p10_value DOUBLE, p25_value DOUBLE, p75_value DOUBLE, p90_value DOUBLE)",
+    q_dist
   ))
 }
 
 #' Materialize an `omopsim` Parquet directory into a DuckDB database
 #'
-#' Loads all OMOP CDM Parquet tables into `main`, creates a writable `results`
-#' schema (`cohort`, `cohort_definition`, and optional lowercase Achilles tables),
-#' and loads `oracle/*.parquet` into an isolated `oracle` schema.
+#' Loads allowed OMOP CDM v5.4/v5.5 Parquet tables into `cdmSchema` (default `"main"`),
+#' creates a writable `resultsSchema` (`cohort`, `cohort_definition`, and optional
+#' lowercase Achilles tables), and loads allowed `oracle/*.parquet` tables into an
+#' isolated `oracleSchema` (default `"oracle"`). Stages into a temporary sibling file
+#' and atomically promotes it so pre-existing databases remain intact on failure.
 #'
 #' @param parquetDir Root directory containing `cdm/` (and optional `oracle/`).
 #' @param dbPath Destination `.duckdb` file path.
 #' @param materialize If `TRUE`, materialize tables inside DuckDB; if `FALSE`, create views.
-#' @param includeOracle If `TRUE` and `oracle/` exists, load into isolated `oracle` schema.
-#' @param initAchillesTables If `TRUE`, pre-create lowercase `results.achilles_*` tables.
+#' @param includeOracle If `TRUE` and `oracle/` exists, load into isolated `oracleSchema`.
+#' @param initAchillesTables If `TRUE`, pre-create lowercase `achilles_*` tables in `resultsSchema`.
 #' @param overwrite If `TRUE`, replace an existing file at `dbPath`.
+#' @param cdmSchema Target DuckDB schema name for OMOP CDM tables (default `"main"`).
+#' @param resultsSchema Target DuckDB schema name for OHDSI results/cohort tables (default `"results"`).
+#' @param oracleSchema Target DuckDB schema name for isolated oracle tables (default `"oracle"`).
 #' @return Normalized path to `dbPath`.
 #' @export
 omopsimLoadParquetToDuckdb <- function(
@@ -38,162 +196,324 @@ omopsimLoadParquetToDuckdb <- function(
     materialize = TRUE,
     includeOracle = TRUE,
     initAchillesTables = TRUE,
-    overwrite = TRUE) {
+    overwrite = TRUE,
+    cdmSchema = "main",
+    resultsSchema = "results",
+    oracleSchema = "oracle") {
+  parquetDir <- .validate_path_scalar(parquetDir, "parquetDir")
+  dbPath <- .validate_path_scalar(dbPath, "dbPath")
+  materialize <- .validate_scalar_flag(materialize, "materialize")
+  includeOracle <- .validate_scalar_flag(includeOracle, "includeOracle")
+  initAchillesTables <- .validate_scalar_flag(initAchillesTables, "initAchillesTables")
+  overwrite <- .validate_scalar_flag(overwrite, "overwrite")
+
+  .validate_sql_ident(cdmSchema, "cdmSchema")
+  .validate_sql_ident(resultsSchema, "resultsSchema")
+  .validate_sql_ident(oracleSchema, "oracleSchema")
+  if (tolower(cdmSchema) == tolower(oracleSchema)) {
+    stop("`cdmSchema` and `oracleSchema` must be distinct.", call. = FALSE)
+  }
+  if (tolower(resultsSchema) == tolower(oracleSchema)) {
+    stop("`resultsSchema` and `oracleSchema` must be distinct.", call. = FALSE)
+  }
+
   cdmDir <- file.path(parquetDir, "cdm")
   if (!dir.exists(cdmDir)) {
     stop("Expected cdm/ directory under ", parquetDir, call. = FALSE)
   }
-  if (file.exists(dbPath)) {
-    if (!overwrite) {
-      stop("DuckDB path already exists and overwrite=FALSE: ", dbPath, call. = FALSE)
-    }
-    unlink(dbPath)
-    unlink(paste0(dbPath, ".wal"))
+  if (dir.exists(dbPath)) {
+    stop("DuckDB target path is a directory: ", dbPath, call. = FALSE)
   }
-  dir.create(dirname(dbPath), recursive = TRUE, showWarnings = FALSE)
-  stagePath <- paste0(dbPath, ".stage_", Sys.getpid())
-  if (file.exists(stagePath)) unlink(stagePath)
-  on.exit(if (file.exists(stagePath)) unlink(stagePath), add = TRUE)
-
-  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = stagePath)
-  closed <- FALSE
-  on.exit(if (!closed) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
-
-  kind <- if (isTRUE(materialize)) "TABLE" else "VIEW"
-  cdmFiles <- sort(list.files(cdmDir, pattern = "\\.parquet$", full.names = TRUE))
-  if (length(cdmFiles) == 0L) {
-    stop("No .parquet files found in ", cdmDir, call. = FALSE)
-  }
-  for (f in cdmFiles) {
-    tbl <- sub("\\.parquet$", "", basename(f))
-    DBI::dbExecute(con, sprintf(
-      "CREATE %s main.\"%s\" AS SELECT * FROM read_parquet(%s)",
-      kind, tbl, .sql_quote_path(f)
-    ))
+  if (file.exists(dbPath) && !isTRUE(overwrite)) {
+    stop("DuckDB path already exists and overwrite=FALSE: ", dbPath, call. = FALSE)
   }
 
-  DBI::dbExecute(con, "CREATE SCHEMA IF NOT EXISTS results")
-  cohortPq <- file.path(cdmDir, "cohort.parquet")
-  cdefPq <- file.path(cdmDir, "cohort_definition.parquet")
-  if (file.exists(cohortPq)) {
-    DBI::dbExecute(con, sprintf(
-      "CREATE TABLE results.cohort AS SELECT * FROM read_parquet(%s)",
-      .sql_quote_path(cohortPq)
-    ))
-  }
-  if (file.exists(cdefPq)) {
-    DBI::dbExecute(con, sprintf(
-      "CREATE TABLE results.cohort_definition AS SELECT * FROM read_parquet(%s)",
-      .sql_quote_path(cdefPq)
-    ))
-  }
-  if (isTRUE(initAchillesTables)) {
-    .init_achilles_duckdb(con, "results")
+  cdmTables <- .OMOP_CDM_ALLOWED_TABLES[
+    file.exists(file.path(cdmDir, paste0(.OMOP_CDM_ALLOWED_TABLES, ".parquet")))
+  ]
+  if (length(cdmTables) == 0L) {
+    stop("No valid OMOP CDM .parquet tables found in ", cdmDir, call. = FALSE)
   }
 
   oracleDir <- file.path(parquetDir, "oracle")
+  orcTables <- character(0)
   if (isTRUE(includeOracle) && dir.exists(oracleDir)) {
-    orcFiles <- sort(list.files(oracleDir, pattern = "\\.parquet$", full.names = TRUE))
-    if (length(orcFiles) > 0L) {
-      DBI::dbExecute(con, "CREATE SCHEMA IF NOT EXISTS oracle")
-      for (f in orcFiles) {
-        tbl <- sub("\\.parquet$", "", basename(f))
-        DBI::dbExecute(con, sprintf(
-          "CREATE %s oracle.\"%s\" AS SELECT * FROM read_parquet(%s)",
-          kind, tbl, .sql_quote_path(f)
-        ))
-      }
+    orcTables <- .OMOP_ORACLE_ALLOWED_TABLES[
+      file.exists(file.path(oracleDir, paste0(.OMOP_ORACLE_ALLOWED_TABLES, ".parquet")))
+    ]
+  }
+
+  dir.create(dirname(dbPath), recursive = TRUE, showWarnings = FALSE)
+  stagePath <- .make_stage_path(dbPath)
+  stageSidecars <- c(stagePath, paste0(stagePath, ".wal"), paste0(stagePath, ".tmp"))
+  unlink(stageSidecars, force = TRUE)
+
+  con <- NULL
+  closed <- TRUE
+  promoted <- FALSE
+  on.exit({
+    if (!closed && !is.null(con) && DBI::dbIsValid(con)) {
+      try(DBI::dbDisconnect(con, shutdown = TRUE), silent = TRUE)
+    }
+    if (!promoted) {
+      unlink(stageSidecars, force = TRUE)
+    }
+  }, add = TRUE)
+
+  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = stagePath)
+  closed <- FALSE
+
+  kind <- if (isTRUE(materialize)) "TABLE" else "VIEW"
+  if (tolower(cdmSchema) != "main") {
+    DBI::dbExecute(con, paste("CREATE SCHEMA IF NOT EXISTS", DBI::dbQuoteIdentifier(con, cdmSchema)))
+  }
+  for (tbl in cdmTables) {
+    f <- file.path(cdmDir, paste0(tbl, ".parquet"))
+    q_target <- .quote_schema_table(con, cdmSchema, tbl)
+    DBI::dbExecute(con, sprintf(
+      "CREATE %s %s AS SELECT * FROM read_parquet(%s)",
+      kind, q_target, .sql_quote_path(f)
+    ))
+  }
+
+  if (tolower(resultsSchema) != "main") {
+    DBI::dbExecute(con, paste("CREATE SCHEMA IF NOT EXISTS", DBI::dbQuoteIdentifier(con, resultsSchema)))
+  }
+  if (tolower(resultsSchema) != tolower(cdmSchema)) {
+    cohortPq <- file.path(cdmDir, "cohort.parquet")
+    cdefPq <- file.path(cdmDir, "cohort_definition.parquet")
+    if (file.exists(cohortPq)) {
+      DBI::dbExecute(con, sprintf(
+        "CREATE TABLE %s AS SELECT * FROM read_parquet(%s)",
+        .quote_schema_table(con, resultsSchema, "cohort"),
+        .sql_quote_path(cohortPq)
+      ))
+    }
+    if (file.exists(cdefPq)) {
+      DBI::dbExecute(con, sprintf(
+        "CREATE TABLE %s AS SELECT * FROM read_parquet(%s)",
+        .quote_schema_table(con, resultsSchema, "cohort_definition"),
+        .sql_quote_path(cdefPq)
+      ))
+    }
+  }
+  if (isTRUE(initAchillesTables)) {
+    .init_achilles_duckdb(con, resultsSchema)
+  }
+
+  if (length(orcTables) > 0L) {
+    DBI::dbExecute(con, paste("CREATE SCHEMA IF NOT EXISTS", DBI::dbQuoteIdentifier(con, oracleSchema)))
+    for (tbl in orcTables) {
+      f <- file.path(oracleDir, paste0(tbl, ".parquet"))
+      q_target <- .quote_schema_table(con, oracleSchema, tbl)
+      DBI::dbExecute(con, sprintf(
+        "CREATE %s %s AS SELECT * FROM read_parquet(%s)",
+        kind, q_target, .sql_quote_path(f)
+      ))
     }
   }
 
   DBI::dbDisconnect(con, shutdown = TRUE)
   closed <- TRUE
+  unlink(c(paste0(stagePath, ".wal"), paste0(stagePath, ".tmp")), force = TRUE)
+
+  if (.Platform$OS.type == "windows" && file.exists(dbPath)) {
+    unlink(dbPath)
+  }
   ok <- file.rename(stagePath, dbPath)
   if (!ok) {
     stop("Failed to move staged DuckDB file into ", dbPath, call. = FALSE)
   }
+  promoted <- TRUE
+  unlink(c(paste0(dbPath, ".wal"), paste0(dbPath, ".tmp")), force = TRUE)
   normalizePath(dbPath, mustWork = TRUE)
 }
 
 #' Materialize an `omopsim` Parquet directory into an Eunomia-compatible SQLite database
 #'
-#' Requires the suggested `RSQLite` package. Stores dates as ISO-8601 strings
-#' (`YYYY-MM-DD`) and creates core OMOP indexes.
+#' Requires the suggested `RSQLite` package. Streams allowed OMOP CDM v5.4/v5.5
+#' tables in bounded chunks into a staged SQLite database with explicit DDL matching
+#' OHDSI `Eunomia`, `DatabaseConnector`, and `SqlRender`: integer/ID columns use
+#' `INTEGER`, `DATE` columns use `DATE` affinity storing integer Unix epoch seconds
+#' (`days_since_1970 * 86400`), timestamp columns use `REAL` Unix epoch seconds,
+#' floating-point columns use `REAL`, and strings use `TEXT`. Creates core OMOP
+#' indexes and atomically promotes the staged file on success.
 #'
 #' @param parquetDir Root directory containing `cdm/`.
 #' @param dbPath Destination `.sqlite` file path.
 #' @param initAchillesTables If `TRUE`, pre-create empty lowercase `achilles_*` tables.
 #' @param overwrite If `TRUE`, replace an existing file at `dbPath`.
+#' @param chunkSize Positive integer batch size for bounded-memory streaming (default `50000L`).
 #' @return Normalized path to `dbPath`.
 #' @export
 omopsimLoadParquetToSqlite <- function(
     parquetDir,
     dbPath,
     initAchillesTables = TRUE,
-    overwrite = TRUE) {
+    overwrite = TRUE,
+    chunkSize = 50000L) {
   if (!requireNamespace("RSQLite", quietly = TRUE)) {
     stop("Package `RSQLite` is required for SQLite export.", call. = FALSE)
   }
+  parquetDir <- .validate_path_scalar(parquetDir, "parquetDir")
+  dbPath <- .validate_path_scalar(dbPath, "dbPath")
+  initAchillesTables <- .validate_scalar_flag(initAchillesTables, "initAchillesTables")
+  overwrite <- .validate_scalar_flag(overwrite, "overwrite")
+  chunk_n <- as.integer(.format_uint64(chunkSize, "chunkSize", max_str = "2147483647", allow_zero = FALSE))
+
   cdmDir <- file.path(parquetDir, "cdm")
   if (!dir.exists(cdmDir)) {
     stop("Expected cdm/ directory under ", parquetDir, call. = FALSE)
   }
-  if (file.exists(dbPath)) {
-    if (!overwrite) {
-      stop("SQLite path already exists and overwrite=FALSE: ", dbPath, call. = FALSE)
-    }
-    unlink(dbPath)
+  if (dir.exists(dbPath)) {
+    stop("SQLite target path is a directory: ", dbPath, call. = FALSE)
   }
-  dir.create(dirname(dbPath), recursive = TRUE, showWarnings = FALSE)
-  stagePath <- paste0(dbPath, ".stage_", Sys.getpid())
-  if (file.exists(stagePath)) unlink(stagePath)
-  on.exit(if (file.exists(stagePath)) unlink(stagePath), add = TRUE)
+  if (file.exists(dbPath) && !isTRUE(overwrite)) {
+    stop("SQLite path already exists and overwrite=FALSE: ", dbPath, call. = FALSE)
+  }
 
-  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
-  on.exit(DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  cdmTables <- .OMOP_CDM_ALLOWED_TABLES[
+    file.exists(file.path(cdmDir, paste0(.OMOP_CDM_ALLOWED_TABLES, ".parquet")))
+  ]
+  if (length(cdmTables) == 0L) {
+    stop("No valid OMOP CDM .parquet tables found in ", cdmDir, call. = FALSE)
+  }
+
+  dir.create(dirname(dbPath), recursive = TRUE, showWarnings = FALSE)
+  stagePath <- .make_stage_path(dbPath)
+  stageSidecars <- paste0(stagePath, c("", "-journal", "-wal", "-shm"))
+  unlink(stageSidecars, force = TRUE)
+
+  dcon <- NULL
+  scon <- NULL
+  d_closed <- TRUE
+  s_closed <- TRUE
+  promoted <- FALSE
+  on.exit({
+    if (!s_closed && !is.null(scon) && DBI::dbIsValid(scon)) {
+      try(DBI::dbDisconnect(scon), silent = TRUE)
+    }
+    if (!d_closed && !is.null(dcon) && DBI::dbIsValid(dcon)) {
+      try(DBI::dbDisconnect(dcon, shutdown = TRUE), silent = TRUE)
+    }
+    if (!promoted) {
+      unlink(stageSidecars, force = TRUE)
+    }
+  }, add = TRUE)
+
+  bigint_mode <- if (requireNamespace("bit64", quietly = TRUE)) "integer64" else "numeric"
+  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = bigint_mode)
+  d_closed <- FALSE
   scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = stagePath)
   s_closed <- FALSE
-  on.exit(if (!s_closed) DBI::dbDisconnect(scon), add = TRUE)
 
-  cdmFiles <- sort(list.files(cdmDir, pattern = "\\.parquet$", full.names = TRUE))
-  for (f in cdmFiles) {
-    tbl <- sub("\\.parquet$", "", basename(f))
-    df <- DBI::dbGetQuery(dcon, sprintf("SELECT * FROM read_parquet(%s)", .sql_quote_path(f)))
-    # Store DATE / TIMESTAMP as Unix epoch seconds (matching OHDSI Eunomia / DatabaseConnector / SqlRender)
-    for (col in names(df)) {
-      if (inherits(df[[col]], "Date")) {
-        df[[col]] <- as.numeric(df[[col]]) * 86400
-      } else if (inherits(df[[col]], "POSIXt")) {
-        df[[col]] <- as.numeric(df[[col]])
-      }
+  DBI::dbExecute(scon, "PRAGMA journal_mode = OFF")
+  DBI::dbExecute(scon, "PRAGMA synchronous = OFF")
+  DBI::dbExecute(scon, "PRAGMA temp_store = MEMORY")
+  DBI::dbExecute(scon, "PRAGMA cache_size = -64000")
+
+  for (tbl in cdmTables) {
+    .validate_sql_ident(tbl, "table")
+    f <- file.path(cdmDir, paste0(tbl, ".parquet"))
+    q_path <- .sql_quote_path(f)
+
+    desc <- DBI::dbGetQuery(dcon, sprintf("DESCRIBE SELECT * FROM read_parquet(%s)", q_path))
+    if (nrow(desc) == 0L) {
+      stop("Parquet table has zero columns: ", f, call. = FALSE)
     }
-    DBI::dbWriteTable(scon, tbl, df, overwrite = TRUE)
+    col_names <- as.character(desc$column_name)
+    col_types <- as.character(desc$column_type)
+    for (cn in col_names) {
+      .validate_sql_ident(cn, "column")
+    }
+
+    col_defs <- vapply(
+      seq_along(col_names),
+      function(i) {
+        q_col <- as.character(DBI::dbQuoteIdentifier(scon, col_names[[i]]))
+        sq_type <- .duckdb_type_to_sqlite(col_types[[i]])
+        paste(q_col, sq_type)
+      },
+      character(1)
+    )
+    q_tbl <- as.character(DBI::dbQuoteIdentifier(scon, tbl))
+    DBI::dbExecute(scon, sprintf("DROP TABLE IF EXISTS %s", q_tbl))
+    DBI::dbExecute(scon, sprintf("CREATE TABLE %s (\n  %s\n)", q_tbl, paste(col_defs, collapse = ",\n  ")))
+
+    sel_exprs <- vapply(
+      seq_along(col_names),
+      function(i) .duckdb_select_expr_for_sqlite(dcon, col_names[[i]], col_types[[i]]),
+      character(1)
+    )
+    select_sql <- sprintf("SELECT %s FROM read_parquet(%s)", paste(sel_exprs, collapse = ", "), q_path)
+
+    res <- DBI::dbSendQuery(dcon, select_sql)
+    tryCatch(
+      DBI::dbWithTransaction(scon, {
+        while (!DBI::dbHasCompleted(res)) {
+          chunk <- DBI::dbFetch(res, n = chunk_n)
+          if (nrow(chunk) > 0L) {
+            DBI::dbAppendTable(scon, tbl, chunk)
+          }
+        }
+      }),
+      finally = DBI::dbClearResult(res)
+    )
   }
 
   if (isTRUE(initAchillesTables)) {
-    DBI::dbExecute(scon, "CREATE TABLE IF NOT EXISTS achilles_analysis (analysis_id INTEGER, analysis_name TEXT, stratum_1_name TEXT, stratum_2_name TEXT, stratum_3_name TEXT, stratum_4_name TEXT, stratum_5_name TEXT, is_default INTEGER, category TEXT)")
-    DBI::dbExecute(scon, "CREATE TABLE IF NOT EXISTS achilles_results (analysis_id INTEGER, stratum_1 TEXT, stratum_2 TEXT, stratum_3 TEXT, stratum_4 TEXT, stratum_5 TEXT, count_value INTEGER)")
-    DBI::dbExecute(scon, "CREATE TABLE IF NOT EXISTS achilles_results_dist (analysis_id INTEGER, stratum_1 TEXT, stratum_2 TEXT, stratum_3 TEXT, stratum_4 TEXT, stratum_5 TEXT, count_value INTEGER, min_value REAL, max_value REAL, avg_value REAL, stdev_value REAL, median_value REAL, p10_value REAL, p25_value REAL, p75_value REAL, p90_value REAL)")
+    DBI::dbExecute(scon, paste0(
+      'CREATE TABLE IF NOT EXISTS "achilles_analysis" (',
+      '"analysis_id" INTEGER, "analysis_name" TEXT, "stratum_1_name" TEXT, ',
+      '"stratum_2_name" TEXT, "stratum_3_name" TEXT, "stratum_4_name" TEXT, ',
+      '"stratum_5_name" TEXT, "is_default" INTEGER, "category" TEXT)'
+    ))
+    DBI::dbExecute(scon, paste0(
+      'CREATE TABLE IF NOT EXISTS "achilles_results" (',
+      '"analysis_id" INTEGER, "stratum_1" TEXT, "stratum_2" TEXT, ',
+      '"stratum_3" TEXT, "stratum_4" TEXT, "stratum_5" TEXT, "count_value" INTEGER)'
+    ))
+    DBI::dbExecute(scon, paste0(
+      'CREATE TABLE IF NOT EXISTS "achilles_results_dist" (',
+      '"analysis_id" INTEGER, "stratum_1" TEXT, "stratum_2" TEXT, ',
+      '"stratum_3" TEXT, "stratum_4" TEXT, "stratum_5" TEXT, "count_value" INTEGER, ',
+      '"min_value" REAL, "max_value" REAL, "avg_value" REAL, "stdev_value" REAL, ',
+      '"median_value" REAL, "p10_value" REAL, "p25_value" REAL, "p75_value" REAL, "p90_value" REAL)'
+    ))
   }
 
-  for (idx_sql in c(
-    "CREATE INDEX IF NOT EXISTS idx_person_id ON person (person_id)",
-    "CREATE INDEX IF NOT EXISTS idx_op_pid ON observation_period (person_id)",
-    "CREATE INDEX IF NOT EXISTS idx_cond_pid ON condition_occurrence (person_id, condition_concept_id)",
-    "CREATE INDEX IF NOT EXISTS idx_drug_pid ON drug_exposure (person_id, drug_concept_id)",
-    "CREATE INDEX IF NOT EXISTS idx_dera_pid ON drug_era (person_id, drug_concept_id)",
-    "CREATE INDEX IF NOT EXISTS idx_meas_pid ON measurement (person_id, measurement_concept_id)",
-    "CREATE INDEX IF NOT EXISTS idx_visit_pid ON visit_occurrence (person_id)",
-    "CREATE INDEX IF NOT EXISTS idx_concept_id ON concept (concept_id)",
-    "CREATE INDEX IF NOT EXISTS idx_ca_anc ON concept_ancestor (ancestor_concept_id, descendant_concept_id)"
-  )) {
-    try(DBI::dbExecute(scon, idx_sql), silent = TRUE)
+  for (spec in .SQLITE_CDM_INDEX_SPECS) {
+    if (!(spec$table %in% cdmTables)) {
+      next
+    }
+    q_idx <- as.character(DBI::dbQuoteIdentifier(scon, spec$name))
+    q_tbl <- as.character(DBI::dbQuoteIdentifier(scon, spec$table))
+    q_cols <- paste(
+      vapply(spec$cols, function(c) as.character(DBI::dbQuoteIdentifier(scon, c)), character(1)),
+      collapse = ", "
+    )
+    DBI::dbExecute(scon, sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", q_idx, q_tbl, q_cols))
   }
+
+  DBI::dbExecute(scon, "ANALYZE")
+  DBI::dbExecute(scon, "PRAGMA journal_mode = DELETE")
+  DBI::dbExecute(scon, "PRAGMA synchronous = FULL")
 
   DBI::dbDisconnect(scon)
   s_closed <- TRUE
+  DBI::dbDisconnect(dcon, shutdown = TRUE)
+  d_closed <- TRUE
+
+  unlink(paste0(stagePath, c("-journal", "-wal", "-shm")), force = TRUE)
+  if (.Platform$OS.type == "windows" && file.exists(dbPath)) {
+    unlink(dbPath)
+  }
   ok <- file.rename(stagePath, dbPath)
-  if (!ok) stop("Failed to move staged SQLite file into ", dbPath, call. = FALSE)
+  if (!ok) {
+    stop("Failed to move staged SQLite file into ", dbPath, call. = FALSE)
+  }
+  promoted <- TRUE
+  unlink(paste0(dbPath, c("-journal", "-wal", "-shm")), force = TRUE)
   normalizePath(dbPath, mustWork = TRUE)
 }
 
@@ -207,11 +527,13 @@ omopsimLoadParquetToSqlite <- function(
 #' @param site Built-in site preset: `"gp"`, `"claims"`, `"ehr"`, or `"linked"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
 #' @param dgpVersion DGP reproducibility version (`1` or `2`).
-#' @param seed Deterministic 64-bit master seed.
+#' @param seed Deterministic 64-bit master seed (numeric up to `2^53`, `bit64::integer64`,
+#'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
 #' @param calendarEnd Study end date (`YYYY-MM-DD`).
 #' @param ageDist Age pyramid preset (`"general_adult"`, `"us_adult"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).
-#' @param personIdOffset Non-negative writer-only additive offset on emitted `person_id`s.
+#' @param personIdOffset Non-negative writer-only additive offset on emitted `person_id`s
+#'   (numeric up to `2^53`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).
 #' @param backgroundCloud Zipf background concept cloud size.
 #' @param athenaDir Optional compiled Tier-1 Athena Parquet directory.
 #' @param oracle Whether to generate the isolated `oracle/` sidecar.
@@ -246,48 +568,72 @@ omopsimGenerate <- function(
   site <- match.arg(site)
   cdmVersion <- match.arg(cdmVersion)
   format <- match.arg(format)
+  oracle <- .validate_scalar_flag(oracle, "oracle")
+  initAchillesTables <- .validate_scalar_flag(initAchillesTables, "initAchillesTables")
+  if (!is.null(dbPath)) {
+    dbPath <- .validate_path_scalar(dbPath, "dbPath")
+  }
   bin <- omopsimCliPath(cliPath)
 
-  if (is.null(outDir)) {
-    outDir <- tempfile(pattern = "omopsimR_")
-  }
-  dir.create(outDir, recursive = TRUE, showWarnings = FALSE)
-  pqDir <- file.path(outDir, "parquet")
-
-  args <- c("generate", "--out", pqDir)
+  cli_args_extra <- character(0)
   if (!is.null(configPath)) {
-    args <- c(args, "--config", normalizePath(configPath, mustWork = TRUE))
+    configPath <- .validate_path_scalar(configPath, "configPath")
+    cli_args_extra <- c("--config", normalizePath(configPath, mustWork = TRUE))
   } else {
-    args <- c(
-      args,
-      "--n", as.character(as.integer(n)),
+    n_str <- .format_uint64(n, "n", allow_zero = FALSE)
+    dgp_str <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
+    seed_str <- .format_uint64(seed, "seed", max_str = "18446744073709551615", allow_zero = TRUE)
+    offset_str <- .format_uint64(personIdOffset, "personIdOffset", max_str = "9223372036854775807", allow_zero = TRUE)
+    bg_str <- .format_uint64(backgroundCloud, "backgroundCloud", allow_zero = TRUE)
+    cal_start <- .validate_iso_date(calendarStart, "calendarStart")
+    cal_end <- .validate_iso_date(calendarEnd, "calendarEnd")
+    if (as.Date(cal_start) >= as.Date(cal_end)) {
+      stop("`calendarStart` must precede `calendarEnd`.", call. = FALSE)
+    }
+    age_dist <- .validate_non_empty_scalar_chr(ageDist, "ageDist")
+
+    cli_args_extra <- c(
+      "--n", n_str,
       "--site", site,
       "--cdm-version", cdmVersion,
-      "--dgp-version", as.character(as.integer(dgpVersion)),
-      "--seed", as.character(as.integer(seed)),
-      "--calendar-start", calendarStart,
-      "--calendar-end", calendarEnd,
-      "--age-dist", ageDist,
-      "--person-id-offset", as.character(as.integer(personIdOffset)),
-      "--background-cloud", as.character(as.integer(backgroundCloud))
+      "--dgp-version", dgp_str,
+      "--seed", seed_str,
+      "--calendar-start", cal_start,
+      "--calendar-end", cal_end,
+      "--age-dist", age_dist,
+      "--person-id-offset", offset_str,
+      "--background-cloud", bg_str
     )
   }
   if (!is.null(athenaDir)) {
-    args <- c(args, "--athena-dir", normalizePath(athenaDir, mustWork = TRUE))
+    athenaDir <- .validate_path_scalar(athenaDir, "athenaDir")
+    cli_args_extra <- c(cli_args_extra, "--athena-dir", normalizePath(athenaDir, mustWork = TRUE))
   }
   if (!isTRUE(oracle)) {
-    args <- c(args, "--no-oracle")
+    cli_args_extra <- c(cli_args_extra, "--no-oracle")
   }
   if (!is.null(threads)) {
-    args <- c(args, "--threads", as.character(as.integer(threads)))
+    threads_str <- .format_uint64(threads, "threads", max_str = "2147483647", allow_zero = FALSE)
+    cli_args_extra <- c(cli_args_extra, "--threads", threads_str)
   }
 
-  out <- system2(bin, args = args, stdout = TRUE, stderr = TRUE)
-  status <- attr(out, "status")
-  if (!is.null(status) && status != 0L) {
-    stop("omopsim-cli generate failed:\n", paste(out, collapse = "\n"), call. = FALSE)
+  auto_out_dir <- is.null(outDir)
+  if (auto_out_dir) {
+    outDir <- tempfile(pattern = "omopsimR_")
+  } else {
+    outDir <- .validate_path_scalar(outDir, "outDir")
   }
-  meta <- jsonlite::fromJSON(paste(out, collapse = "\n"), simplifyVector = TRUE)
+  succeeded <- FALSE
+  if (auto_out_dir) {
+    on.exit(if (!succeeded) unlink(outDir, recursive = TRUE, force = TRUE), add = TRUE)
+  }
+
+  dir.create(outDir, recursive = TRUE, showWarnings = FALSE)
+  pqDir <- file.path(outDir, "parquet")
+
+  args <- c("generate", "--out", pqDir, cli_args_extra)
+  cli_res <- .run_omopsim_cli(bin, args = args, action = "generate")
+  meta <- jsonlite::fromJSON(paste(cli_res$stdout, collapse = "\n"), simplifyVector = TRUE)
 
   resolvedDb <- NULL
   cdmSchema <- "main"
@@ -320,7 +666,7 @@ omopsimGenerate <- function(
     oracleSchema <- NULL
   }
 
-  structure(
+  res <- structure(
     list(
       out_dir = normalizePath(outDir, mustWork = TRUE),
       parquet_dir = normalizePath(pqDir, mustWork = TRUE),
@@ -338,8 +684,15 @@ omopsimGenerate <- function(
     ),
     class = "omopsim_dataset"
   )
+  succeeded <- TRUE
+  res
 }
 
+#' Print an `omopsim_dataset` summary
+#'
+#' @param x An `omopsim_dataset` object returned by `omopsimGenerate()`.
+#' @param ... Additional arguments (ignored).
+#' @return Invisibly returns `x`.
 #' @export
 print.omopsim_dataset <- function(x, ...) {
   cat(sprintf(

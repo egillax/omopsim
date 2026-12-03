@@ -93,6 +93,15 @@ pub fn write_embedded_core_vocab(cdm_dir: &Path, is_v55: bool) -> Result<(), Str
             fs::write(cdm_dir.join(name), bytes)
                 .map_err(|e| format!("failed to write embedded {name}: {e}"))?;
         }
+    } else {
+        // Remove any stale v5.5-only vocab files when overwriting an output dir with v5.4
+        for (name, _) in V55_EXTRA_CORE_VOCAB_FILES {
+            let p = cdm_dir.join(name);
+            if p.symlink_metadata().is_ok() {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -107,7 +116,10 @@ pub fn athena_dir_content_sha256(vocab_dir: &Path) -> Result<String, String> {
         "_omopsim_leaf_index.parquet",
         "vocabulary.parquet",
     ];
-    let optional_files = ["_omopsim_drug_leaf_index.parquet"];
+    let optional_files = [
+        "_omopsim_drug_leaf_index.parquet",
+        "_omopsim_nc_index.parquet",
+    ];
     let mut h = Sha256::new();
     for name in required_files {
         let path = vocab_dir.join(name);

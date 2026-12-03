@@ -791,11 +791,12 @@ def test_death_condition_and_coded_event_table(tmp_path: Path) -> None:
     rep_prev = oracle.evaluate_phenotype(cohort, "death", mode="person_prevalent")
     assert rep_prev.condition_concept_id is None
     assert rep_prev.condition_name == "death"
-    # pid 1 (died 2019 <= 2022) + pid 2 + pid 3 are true deaths; pid 2 is TP, pids 1 & 3 are FN
+    # pid 1 died in 2019 (< window_start 2020-01-01) so excluded from the window population;
+    # pid 2 is TP, pid 3 is FN, pid 4 is FP, pid 5 is TN
     assert (rep_prev.overall.tp, rep_prev.overall.fp, rep_prev.overall.fn, rep_prev.overall.tn) == (
         1,
         1,
-        2,
+        1,
         1,
     )
     assert rep_prev.overall.unobserved_true_cases == 0

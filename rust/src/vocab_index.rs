@@ -13,13 +13,13 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rustc_hash::FxHashMap;
 
 use crate::biology::{BG_COND_BASE_ID, NEGATIVE_CONTROL_CONDITIONS};
-use crate::calendar::ymd_to_days;
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
 
 const LEAF_INDEX_FILE: &str = "_omopsim_leaf_index.parquet";
 const BG_CLOUD_FILE: &str = "_omopsim_background_cloud.parquet";
 const DRUG_LEAF_INDEX_FILE: &str = "_omopsim_drug_leaf_index.parquet";
+const NC_INDEX_FILE: &str = "_omopsim_nc_index.parquet";
 const VOCABULARY_FILE: &str = "vocabulary.parquet";
 
 #[derive(Clone, Debug)]
@@ -57,6 +57,7 @@ pub struct VocabIndex {
     leaves_by_anchor: FxHashMap<i32, Vec<LeafTarget>>,
     drug_leaves_by_ingredient: FxHashMap<i32, Vec<DrugLeafTarget>>,
     background_cloud: Vec<BgTarget>,
+    nc_sources: FxHashMap<i32, BgTarget>,
 }
 
 impl VocabIndex {
@@ -98,6 +99,11 @@ impl VocabIndex {
         let drug_path = dir.join(DRUG_LEAF_INDEX_FILE);
         if drug_path.is_file() {
             idx.load_drug_leaves(&drug_path)?;
+        }
+
+        let nc_path = dir.join(NC_INDEX_FILE);
+        if nc_path.is_file() {
+            idx.load_nc_sources(&nc_path)?;
         }
 
         let vocab_path = dir.join(VOCABULARY_FILE);
@@ -289,6 +295,65 @@ impl VocabIndex {
         Ok(())
     }
 
+    fn load_nc_sources(&mut self, path: &Path) -> Result<(), String> {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?
+            .build()
+            .map_err(|e| format!("failed to build reader {}: {e}", path.display()))?;
+
+        for batch_res in reader {
+            let batch = batch_res.map_err(|e| format!("parquet batch error: {e}"))?;
+            let cids = batch
+                .column_by_name("concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+                .ok_or("missing Int32 column concept_id in nc index")?;
+            let icd10_ids = batch
+                .column_by_name("icd10_concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
+                .ok_or("missing Int32 column icd10_concept_id in nc index")?;
+            let icd10_codes = batch
+                .column_by_name("icd10_code")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .ok_or("missing Utf8 column icd10_code in nc index")?;
+            let icd9_ids = batch
+                .column_by_name("icd9_concept_id")
+                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
+            let icd9_codes = batch
+                .column_by_name("icd9_code")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+
+            for i in 0..batch.num_rows() {
+                if cids.is_null(i) {
+                    continue;
+                }
+                let cid = cids.value(i);
+                self.nc_sources.insert(
+                    cid,
+                    BgTarget {
+                        concept_id: cid,
+                        icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
+                        icd10_code: if icd10_codes.is_null(i) {
+                            String::new()
+                        } else {
+                            icd10_codes.value(i).to_string()
+                        },
+                        icd9_id: match icd9_ids {
+                            Some(col) if !col.is_null(i) => col.value(i),
+                            _ => 0,
+                        },
+                        icd9_code: match icd9_codes {
+                            Some(col) if !col.is_null(i) => col.value(i).to_string(),
+                            _ => String::new(),
+                        },
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn load_drug_leaves(&mut self, path: &Path) -> Result<(), String> {
         let file = File::open(path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
@@ -365,11 +430,25 @@ impl VocabIndex {
         self.background_cloud.len()
     }
 
+    /// Standard concept ID stored at `background_cloud[slot]` (for Tier-1 collision filtering).
+    #[inline]
+    pub fn background_concept_id(&self, slot: usize) -> Option<i32> {
+        self.background_cloud.get(slot).map(|t| t.concept_id)
+    }
+
     /// Effective Zipf cloud support size for the active vocabulary.
+    ///
+    /// Under Tier-1 Athena with > 4 background concepts, reserves the trailing 4 slots strictly
+    /// for reverse-miscoding mimics so background Zipf draws never collide with mimic codes.
     #[inline]
     pub fn effective_cloud_size(&self, requested: usize, core_max: usize) -> usize {
         if self.is_external_vocab {
-            requested.min(self.background_cloud.len())
+            let usable = if self.background_cloud.len() > 4 {
+                self.background_cloud.len() - 4
+            } else {
+                self.background_cloud.len()
+            };
+            requested.min(usable)
         } else {
             requested.min(core_max)
         }
@@ -419,65 +498,45 @@ impl VocabIndex {
         pool
     }
 
-    /// Resolve an ICD-9/ICD-10 source mapping for a Tier-1 extended negative control concept.
+    /// Resolve a strictly era-gated ICD-9/ICD-10 source mapping for a Tier-1 negative control.
+    ///
+    /// Checks `_omopsim_nc_index.parquet` (core 25 NCs) first, then `_omopsim_background_cloud`
+    /// (extended Tier-1 NCs > 25). Never leaks ICD-10 pre-transition or ICD-9 post-transition.
     #[inline]
     pub fn resolve_nc_source(&self, concept_id: i32, day: i32, icd_switch_day: i32) -> Option<(i32, &str)> {
         if !self.is_external_vocab {
             return None;
         }
-        let target = self.background_cloud.iter().find(|t| t.concept_id == concept_id)?;
-        if day < icd_switch_day && target.icd9_id != 0 {
-            let code = if target.icd9_code.is_empty() {
-                "ATHENA_NC"
-            } else {
-                target.icd9_code.as_str()
-            };
-            return Some((target.icd9_id, code));
+        let target = self
+            .nc_sources
+            .get(&concept_id)
+            .or_else(|| self.background_cloud.iter().find(|t| t.concept_id == concept_id))?;
+        if day < icd_switch_day {
+            if target.icd9_id != 0 && !target.icd9_code.is_empty() {
+                return Some((target.icd9_id, target.icd9_code.as_str()));
+            }
+            return Some((0, "UNMAPPED"));
         }
-        if target.icd10_id != 0 {
-            let code = if target.icd10_code.is_empty() {
-                "ATHENA_NC"
-            } else {
-                target.icd10_code.as_str()
-            };
-            return Some((target.icd10_id, code));
+        if target.icd10_id != 0 && !target.icd10_code.is_empty() {
+            return Some((target.icd10_id, target.icd10_code.as_str()));
         }
-        if target.icd9_id != 0 {
-            return Some((target.icd9_id, target.icd9_code.as_str()));
-        }
-        Some((0, "ATHENA_NC"))
+        Some((0, "UNMAPPED"))
     }
 
-    /// Resolve a Zipf background slot into a real Athena SNOMED concept + date-appropriate ICD mapping.
+    /// Resolve a Zipf background slot into a real Athena SNOMED concept + strictly era-gated ICD.
     #[inline]
     pub fn resolve_background_at(&self, slot: usize, day: i32, icd_switch_day: i32) -> Option<(i32, i32, &str)> {
         let target = self.background_cloud.get(slot)?;
-        if day < icd_switch_day && target.icd9_id != 0 {
-            let code = if target.icd9_code.is_empty() {
-                "ATHENA_BG"
-            } else {
-                target.icd9_code.as_str()
-            };
-            return Some((target.concept_id, target.icd9_id, code));
+        if day < icd_switch_day {
+            if target.icd9_id != 0 && !target.icd9_code.is_empty() {
+                return Some((target.concept_id, target.icd9_id, target.icd9_code.as_str()));
+            }
+            return Some((target.concept_id, 0, "UNMAPPED"));
         }
-        if target.icd10_id != 0 {
-            let code = if target.icd10_code.is_empty() {
-                "ATHENA_BG"
-            } else {
-                target.icd10_code.as_str()
-            };
-            return Some((target.concept_id, target.icd10_id, code));
+        if target.icd10_id != 0 && !target.icd10_code.is_empty() {
+            return Some((target.concept_id, target.icd10_id, target.icd10_code.as_str()));
         }
-        if target.icd9_id != 0 {
-            return Some((target.concept_id, target.icd9_id, target.icd9_code.as_str()));
-        }
-        Some((target.concept_id, 0, "ATHENA_BG"))
-    }
-
-    /// Resolve a Zipf background slot into a real Athena SNOMED concept + ICD-10-CM mapping.
-    #[inline]
-    pub fn resolve_background(&self, slot: usize) -> Option<(i32, i32, &str)> {
-        self.resolve_background_at(slot, i32::MAX, ymd_to_days(2015, 10, 1))
+        Some((target.concept_id, 0, "UNMAPPED"))
     }
 
     /// Scatter a clinical RxNorm ingredient into a single-ingredient Athena Clinical Drug.
@@ -492,7 +551,7 @@ impl VocabIndex {
         Some(chosen.drug_concept_id)
     }
 
-    /// Resolve source ICD mapping for a specific leaf concept at `day` vs `icd_switch_day`.
+    /// Resolve strictly era-gated source ICD mapping for a specific leaf concept at `day`.
     #[inline]
     pub fn resolve_leaf_source(
         &self,
@@ -503,13 +562,14 @@ impl VocabIndex {
     ) -> Option<(i32, &str)> {
         let list = self.leaves_by_anchor.get(&anchor_id)?;
         let chosen = list.iter().find(|t| t.concept_id == leaf_cid)?;
-        let use_icd9 = day < icd_switch_day;
-        if use_icd9 && chosen.icd9_id != 0 {
-            Some((chosen.icd9_id, chosen.icd9_code.as_str()))
-        } else if chosen.icd10_id != 0 {
+        if day < icd_switch_day {
+            if chosen.icd9_id != 0 && !chosen.icd9_code.is_empty() {
+                Some((chosen.icd9_id, chosen.icd9_code.as_str()))
+            } else {
+                Some((0, ""))
+            }
+        } else if chosen.icd10_id != 0 && !chosen.icd10_code.is_empty() {
             Some((chosen.icd10_id, chosen.icd10_code.as_str()))
-        } else if chosen.icd9_id != 0 {
-            Some((chosen.icd9_id, chosen.icd9_code.as_str()))
         } else {
             Some((0, ""))
         }
@@ -562,13 +622,14 @@ impl VocabIndex {
                 picked
             }
         };
-        let use_icd9 = day < icd_switch_day;
-        if use_icd9 && chosen.icd9_id != 0 {
-            Some((chosen.concept_id, chosen.icd9_id, chosen.icd9_code.as_str()))
-        } else if chosen.icd10_id != 0 {
+        if day < icd_switch_day {
+            if chosen.icd9_id != 0 && !chosen.icd9_code.is_empty() {
+                Some((chosen.concept_id, chosen.icd9_id, chosen.icd9_code.as_str()))
+            } else {
+                Some((chosen.concept_id, 0, ""))
+            }
+        } else if chosen.icd10_id != 0 && !chosen.icd10_code.is_empty() {
             Some((chosen.concept_id, chosen.icd10_id, chosen.icd10_code.as_str()))
-        } else if chosen.icd9_id != 0 {
-            Some((chosen.concept_id, chosen.icd9_id, chosen.icd9_code.as_str()))
         } else {
             Some((chosen.concept_id, 0, ""))
         }

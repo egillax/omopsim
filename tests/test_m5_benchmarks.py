@@ -6,12 +6,20 @@ import json
 import math
 import subprocess
 import sys
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pytest
 
 import omopsim as osim
+from omopsim._errors import SpecificationError
+from omopsim.oracle.network import _extract_superpopulation
+from omopsim.oracle.phenotype import evaluate_phenotype
+from omopsim.oracle.sccs import _solve_conditional_poisson_irr, compute_true_irr
+from omopsim.validate import validate_duckdb
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -34,6 +42,7 @@ from benchmarks import (  # noqa: E402
     run_plp_bench,
     run_sccs_bench,
 )
+from benchmarks.suites.sccs import fit_conditional_poisson_sccs  # noqa: E402
 
 
 def _assert_suite_structure(summary: SuiteSummary, *, expected_suite: str, n: int) -> None:
@@ -129,6 +138,11 @@ def test_plp_bench_smoke() -> None:
 
     assert summary.summary["ami_oracle_eo_ratio"]["mean"] > 0.0
     assert summary.summary["stroke_oracle_eo_ratio"]["mean"] > 0.0
+    # Unbiased IPCW / outcome-independent TAR training keeps model E/O well-calibrated
+    assert 0.5 <= summary.summary["ami_model_eo_ratio"]["mean"] <= 1.5
+    assert 0.4 <= summary.summary["stroke_model_eo_ratio"]["mean"] <= 1.6
+    assert summary.summary["ami_model_auroc"]["mean"] > 0.60
+    assert summary.summary["ami_oracle_auroc"]["mean"] > summary.summary["ami_model_auroc"]["mean"]
 
 
 def test_causal_bench_smoke() -> None:
@@ -137,8 +151,13 @@ def test_causal_bench_smoke() -> None:
 
     assert summary.summary["nsaid_gibleed_true_log_hr"]["mean"] == pytest.approx(-0.35, abs=1e-9)
     assert summary.summary["pc_2x_true_log_hr"]["mean"] == pytest.approx(math.log(2.0), abs=1e-9)
+    # Clean RxNorm positive control recovers log(2) without Pneumonia Amoxicillin collision
+    pc_iptw = summary.summary["pc_2x_iptw_log_rr"]["mean"]
+    assert abs(pc_iptw - math.log(2.0)) < 0.35
+    assert summary.summary["pc_2x_iptw_ci_95_coverage"]["mean"] == 1.0
     assert summary.summary["nc_n_evaluated"]["mean"] >= 10.0
     assert summary.summary["nc_sd_log_rr"]["mean"] >= 0.0
+    assert abs(summary.summary["nc_mean_log_rr"]["mean"]) < 0.45
     for key in (
         "nsaid_gibleed_crude_ci_95_coverage",
         "nsaid_gibleed_iptw_ci_95_coverage",
@@ -212,6 +231,8 @@ def test_dus_bench_smoke_and_deterministic_reproducibility() -> None:
         o_sw = rep_a.summary[f"{sw}_obs_switch_rate"]["mean"]
         assert 0.0 <= t_sw <= 1.0
         assert 0.0 <= o_sw <= 1.0
+        # Switch window [from_stop - 30d, from_stop + 90d] prevents background inflation
+        assert o_sw <= t_sw + 1e-9
 
     # BenchmarkReport strict JSON and Markdown serialization
     report = BenchmarkReport(
@@ -273,3 +294,387 @@ def test_run_suite_cli_end_to_end(tmp_path: Path) -> None:
 
     md_text = md_path.read_text(encoding="utf-8")
     assert md_text == proc.stdout
+
+
+def test_sccs_short_gap_not_merged_excl_subtraction_and_dynamic_bracket() -> None:
+    # 1. Real simulation with exposure_min_gap_days=14 (< 30d drug_era persistence window):
+    #    drug_exposure preserves all distinct exposures while drug_era merges them.
+    sccs_cfg = osim.SccsScenarioConfig(
+        enabled=True,
+        true_irr=3.0,
+        exposure_annual_rate=2.0,
+        baseline_outcome_annual_rate=0.015,
+        exposure_duration_days=10,
+        exposure_min_gap_days=14,
+        risk_window_start_days=1,
+        risk_window_end_days=14,
+    )
+    sim = osim.Simulation(
+        population=osim.Population(n=1_200, calendar=("2019-01-01", "2022-12-31")),
+        clinical=osim.ClinicalModel.general_population(
+            background_cloud_size=0, negative_control_count=0, sccs=sccs_cfg
+        ),
+        site=osim.SiteProfile.preset("linked"),
+        dgp_version=2,
+        seed=77,
+    )
+    with sim.generate(oracle=True) as run:
+        assert run.oracle is not None
+        truth = run.oracle.true_irr()
+        con = run.to_duckdb(":memory:", materialize=False)
+        try:
+            n_exp = con.execute(
+                f"SELECT COUNT(*) FROM drug_exposure de "
+                f"JOIN concept_ancestor ca ON ca.descendant_concept_id = de.drug_concept_id "
+                f"WHERE ca.ancestor_concept_id = {truth.exposure_ingredient_concept_id}"
+            ).fetchone()
+            n_era = con.execute(
+                f"SELECT COUNT(*) FROM drug_era "
+                f"WHERE drug_concept_id = {truth.exposure_ingredient_concept_id}"
+            ).fetchone()
+            assert n_exp is not None and n_era is not None
+            assert int(n_exp[0]) > int(n_era[0])
+
+            est = fit_conditional_poisson_sccs(
+                con,
+                exposure_ingredient_id=truth.exposure_ingredient_concept_id,
+                outcome_concept_id=truth.outcome_concept_id,
+                risk_window_days=(1, 14),
+            )
+            assert math.isfinite(est.irr)
+            assert 1.5 <= est.irr <= 5.5
+        finally:
+            con.close()
+
+    # 2. Synthetic DuckDB test: overlapping excl_merged subtracted from exp_merged
+    #    so causal-window events NEVER leak into pre-exposure diagnostics.
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE concept_ancestor (
+                ancestor_concept_id INTEGER,
+                descendant_concept_id INTEGER
+            );
+            INSERT INTO concept_ancestor VALUES (100, 101);
+            CREATE TABLE observation_period (
+                person_id BIGINT,
+                observation_period_start_date DATE,
+                observation_period_end_date DATE
+            );
+            INSERT INTO observation_period VALUES (1, DATE '2020-01-01', DATE '2020-12-31');
+            CREATE TABLE drug_exposure (
+                person_id BIGINT,
+                drug_concept_id INTEGER,
+                drug_exposure_start_date DATE
+            );
+            -- Exposure 1 at day 100 (2020-04-10) -> causal window [101, 128]
+            -- Exposure 2 at day 125 (2020-05-05) -> pre-exposure [-14, -1] = [111, 124]
+            -- overlaps exposure 1's causal window completely!
+            INSERT INTO drug_exposure VALUES
+                (1, 101, DATE '2020-04-10'),
+                (1, 101, DATE '2020-05-05');
+            CREATE TABLE condition_occurrence (
+                person_id BIGINT,
+                condition_concept_id INTEGER,
+                condition_start_date DATE
+            );
+            -- Event on 2020-04-25 is inside BOTH exp1 causal window AND exp2 pre-exposure!
+            -- Plus 1 unexposed event on 2020-02-01.
+            INSERT INTO condition_occurrence VALUES
+                (1, 999, DATE '2020-04-25'),
+                (1, 999, DATE '2020-02-01');
+            """
+        )
+        res_pre = fit_conditional_poisson_sccs(
+            con,
+            exposure_ingredient_id=100,
+            outcome_concept_id=999,
+            risk_window_days=(-14, -1),
+            exclude_window_days=(1, 28),
+        )
+        # Causal-window event on 2020-04-25 must be excluded, NOT counted as exposed!
+        assert res_pre.events_exposed == 0
+        assert res_pre.events_unexposed == 1
+        assert res_pre.irr == 0.0
+
+        # 3. Dynamic bracket expansion when log(d1/d0) is tiny and root lies outside [-20, 20]
+        con.execute(
+            "DELETE FROM observation_period; "
+            "DELETE FROM drug_exposure; "
+            "DELETE FROM condition_occurrence;"
+        )
+        con.execute(
+            """
+            INSERT INTO observation_period VALUES
+                (1, DATE '1900-01-01', DATE '2020-12-31'),
+                (2, DATE '1900-01-01', DATE '2020-12-31');
+            INSERT INTO drug_exposure VALUES
+                (1, 101, DATE '2020-06-01'),
+                (2, 101, DATE '2020-06-01');
+            INSERT INTO condition_occurrence VALUES
+                (1, 999, DATE '2020-06-02'),
+                (2, 999, DATE '2020-06-02'),
+                (2, 999, DATE '2020-01-01');
+            """
+        )
+        # With risk_window=(1,1) -> d1=1, d0~44194 -> log(d1/d0) ~ -10.7; verify finite MLE
+        res_ext = fit_conditional_poisson_sccs(
+            con,
+            exposure_ingredient_id=100,
+            outcome_concept_id=999,
+            risk_window_days=(1, 1),
+        )
+        assert math.isfinite(res_ext.log_irr)
+        assert res_ext.irr > 10_000.0
+    finally:
+        con.close()
+
+
+def test_audit_regressions_sccs_network_phenotype_dus_and_dqd(tmp_path: Path) -> None:
+    # 1. P0-6: Exact 1D conditional Poisson MLE eliminates Simpson's paradox in pooled rate ratio
+    # Case 1: T_in=10, T_out=100, y_in=1, y_out=10 (true theta=1.0, low rate)
+    # Case 2: T_in=100, T_out=10, y_in=100, y_out=10 (true theta=1.0, 10x higher rate)
+    # Pooled RR = (101/110) / (20/110) = 5.05 (severely biased!), exact conditional MLE == 1.0!
+    mle_theta = _solve_conditional_poisson_irr(
+        [(11, math.log(10.0 / 100.0)), (110, math.log(100.0 / 10.0))],
+        total_y_in=101,
+        total_n=121,
+    )
+    assert mle_theta == pytest.approx(1.0, rel=1e-9)
+    assert _solve_conditional_poisson_irr([], 0, 0) is None
+    assert _solve_conditional_poisson_irr([(5, 0.0)], 0, 5) == 0.0
+    assert _solve_conditional_poisson_irr([(5, 0.0)], 5, 5) == math.inf
+
+    # 2. P1-9: Disjoint/sub-interval oracle SCCS excludes remaining active causal risk days
+    sccs_dir = tmp_path / "sccs_p19"
+    sccs_cfg = osim.SccsScenarioConfig.clean(
+        true_irr=4.0,
+        exposure_annual_rate=1.0,
+        baseline_outcome_annual_rate=0.02,
+        risk_window_days=(1, 28),
+    )
+    with osim.Simulation(
+        population=osim.Population(n=800, calendar=("2019-01-01", "2022-12-31")),
+        clinical=osim.ClinicalModel.general_population(
+            background_cloud_size=0, negative_control_count=0, sccs=sccs_cfg
+        ),
+        site=osim.SiteProfile.preset("linked"),
+        dgp_version=2,
+        seed=13,
+    ).generate(sccs_dir, oracle=True) as run:
+        rep_sub = compute_true_irr(run.parquet_dir / "oracle", risk_window_days=(1, 14))
+        rep_pre = compute_true_irr(run.parquet_dir / "oracle", risk_window_days=(-14, -1))
+        assert rep_sub.true_irr == 4.0
+        assert rep_sub.empirical_biological_irr is not None
+        assert rep_sub.empirical_biological_irr > 1.8
+        assert rep_pre.true_irr == 1.0
+        assert rep_pre.empirical_biological_irr is not None
+        assert 0.2 <= rep_pre.empirical_biological_irr <= 2.5
+
+    # 3. P0-9, P2-9, P2-16: NetworkSimulation random_effects, offsets, strict bools, superpop
+    net_afib = osim.NetworkSimulation.random_effects(
+        k=3, pathway="afib_stroke", mu=-0.55, tau2=0.04, n_per_site=50, seed=5
+    )
+    sp = net_afib.superpopulation_params
+    assert sp is not None
+    assert sp["scale"] == "log_hr"
+    assert sp["target"] == "warfarin"
+    assert sp["comparator"] == "no_anticoag"
+    assert _extract_superpopulation(sp, "stroke", "risk_difference", "warfarin", "no_anticoag") == (
+        None,
+        None,
+    )
+    assert _extract_superpopulation(sp, "stroke", "log_hr", "warfarin", "none") == (-0.55, 0.04)
+    assert _extract_superpopulation(sp, "stroke", "log_hr", "no_anticoag", "warfarin") == (
+        0.55,
+        0.04,
+    )
+    mu_dn, tau2_dn = _extract_superpopulation(sp, "stroke", "log_hr", "apixaban", "unexposed")
+    assert mu_dn == pytest.approx(-0.65) and tau2_dn == pytest.approx(0.04)
+    assert _extract_superpopulation(sp, "stroke", "log_hr", "doac", "warfarin") == (-0.10, 0.0)
+    assert _extract_superpopulation(sp, "stroke", "log_hr", "omeprazole", "no_ppi") == (None, None)
+
+    net_gi = osim.NetworkSimulation.random_effects(
+        k=3, pathway="oa_nsaid_gibleed", mu=-0.35, tau2=0.02, n_per_site=50, seed=6
+    )
+    sp_gi = net_gi.superpopulation_params
+    assert sp_gi is not None
+    assert sp_gi["target"] == "celecoxib" and sp_gi["comparator"] == "non_selective_nsaid"
+    assert _extract_superpopulation(sp_gi, "gi_bleed", "log_hr", "celecoxib", "diclofenac") == (
+        -0.35,
+        0.02,
+    )
+    mu_cn, tau2_cn = _extract_superpopulation(sp_gi, "gi_bleed", "log_hr", "celecoxib", "no_nsaid")
+    assert mu_cn == pytest.approx(0.40) and tau2_cn == pytest.approx(0.02)
+    assert _extract_superpopulation(sp_gi, "gi_bleed", "log_hr", "omeprazole", "no_ppi") == (
+        None,
+        None,
+    )
+
+    # P2-9: Preserve population.person_id_offset when site.person_id_offset is None; reject conflict
+    base_site = osim.NetworkSite.archetype("eu_gp", n=40, background_cloud_size=0)
+    pop_with_offset = replace(base_site.population, person_id_offset=5_000)
+    preserved_site = replace(base_site, site_id="s_pres", population=pop_with_offset)
+    net_pres = osim.NetworkSimulation(sites=(preserved_site,), population_mode="independent")
+    assert net_pres.build_simulations()["s_pres"].population.person_id_offset == 5_000
+    with pytest.raises(SpecificationError, match="conflicting"):
+        osim.NetworkSite(
+            site_id="s_bad",
+            population=pop_with_offset,
+            clinical=base_site.clinical,
+            site=base_site.site,
+            person_id_offset=9_000,
+        )
+
+    # P2-16: Strict boolean parsing rejects "false" string coercion
+    bad_cfg = net_pres.to_config_dict()
+    bad_cfg["allow_int64_keys"] = "false"
+    with pytest.raises(SpecificationError, match="bool"):
+        osim.NetworkSimulation.from_config(bad_cfg)
+
+    # 4. P1-8 & P2-5: Non-PH/HTE sites work on RD, dead-at-index filtered, zero-SE site guarded
+    hte_clin = osim.ClinicalModel.general_population(
+        background_cloud_size=0,
+        negative_control_count=0,
+        causal_scenario=osim.CausalScenarioConfig(
+            enabled=True,
+            pathway="oa_nsaid_gibleed",
+            early_log_hr=-0.5,
+            late_log_hr=-0.1,
+            changepoint_days=90,
+            hte_age_slope=0.1,
+        ),
+    )
+    hte_s1 = replace(base_site, site_id="s1", clinical=hte_clin)
+    hte_s2 = replace(base_site, site_id="s2", clinical=hte_clin)
+    hte_net = osim.NetworkSimulation(sites=(hte_s1, hte_s2), seed=19)
+    with hte_net.generate(tmp_path / "hte_net", oracle=True) as nrun:
+        assert nrun.oracle is not None
+        p1 = nrun["s1"].oracle.person_table()  # type: ignore[union-attr]
+        p2 = nrun["s2"].oracle.person_table()  # type: ignore[union-attr]
+        pids1 = p1["person_id"].to_pylist()
+        deaths1 = p1["true_death_date"].to_pylist()
+        alive1 = [int(p) for p, d in zip(pids1, deaths1, strict=True) if d is None][:10]
+        dead1 = [
+            (int(p), d)
+            for p, d in zip(pids1, deaths1, strict=True)
+            if d is not None and d < date(2024, 1, 1)
+        ]
+        pids2 = p2["person_id"].to_pylist()
+        deaths2 = p2["true_death_date"].to_pylist()
+        alive2 = [int(p) for p, d in zip(pids2, deaths2, strict=True) if d is None][:1]
+
+        # Test dead-at-index invariance & 1-patient site inverse_variance guard (P2-5)
+        coh_clean = {
+            "s1": {"person_id": alive1, "cohort_start_date": ["2024-01-01"] * len(alive1)},
+            "s2": {"person_id": alive2, "cohort_start_date": ["2024-01-01"]},
+        }
+        rep_clean = nrun.oracle.network_true_effect(
+            outcome="gi_bleed",
+            target="celecoxib",
+            comparator="non_selective_nsaid",
+            cohorts_by_site=coh_clean,
+            scale="risk_difference",
+            weighting="inverse_variance",
+        )
+        assert all(s.structural_log_hr is None for s in rep_clean.per_site)
+        # s2 has n=1 (se=0.0): must fall back to cohort_size (10/11 vs 1/11), NOT 1e12 weight!
+        w_by_site = {s.site_id: s.weight for s in rep_clean.per_site}
+        assert w_by_site["s1"] == pytest.approx(len(alive1) / (len(alive1) + 1.0))
+        assert w_by_site["s2"] == pytest.approx(1.0 / (len(alive1) + 1.0))
+
+        if dead1:
+            coh_with_dead = {
+                "s1": {
+                    "person_id": [*alive1, dead1[0][0]],
+                    "cohort_start_date": ["2024-01-01"] * (len(alive1) + 1),
+                },
+                "s2": coh_clean["s2"],
+            }
+            rep_dead = nrun.oracle.network_true_effect(
+                outcome="gi_bleed",
+                target="celecoxib",
+                comparator="non_selective_nsaid",
+                cohorts_by_site=coh_with_dead,
+                scale="risk_difference",
+                weighting="cohort_size",
+            )
+            assert rep_dead.per_site[0].n_cohort == len(alive1)
+            assert rep_dead.per_site[0].effect == pytest.approx(rep_clean.per_site[0].effect)
+
+    # 5. P2-4 & P3-1: Direct evaluate_phenotype with negative_control:30, unobserved death,
+    #    and DUS by_ingredient excluding background Losartan
+    sim_nc = osim.Simulation(
+        population=osim.Population(n=400, calendar=("2018-01-01", "2023-12-31")),
+        clinical=osim.ClinicalModel.general_population(
+            background_cloud_size=0,
+            negative_control_count=35,
+            drug_utilization=osim.DrugUtilizationConfig.none(),
+        ),
+        site=osim.SiteProfile.preset("claims"),
+        dgp_version=2,
+        seed=31,
+    )
+    with sim_nc.generate(tmp_path / "nc_dus", oracle=True) as run:
+        assert run.oracle is not None
+        oracle_dir = run.parquet_dir / "oracle"
+        rep_nc30 = evaluate_phenotype(
+            oracle_dir,
+            run.oracle.spec_json(),
+            {"person_id": [1], "cohort_start_date": ["2020-01-01"]},
+            "negative_control:30",
+            bootstrap_samples=0,
+        )
+        assert rep_nc30.condition_name == "negative_control:30"
+        assert rep_nc30.condition_concept_id == run.oracle.negative_control_concepts()[30]
+
+        # Claims misses outpatient deaths -> unobserved_true_cases > 0 when cdm/death exists
+        rep_death = evaluate_phenotype(
+            oracle_dir,
+            run.oracle.spec_json(),
+            {"person_id": [], "cohort_start_date": []},
+            "death",
+            mode="person_prevalent",
+            bootstrap_samples=0,
+        )
+        assert rep_death.overall.unobserved_true_cases > 0
+
+        # DUS disabled -> background Losartan (1367500) must NOT appear in pathway by_ingredient
+        dus_rep = run.oracle.true_drug_utilization()
+        ing_ids = {r.ingredient_concept_id for r in dus_rep.by_ingredient}
+        assert 1_367_500 not in ing_ids
+
+    # 6. P2-11: validate_duckdb catches newly added DQD checks
+    sim_val = osim.Simulation(
+        population=osim.Population(n=120, calendar=("2018-01-01", "2021-12-31")),
+        clinical=osim.ClinicalModel.general_population(
+            background_cloud_size=0, negative_control_count=0
+        ),
+        site=osim.SiteProfile.preset("ehr").with_inpatient(osim.InpatientConfig.realistic()),
+        dgp_version=2,
+        seed=44,
+    )
+    with sim_val.generate(tmp_path / "dqd_chk", oracle=False) as run:
+        con = run.to_duckdb(":memory:", materialize=True)
+        try:
+            rep_ok = validate_duckdb(con)
+            check_names = {c.name for c in rep_ok.checks}
+            assert "plausible_after_death" in check_names
+            assert "standard_concepts_valid" in check_names
+
+            # Inject >60d post-death drug_exposure_end_date -> plausible_after_death fails
+            d_row = con.execute("SELECT person_id, death_date FROM death LIMIT 1").fetchone()
+            if d_row is not None:
+                dpid, ddate = d_row
+                con.execute(
+                    "UPDATE drug_exposure SET drug_exposure_end_date = ?::DATE + INTERVAL '90 DAY' "
+                    "WHERE person_id = ?",
+                    [ddate, dpid],
+                )
+                rep_bad = validate_duckdb(con)
+                pad = next(c for c in rep_bad.checks if c.name == "plausible_after_death")
+                assert not pad.passed
+                assert pad.violations >= 1
+        finally:
+            con.close()

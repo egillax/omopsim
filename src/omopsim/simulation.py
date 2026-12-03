@@ -432,6 +432,11 @@ class Simulation:
             raise SpecificationError("config 'vocab' must be a mapping")
 
         raw_dgp = data.get("dgp_version", DEFAULT_DGP_VERSION)
+        raw_allow_i64 = data.get("allow_int64_keys", False)
+        if not isinstance(raw_allow_i64, bool):
+            raise SpecificationError(
+                f"config 'allow_int64_keys' must be a boolean, got {raw_allow_i64!r}"
+            )
         return cls(
             population=pop,
             clinical=clin,
@@ -441,7 +446,7 @@ class Simulation:
             dgp_version=raw_dgp,
             seed=data.get("seed", 42),
             chunk_size=data.get("chunk_size", 8_192),
-            allow_int64_keys=bool(data.get("allow_int64_keys", False)),
+            allow_int64_keys=raw_allow_i64,
         )
 
     def _resolve_vocab_dir(self) -> Path:

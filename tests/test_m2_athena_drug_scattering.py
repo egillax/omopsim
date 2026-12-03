@@ -923,8 +923,9 @@ def test_export_athena_compile_sql_parity_and_validation(tmp_path: Path) -> None
         max_background_concepts=500,
         max_drug_leaves_per_ingredient=4,
     )
-    assert sql_script.count("COPY (") == 15
+    assert sql_script.count("COPY (") == 16
     assert DRUG_LEAF_INDEX_FILENAME in sql_script
+    assert "_omopsim_nc_index.parquet" in sql_script
 
     con = duckdb.connect(":memory:")
     try:
@@ -937,6 +938,7 @@ def test_export_athena_compile_sql_parity_and_validation(tmp_path: Path) -> None
         LEAF_INDEX_FILENAME,
         BACKGROUND_CLOUD_FILENAME,
         DRUG_LEAF_INDEX_FILENAME,
+        "_omopsim_nc_index.parquet",
     ]
     for fname in expected_files:
         t_compile = pq.read_table(out_compile / fname)

@@ -219,40 +219,48 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help="Optional shareable .json or .toml study config file (overrides preset flags).",
+        help=(
+            "Optional shareable .json or .toml study config file "
+            "(cannot be combined with spec-override flags)."
+        ),
     )
     gen_cmd.add_argument(
         "--profile",
         choices=("gp", "claims", "ehr", "linked"),
-        default="gp",
-        help="SiteProfile preset name.",
+        default=None,
+        help="SiteProfile preset name (default: gp).",
     )
-    gen_cmd.add_argument("--n", type=int, default=10_000, help="Number of patients.")
+    gen_cmd.add_argument("--n", type=int, default=None, help="Number of patients (default: 10000).")
     gen_cmd.add_argument(
         "--cdm-version",
         choices=("5.4", "5.5"),
-        default="5.4",
-        help="Target OMOP CDM schema version.",
+        default=None,
+        help="Target OMOP CDM schema version (default: 5.4).",
     )
     gen_cmd.add_argument(
         "--dgp-version",
         type=int,
         choices=(1, 2),
-        default=DEFAULT_DGP_VERSION,
-        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+        default=None,
+        help=(
+            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "
+            f"default: {DEFAULT_DGP_VERSION})."
+        ),
     )
-    gen_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
+    gen_cmd.add_argument(
+        "--seed", type=int, default=None, help="Master deterministic seed (default: 42)."
+    )
     gen_cmd.add_argument(
         "--person-id-offset",
         type=int,
-        default=0,
-        help="Optional writer-only additive offset on emitted person_id values.",
+        default=None,
+        help="Optional writer-only additive offset on emitted person_id values (default: 0).",
     )
     gen_cmd.add_argument(
         "--background-cloud",
         type=int,
-        default=1_500,
-        help="Target Zipf background concept cloud size.",
+        default=None,
+        help="Target Zipf background concept cloud size (default: 1500).",
     )
     gen_cmd.add_argument("--out", type=Path, required=True, help="Output Parquet directory.")
     gen_cmd.add_argument(
@@ -375,51 +383,54 @@ def build_parser() -> argparse.ArgumentParser:
     net_gen.add_argument(
         "--n-per-site",
         type=int,
-        default=5_000,
+        default=None,
         help="Number of patients per site (default: 5000).",
     )
     net_gen.add_argument(
         "--mode",
         choices=("independent", "coupled"),
-        default="independent",
-        help="Network population mode ('independent' or 'coupled').",
+        default=None,
+        help="Network population mode ('independent' or 'coupled'; default: independent).",
     )
     net_gen.add_argument(
         "--sites",
         type=str,
-        default=",".join(SITE_ARCHETYPES),
+        default=None,
         help="Comma-separated list of site archetypes (default: all 5).",
     )
     net_gen.add_argument(
         "--calendar-start",
         type=str,
-        default="2016-01-01",
-        help="Inclusive study calendar start date (YYYY-MM-DD).",
+        default=None,
+        help="Inclusive study calendar start date YYYY-MM-DD (default: 2016-01-01).",
     )
     net_gen.add_argument(
         "--calendar-end",
         type=str,
-        default="2024-12-31",
-        help="Inclusive study calendar end date (YYYY-MM-DD).",
+        default=None,
+        help="Inclusive study calendar end date YYYY-MM-DD (default: 2024-12-31).",
     )
     net_gen.add_argument(
         "--cdm-version",
         choices=("5.4", "5.5"),
-        default="5.4",
-        help="Target OMOP CDM schema version.",
+        default=None,
+        help="Target OMOP CDM schema version (default: 5.4).",
     )
     net_gen.add_argument(
         "--dgp-version",
         type=int,
         choices=(1, 2),
-        default=DEFAULT_DGP_VERSION,
-        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+        default=None,
+        help=(
+            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "
+            f"default: {DEFAULT_DGP_VERSION})."
+        ),
     )
     net_gen.add_argument(
         "--seed",
         type=int,
-        default=42,
-        help="Master deterministic network seed.",
+        default=None,
+        help="Master deterministic network seed (default: 42).",
     )
     net_gen.add_argument(
         "--misclassification",
@@ -485,24 +496,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "generate":
             if args.config is not None:
+                conflicts = [
+                    flag
+                    for flag, val in (
+                        ("--profile", args.profile),
+                        ("--n", args.n),
+                        ("--cdm-version", args.cdm_version),
+                        ("--dgp-version", args.dgp_version),
+                        ("--seed", args.seed),
+                        ("--person-id-offset", args.person_id_offset),
+                        ("--background-cloud", args.background_cloud),
+                        ("--vocab-athena", args.vocab_athena),
+                    )
+                    if val is not None
+                ]
+                if conflicts:
+                    raise SpecificationError(
+                        "Cannot combine --config with spec-override flag(s): "
+                        + ", ".join(conflicts)
+                    )
                 sim = Simulation.from_config(args.config)
             else:
-                gen_profile: SitePresetName = args.profile
-                gen_ver: CdmVersion = args.cdm_version
-                gen_dgp: DgpVersion = args.dgp_version
+                gen_profile: SitePresetName = args.profile if args.profile is not None else "gp"
+                gen_ver: CdmVersion = args.cdm_version if args.cdm_version is not None else "5.4"
+                gen_dgp: DgpVersion = (
+                    args.dgp_version if args.dgp_version is not None else DEFAULT_DGP_VERSION
+                )
+                gen_n: int = args.n if args.n is not None else 10_000
+                gen_seed: int = args.seed if args.seed is not None else 42
+                gen_offset: int = args.person_id_offset if args.person_id_offset is not None else 0
+                gen_cloud: int = (
+                    args.background_cloud if args.background_cloud is not None else 1_500
+                )
                 vocab = (
                     Vocab.core() if args.vocab_athena is None else Vocab.athena(args.vocab_athena)
                 )
                 sim = Simulation(
-                    population=Population(n=args.n, person_id_offset=args.person_id_offset),
-                    clinical=ClinicalModel.general_population(
-                        background_cloud_size=args.background_cloud
-                    ),
+                    population=Population(n=gen_n, person_id_offset=gen_offset),
+                    clinical=ClinicalModel.general_population(background_cloud_size=gen_cloud),
                     site=SiteProfile.preset(gen_profile),
                     vocab=vocab,
                     cdm_version=gen_ver,
                     dgp_version=gen_dgp,
-                    seed=args.seed,
+                    seed=gen_seed,
                 )
             with sim.generate(
                 args.out,
@@ -556,9 +592,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "network" and args.network_command == "generate":
             if args.config is not None:
+                net_conflicts = [
+                    flag
+                    for flag, val in (
+                        ("--n-per-site", args.n_per_site),
+                        ("--mode", args.mode),
+                        ("--sites", args.sites),
+                        ("--calendar-start", args.calendar_start),
+                        ("--calendar-end", args.calendar_end),
+                        ("--cdm-version", args.cdm_version),
+                        ("--dgp-version", args.dgp_version),
+                        ("--seed", args.seed),
+                    )
+                    if val is not None
+                ]
+                if args.misclassification:
+                    net_conflicts.append("--misclassification")
+                if net_conflicts:
+                    raise SpecificationError(
+                        "Cannot combine --config with spec-override flag(s): "
+                        + ", ".join(net_conflicts)
+                    )
                 net = NetworkSimulation.from_config(args.config)
             else:
-                raw_sites = [tok.strip() for tok in args.sites.split(",") if tok.strip()]
+                sites_arg = args.sites if args.sites is not None else ",".join(SITE_ARCHETYPES)
+                raw_sites = [tok.strip() for tok in sites_arg.split(",") if tok.strip()]
                 if not raw_sites:
                     raise SpecificationError("--sites must contain at least one site archetype")
                 invalid_sites = [s for s in raw_sites if s not in SITE_ARCHETYPES]
@@ -567,19 +625,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"Unknown site archetype(s): {', '.join(invalid_sites)}; "
                         f"expected subset of {', '.join(SITE_ARCHETYPES)}"
                     )
-                net_mode: PopulationMode = args.mode
-                net_ver: CdmVersion = args.cdm_version
-                net_dgp: DgpVersion = args.dgp_version
+                net_mode: PopulationMode = args.mode if args.mode is not None else "independent"
+                net_ver: CdmVersion = args.cdm_version if args.cdm_version is not None else "5.4"
+                net_dgp: DgpVersion = (
+                    args.dgp_version if args.dgp_version is not None else DEFAULT_DGP_VERSION
+                )
+                net_n_per_site: int = args.n_per_site if args.n_per_site is not None else 5_000
+                net_cal_start: str = (
+                    args.calendar_start if args.calendar_start is not None else "2016-01-01"
+                )
+                net_cal_end: str = (
+                    args.calendar_end if args.calendar_end is not None else "2024-12-31"
+                )
+                net_seed: int = args.seed if args.seed is not None else 42
                 archetypes = [cast(SiteArchetypeName, s) for s in raw_sites]
                 net = NetworkSimulation.default_network(
-                    n_per_site=args.n_per_site,
+                    n_per_site=net_n_per_site,
                     population_mode=net_mode,
                     archetypes=archetypes,
-                    calendar=(args.calendar_start, args.calendar_end),
+                    calendar=(net_cal_start, net_cal_end),
                     misclassification=args.misclassification,
                     cdm_version=net_ver,
                     dgp_version=net_dgp,
-                    seed=args.seed,
+                    seed=net_seed,
                 )
             with net.generate(
                 args.out,

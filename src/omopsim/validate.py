@@ -124,7 +124,8 @@ def validate_duckdb(
             str(r[0]).lower()
             for r in con.execute(
                 "SELECT table_name FROM information_schema.tables "
-                "WHERE LOWER(table_schema) = LOWER(?)",
+                "WHERE table_catalog = current_database() "
+                "  AND LOWER(table_schema) = LOWER(?)",
                 [cdm_schema],
             ).fetchall()
         }
@@ -133,7 +134,8 @@ def validate_duckdb(
             (str(r[0]).lower(), str(r[1]).lower())
             for r in con.execute(
                 "SELECT table_name, column_name FROM information_schema.columns "
-                "WHERE LOWER(table_schema) = LOWER(?)",
+                "WHERE table_catalog = current_database() "
+                "  AND LOWER(table_schema) = LOWER(?)",
                 [cdm_schema],
             ).fetchall()
         }
@@ -299,28 +301,64 @@ def validate_duckdb(
         f"""
         SELECT COUNT(*) FROM {s}.visit_detail vd
         JOIN {s}.visit_occurrence v ON v.visit_occurrence_id = vd.visit_occurrence_id
-        WHERE vd.visit_detail_start_date < v.visit_start_date
+        WHERE vd.person_id <> v.person_id
+           OR vd.visit_detail_start_date < v.visit_start_date
            OR vd.visit_detail_end_date > v.visit_end_date
+           OR (
+               vd.visit_detail_start_datetime IS NOT NULL
+               AND v.visit_start_datetime IS NOT NULL
+               AND vd.visit_detail_start_datetime < v.visit_start_datetime
+           )
+           OR (
+               vd.visit_detail_end_datetime IS NOT NULL
+               AND v.visit_end_datetime IS NOT NULL
+               AND vd.visit_detail_end_datetime > v.visit_end_datetime
+           )
         """,
     )
-    dangling_cond_vdet = _scalar_int(
+    dangling_event_vdet = 0
+    for tbl in (
+        "condition_occurrence",
+        "drug_exposure",
+        "measurement",
+        "observation",
+        "procedure_occurrence",
+    ):
+        dangling_event_vdet += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            LEFT JOIN {s}.visit_detail vd
+              ON vd.visit_detail_id = t.visit_detail_id
+             AND vd.person_id = t.person_id
+             AND (
+                 t.visit_occurrence_id IS NULL
+                 OR vd.visit_occurrence_id = t.visit_occurrence_id
+             )
+            WHERE t.visit_detail_id IS NOT NULL AND vd.visit_detail_id IS NULL
+            """,
+        )
+    out_of_vdet_drugs = _scalar_int(
         con,
         f"""
-        SELECT COUNT(*) FROM {s}.condition_occurrence c
-        LEFT JOIN {s}.visit_detail vd
-          ON vd.visit_detail_id = c.visit_detail_id
-         AND vd.person_id = c.person_id
-         AND vd.visit_occurrence_id = c.visit_occurrence_id
-        WHERE c.visit_detail_id IS NOT NULL AND vd.visit_detail_id IS NULL
+        SELECT COUNT(*) FROM {s}.drug_exposure d
+        JOIN {s}.visit_detail vd
+          ON vd.visit_detail_id = d.visit_detail_id
+         AND vd.person_id = d.person_id
+        WHERE d.drug_exposure_start_date < vd.visit_detail_start_date
+           OR d.drug_exposure_start_date > vd.visit_detail_end_date
         """,
     )
     dangling_prov_cs = 0
     for tbl in (
         "person",
         "visit_occurrence",
+        "visit_detail",
         "condition_occurrence",
         "drug_exposure",
         "measurement",
+        "observation",
+        "procedure_occurrence",
     ):
         dangling_prov_cs += _scalar_int(
             con,
@@ -330,27 +368,45 @@ def validate_duckdb(
             WHERE t.provider_id IS NOT NULL AND pr.provider_id IS NULL
             """,
         )
-    dangling_prov_cs += _scalar_int(
-        con,
-        f"""
-        SELECT COUNT(*) FROM {s}.visit_occurrence v
-        LEFT JOIN {s}.care_site cs ON cs.care_site_id = v.care_site_id
-        WHERE v.care_site_id IS NOT NULL AND cs.care_site_id IS NULL
-        """,
-    )
+    for tbl in ("person", "visit_occurrence", "visit_detail", "provider"):
+        dangling_prov_cs += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            LEFT JOIN {s}.care_site cs ON cs.care_site_id = t.care_site_id
+            WHERE t.care_site_id IS NOT NULL AND cs.care_site_id IS NULL
+            """,
+        )
+    for tbl in ("person", "care_site"):
+        dangling_prov_cs += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            LEFT JOIN {s}.location loc ON loc.location_id = t.location_id
+            WHERE t.location_id IS NOT NULL AND loc.location_id IS NULL
+            """,
+        )
     checks.append(
         ValidationCheck(
             name="no_dangling_visit_fks",
             passed=(
                 dangling_visits == 0
                 and dangling_vdet == 0
-                and dangling_cond_vdet == 0
+                and dangling_event_vdet == 0
+                and out_of_vdet_drugs == 0
                 and dangling_prov_cs == 0
             ),
-            violations=dangling_visits + dangling_vdet + dangling_cond_vdet + dangling_prov_cs,
+            violations=(
+                dangling_visits
+                + dangling_vdet
+                + dangling_event_vdet
+                + out_of_vdet_drugs
+                + dangling_prov_cs
+            ),
             detail=(
                 f"dangling_visits={dangling_visits}, bad_vdet_dates={dangling_vdet}, "
-                f"dangling_cond_vdet={dangling_cond_vdet}, dangling_prov_cs={dangling_prov_cs}"
+                f"dangling_event_vdet={dangling_event_vdet}, "
+                f"out_of_vdet_drugs={out_of_vdet_drugs}, dangling_prov_cs={dangling_prov_cs}"
             ),
         )
     )
@@ -369,6 +425,11 @@ def validate_duckdb(
               OR p.visit_occurrence_id IS NULL
               OR p.person_id <> v.person_id
               OR p.visit_start_date > v.visit_start_date
+              OR (
+                  p.visit_start_datetime IS NOT NULL
+                  AND v.visit_start_datetime IS NOT NULL
+                  AND p.visit_start_datetime > v.visit_start_datetime
+              )
           )
         """,
     )
@@ -384,6 +445,11 @@ def validate_duckdb(
               OR p.visit_detail_id IS NULL
               OR p.person_id <> vd.person_id
               OR p.visit_detail_start_date > vd.visit_detail_start_date
+              OR (
+                  p.visit_detail_start_datetime IS NOT NULL
+                  AND vd.visit_detail_start_datetime IS NOT NULL
+                  AND p.visit_detail_start_datetime > vd.visit_detail_start_datetime
+              )
           )
         """,
     )
@@ -520,17 +586,31 @@ def validate_duckdb(
     # 6. Zero dangling concept FKs across clinical tables and vocab graphs
     dangling_concepts = 0
     for tbl, col in (
+        ("person", "gender_concept_id"),
+        ("person", "race_concept_id"),
+        ("person", "ethnicity_concept_id"),
+        ("observation_period", "period_type_concept_id"),
+        ("death", "death_type_concept_id"),
+        ("visit_occurrence", "visit_concept_id"),
+        ("visit_occurrence", "visit_type_concept_id"),
+        ("visit_detail", "visit_detail_concept_id"),
+        ("visit_detail", "visit_detail_type_concept_id"),
         ("condition_occurrence", "condition_concept_id"),
         ("condition_occurrence", "condition_source_concept_id"),
+        ("condition_occurrence", "condition_type_concept_id"),
         ("condition_era", "condition_concept_id"),
         ("drug_exposure", "drug_concept_id"),
+        ("drug_exposure", "drug_source_concept_id"),
+        ("drug_exposure", "drug_type_concept_id"),
         ("drug_era", "drug_concept_id"),
         ("measurement", "measurement_concept_id"),
+        ("measurement", "measurement_type_concept_id"),
         ("measurement", "unit_concept_id"),
         ("observation", "observation_concept_id"),
+        ("observation", "observation_type_concept_id"),
         ("observation", "value_as_concept_id"),
         ("procedure_occurrence", "procedure_concept_id"),
-        ("visit_occurrence", "visit_concept_id"),
+        ("procedure_occurrence", "procedure_type_concept_id"),
         ("provider", "specialty_concept_id"),
         ("concept_ancestor", "ancestor_concept_id"),
         ("concept_ancestor", "descendant_concept_id"),
@@ -550,6 +630,49 @@ def validate_duckdb(
             name="no_dangling_concept_fks",
             passed=(dangling_concepts == 0),
             violations=dangling_concepts,
+        )
+    )
+
+    # 6b. Standard-concept validity (OHDSI DQD isStandardValidConcept) on target concept columns
+    non_standard_concepts = 0
+    for tbl, col in (
+        ("person", "gender_concept_id"),
+        ("person", "race_concept_id"),
+        ("person", "ethnicity_concept_id"),
+        ("observation_period", "period_type_concept_id"),
+        ("death", "death_type_concept_id"),
+        ("visit_occurrence", "visit_concept_id"),
+        ("visit_occurrence", "visit_type_concept_id"),
+        ("visit_detail", "visit_detail_concept_id"),
+        ("visit_detail", "visit_detail_type_concept_id"),
+        ("condition_occurrence", "condition_concept_id"),
+        ("condition_occurrence", "condition_type_concept_id"),
+        ("condition_era", "condition_concept_id"),
+        ("drug_exposure", "drug_concept_id"),
+        ("drug_exposure", "drug_type_concept_id"),
+        ("drug_era", "drug_concept_id"),
+        ("measurement", "measurement_concept_id"),
+        ("measurement", "measurement_type_concept_id"),
+        ("observation", "observation_concept_id"),
+        ("observation", "observation_type_concept_id"),
+        ("procedure_occurrence", "procedure_concept_id"),
+        ("procedure_occurrence", "procedure_type_concept_id"),
+    ):
+        non_standard_concepts += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            JOIN {s}.concept c ON c.concept_id = t.{col}
+            WHERE t.{col} IS NOT NULL
+              AND t.{col} <> 0
+              AND COALESCE(c.standard_concept, '') <> 'S'
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="standard_concepts_valid",
+            passed=(non_standard_concepts == 0),
+            violations=non_standard_concepts,
         )
     )
 
@@ -595,6 +718,37 @@ def validate_duckdb(
             passed=(bad_event_dates == 0 and post_death == 0),
             violations=bad_event_dates + post_death,
             detail=f"bad_event_dates={bad_event_dates}, post_death={post_death}",
+        )
+    )
+
+    # 7b. OHDSI DQD plausibleAfterDeath: drug_exposure / drug_era end dates <= death_date + 60d
+    drug_exp_after_death_60 = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.drug_exposure t
+        JOIN {s}.death d ON d.person_id = t.person_id
+        WHERE t.drug_exposure_end_date IS NOT NULL
+          AND DATE_DIFF('day', d.death_date, t.drug_exposure_end_date) > 60
+        """,
+    )
+    drug_era_after_death_60 = _scalar_int(
+        con,
+        f"""
+        SELECT COUNT(*) FROM {s}.drug_era t
+        JOIN {s}.death d ON d.person_id = t.person_id
+        WHERE t.drug_era_end_date IS NOT NULL
+          AND DATE_DIFF('day', d.death_date, t.drug_era_end_date) > 60
+        """,
+    )
+    checks.append(
+        ValidationCheck(
+            name="plausible_after_death",
+            passed=(drug_exp_after_death_60 == 0 and drug_era_after_death_60 == 0),
+            violations=drug_exp_after_death_60 + drug_era_after_death_60,
+            detail=(
+                f"drug_exposure_end_gt_death_plus_60={drug_exp_after_death_60}, "
+                f"drug_era_end_gt_death_plus_60={drug_era_after_death_60}"
+            ),
         )
     )
 

@@ -16,7 +16,7 @@ use crate::biology::{
     COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_MALIGNANCY, COND_OA,
     COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE, COND_T2DM, DRUG_AMLODIPINE,
     DRUG_APIXABAN, DRUG_ATORVASTATIN, DRUG_CELECOXIB, DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN,
-    DRUG_GLIPIZIDE, DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_LOSARTAN, DRUG_METFORMIN, DRUG_NAPROXEN,
+    DRUG_GLIPIZIDE, DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_METFORMIN, DRUG_NAPROXEN,
     DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::oracle::{
@@ -56,10 +56,17 @@ pub struct OwnedOracleCohort {
     pub last_pneum_days: Vec<i32>,
     pub prior_counts: Vec<u32>,
     pub hawkes_trigger_sum: Vec<f64>,
-    // M4b extended adapted-OU / non-PH / custom-TCO state strictly <= t0
+    // M4b extended adapted-OU / non-PH / custom-TCO / recognition-lag / SCCS state strictly <= t0
     pub htn_onset_days: Vec<i32>,
     pub t2dm_onset_days: Vec<i32>,
     pub ckd_onset_days: Vec<i32>,
+    pub afib_onset_days: Vec<i32>,
+    pub oa_onset_days: Vec<i32>,
+    pub htn_rec_days: Vec<i32>,
+    pub t2dm_rec_days: Vec<i32>,
+    pub afib_rec_days: Vec<i32>,
+    pub oa_rec_days: Vec<i32>,
+    pub last_sccs_ev_days: Vec<i32>,
     pub bp_drug_start_days: Vec<i32>,
     pub met_start_days: Vec<i32>,
     pub dm2_start_days: Vec<i32>,
@@ -101,6 +108,13 @@ impl OwnedOracleCohort {
             htn_onset_days: Some(&self.htn_onset_days),
             t2dm_onset_days: Some(&self.t2dm_onset_days),
             ckd_onset_days: Some(&self.ckd_onset_days),
+            afib_onset_days: Some(&self.afib_onset_days),
+            oa_onset_days: Some(&self.oa_onset_days),
+            htn_rec_days: Some(&self.htn_rec_days),
+            t2dm_rec_days: Some(&self.t2dm_rec_days),
+            afib_rec_days: Some(&self.afib_rec_days),
+            oa_rec_days: Some(&self.oa_rec_days),
+            last_sccs_ev_days: Some(&self.last_sccs_ev_days),
             bp_drug_start_days: Some(&self.bp_drug_start_days),
             met_start_days: Some(&self.met_start_days),
             dm2_start_days: Some(&self.dm2_start_days),
@@ -183,9 +197,7 @@ pub fn normalize_outcome_name(outcome: &str, meta: &OracleParquetMeta) -> (Strin
     }
     if let Ok(cid) = low.parse::<i32>() {
         if !matches!(cid, COND_GIBLEED | COND_STROKE | COND_AMI) {
-            if let Some(idx) = meta.nc_concepts.iter().position(|&c| c == cid) {
-                return (format!("negative_control:{idx}"), Some(cid), None);
-            }
+            // Check custom_tcos BEFORE nc_concepts (matching `OracleOutcome::parse_with_spec`)
             if let Some(idx) = meta
                 .spec
                 .clinical
@@ -195,6 +207,9 @@ pub fn normalize_outcome_name(outcome: &str, meta: &OracleParquetMeta) -> (Strin
             {
                 let name = &meta.spec.clinical.custom_tcos[idx].name;
                 return (format!("custom_tco:{name}"), Some(cid), Some(idx));
+            }
+            if let Some(idx) = meta.nc_concepts.iter().position(|&c| c == cid) {
+                return (format!("negative_control:{idx}"), Some(cid), None);
             }
         }
     }
@@ -249,6 +264,13 @@ pub fn prepare_oracle_cohort_from_parquet(
         htn_onset_days: vec![NO_DAY; n],
         t2dm_onset_days: vec![NO_DAY; n],
         ckd_onset_days: vec![NO_DAY; n],
+        afib_onset_days: vec![NO_DAY; n],
+        oa_onset_days: vec![NO_DAY; n],
+        htn_rec_days: vec![NO_DAY; n],
+        t2dm_rec_days: vec![NO_DAY; n],
+        afib_rec_days: vec![NO_DAY; n],
+        oa_rec_days: vec![NO_DAY; n],
+        last_sccs_ev_days: vec![NO_DAY; n],
         bp_drug_start_days: vec![NO_DAY; n],
         met_start_days: vec![NO_DAY; n],
         dm2_start_days: vec![NO_DAY; n],
@@ -388,6 +410,8 @@ pub fn prepare_oracle_cohort_from_parquet(
     }
 
     // 2. Scan `oracle_disease_onset.parquet` strictly for `true_onset_date <= index_day`
+    let custom_tco_pw: Option<String> =
+        custom_tco_idx.map(|idx| format!("custom_tco:{}", meta.spec.clinical.custom_tcos[idx].name));
     let mut cnt_gi = vec![0_u32; n];
     let mut cnt_flu = vec![0_u32; n];
     let mut cnt_covid = vec![0_u32; n];
@@ -407,6 +431,9 @@ pub fn prepare_oracle_cohort_from_parquet(
                 .column_by_name("person_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
                 .ok_or("missing person_id in oracle_disease_onset")?;
+            let col_pw = batch
+                .column_by_name("pathway")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
             let col_cid = batch
                 .column_by_name("condition_concept_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
@@ -415,24 +442,45 @@ pub fn prepare_oracle_cohort_from_parquet(
                 .column_by_name("true_onset_date")
                 .and_then(|c| c.as_any().downcast_ref::<Date32Array>())
                 .ok_or("missing true_onset_date in oracle_disease_onset")?;
+            let col_rd = batch
+                .column_by_name("recognition_date")
+                .and_then(|c| c.as_any().downcast_ref::<Date32Array>());
 
             for i in 0..batch.num_rows() {
                 let pid = col_pid.value(i);
                 let Some(rows) = pid_to_rows.get(&pid) else {
                     continue;
                 };
+                let pw = col_pw
+                    .filter(|c| !c.is_null(i))
+                    .map_or("", |c| c.value(i));
                 let cid = col_cid.value(i);
                 let td = col_td.value(i);
+                let rd = col_rd
+                    .filter(|c| !c.is_null(i))
+                    .map_or(td, |c| c.value(i));
                 for &r in rows {
                     let t0 = cohort.index_days[r];
                     if td > t0 {
                         continue;
+                    }
+                    if pw == "sccs"
+                        && (cohort.last_sccs_ev_days[r] == NO_DAY
+                            || td > cohort.last_sccs_ev_days[r])
+                    {
+                        cohort.last_sccs_ev_days[r] = td;
                     }
                     match cid {
                         COND_HTN => {
                             cohort.state_flags[r] |= FLAG_HAS_HTN;
                             if cohort.htn_onset_days[r] == NO_DAY || td < cohort.htn_onset_days[r] {
                                 cohort.htn_onset_days[r] = td;
+                            }
+                            // Strictly zero-leakage: only expose recognition_date if already <= t0!
+                            if rd <= t0
+                                && (cohort.htn_rec_days[r] == NO_DAY || rd < cohort.htn_rec_days[r])
+                            {
+                                cohort.htn_rec_days[r] = rd;
                             }
                         }
                         COND_HYPERLIPID => cohort.state_flags[r] |= FLAG_HAS_LIPID,
@@ -442,6 +490,12 @@ pub fn prepare_oracle_cohort_from_parquet(
                             {
                                 cohort.t2dm_onset_days[r] = td;
                             }
+                            if rd <= t0
+                                && (cohort.t2dm_rec_days[r] == NO_DAY
+                                    || rd < cohort.t2dm_rec_days[r])
+                            {
+                                cohort.t2dm_rec_days[r] = rd;
+                            }
                         }
                         COND_CKD => {
                             cohort.state_flags[r] |= FLAG_HAS_CKD;
@@ -450,9 +504,31 @@ pub fn prepare_oracle_cohort_from_parquet(
                             }
                         }
                         COND_CAD => cohort.state_flags[r] |= FLAG_HAS_CAD,
-                        COND_AFIB => cohort.state_flags[r] |= FLAG_HAS_AFIB,
+                        COND_AFIB => {
+                            cohort.state_flags[r] |= FLAG_HAS_AFIB;
+                            if cohort.afib_onset_days[r] == NO_DAY || td < cohort.afib_onset_days[r]
+                            {
+                                cohort.afib_onset_days[r] = td;
+                            }
+                            if rd <= t0
+                                && (cohort.afib_rec_days[r] == NO_DAY
+                                    || rd < cohort.afib_rec_days[r])
+                            {
+                                cohort.afib_rec_days[r] = rd;
+                            }
+                        }
                         COND_PEPTIC_ULCER => cohort.state_flags[r] |= FLAG_HAS_ULCER,
-                        COND_OA => cohort.state_flags[r] |= FLAG_HAS_OA,
+                        COND_OA => {
+                            cohort.state_flags[r] |= FLAG_HAS_OA;
+                            if cohort.oa_onset_days[r] == NO_DAY || td < cohort.oa_onset_days[r] {
+                                cohort.oa_onset_days[r] = td;
+                            }
+                            if rd <= t0
+                                && (cohort.oa_rec_days[r] == NO_DAY || rd < cohort.oa_rec_days[r])
+                            {
+                                cohort.oa_rec_days[r] = rd;
+                            }
+                        }
                         COND_COPD => cohort.state_flags[r] |= FLAG_HAS_COPD,
                         COND_CHF => cohort.state_flags[r] |= FLAG_HAS_CHF,
                         COND_MALIGNANCY => cohort.state_flags[r] |= FLAG_HAS_MALIG,
@@ -509,7 +585,14 @@ pub fn prepare_oracle_cohort_from_parquet(
                         _ => {}
                     }
                     if target_prior_cid == Some(cid) {
-                        cohort.state_flags[r] |= FLAG_HAS_PRIOR_TARGET_NC;
+                        let pw_matches = if let Some(ref want_pw) = custom_tco_pw {
+                            pw == want_pw.as_str() || pw == "custom_tco"
+                        } else {
+                            pw.is_empty() || pw == "negative_control"
+                        };
+                        if pw_matches {
+                            cohort.state_flags[r] |= FLAG_HAS_PRIOR_TARGET_NC;
+                        }
                     }
                 }
             }
@@ -542,6 +625,9 @@ pub fn prepare_oracle_cohort_from_parquet(
                 .column_by_name("person_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
                 .ok_or("missing person_id in oracle_treatment")?;
+            let col_pw = batch
+                .column_by_name("pathway")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
             let col_ing = batch
                 .column_by_name("ingredient_concept_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
@@ -560,6 +646,9 @@ pub fn prepare_oracle_cohort_from_parquet(
                 let Some(rows) = pid_to_rows.get(&pid) else {
                     continue;
                 };
+                let pw = col_pw
+                    .filter(|c| !c.is_null(i))
+                    .map_or("", |c| c.value(i));
                 let ing = col_ing.value(i);
                 let tx_start = col_idx.value(i);
                 let tx_stop = col_stop.value(i);
@@ -570,10 +659,11 @@ pub fn prepare_oracle_cohort_from_parquet(
                         continue;
                     }
                     let active = tx_stop > t0;
-                    if ing == DRUG_CELECOXIB.1
-                        || ing == DRUG_DICLOFENAC.1
-                        || ing == DRUG_NAPROXEN.1
-                        || ing == DRUG_IBUPROFEN.1
+                    if (pw.is_empty() || pw == "oa_nsaid_gibleed")
+                        && (ing == DRUG_CELECOXIB.1
+                            || ing == DRUG_DICLOFENAC.1
+                            || ing == DRUG_NAPROXEN.1
+                            || ing == DRUG_IBUPROFEN.1)
                     {
                         cohort.state_flags[r] |= FLAG_EVER_NSAID;
                         if active {
@@ -587,9 +677,10 @@ pub fn prepare_oracle_cohort_from_parquet(
                                 }
                             }
                         }
-                    } else if ing == DRUG_APIXABAN.1
-                        || ing == DRUG_RIVAROXABAN.1
-                        || ing == DRUG_WARFARIN.1
+                    } else if (pw.is_empty() || pw == "afib_stroke")
+                        && (ing == DRUG_APIXABAN.1
+                            || ing == DRUG_RIVAROXABAN.1
+                            || ing == DRUG_WARFARIN.1)
                     {
                         if active {
                             let arm = if ing == DRUG_WARFARIN.1 { 1 } else { 2 };
@@ -602,23 +693,29 @@ pub fn prepare_oracle_cohort_from_parquet(
                                 }
                             }
                         }
-                    } else if ing == DRUG_OMEPRAZOLE.1 && active {
+                    } else if (pw.is_empty() || pw == "oa_nsaid_gibleed")
+                        && ing == DRUG_OMEPRAZOLE.1
+                        && active
+                    {
                         cohort.state_flags[r] |= FLAG_ON_PPI;
-                    } else if ing == DRUG_LISINOPRIL.1
-                        || ing == DRUG_AMLODIPINE.1
-                        || ing == DRUG_LOSARTAN.1
+                    } else if (pw.is_empty() || pw == "cardiometabolic_renal")
+                        && (ing == DRUG_LISINOPRIL.1 || ing == DRUG_AMLODIPINE.1)
                     {
                         if cohort.bp_drug_start_days[r] == NO_DAY
                             || tx_start < cohort.bp_drug_start_days[r]
                         {
                             cohort.bp_drug_start_days[r] = tx_start;
                         }
-                    } else if ing == DRUG_METFORMIN.1 {
+                    } else if (pw.is_empty() || pw == "cardiometabolic_renal")
+                        && ing == DRUG_METFORMIN.1
+                    {
                         if cohort.met_start_days[r] == NO_DAY || tx_start < cohort.met_start_days[r]
                         {
                             cohort.met_start_days[r] = tx_start;
                         }
-                    } else if ing == DRUG_GLIPIZIDE.1 || ing == DRUG_EMPAGLIFLOZIN.1 {
+                    } else if (pw.is_empty() || pw == "cardiometabolic_renal")
+                        && (ing == DRUG_GLIPIZIDE.1 || ing == DRUG_EMPAGLIFLOZIN.1)
+                    {
                         if cohort.dm2_start_days[r] == NO_DAY || tx_start < cohort.dm2_start_days[r]
                         {
                             cohort.dm2_start_days[r] = tx_start;
@@ -627,8 +724,10 @@ pub fn prepare_oracle_cohort_from_parquet(
                         // Statin tracked for completeness
                     }
 
-                    if let Some((t_ing, c_ing)) = custom_tco_pair {
-                        if ing == t_ing || ing == c_ing {
+                    if let (Some((t_ing, c_ing)), Some(want_pw)) =
+                        (custom_tco_pair, custom_tco_pw.as_deref())
+                    {
+                        if (pw == want_pw || pw == "custom_tco") && (ing == t_ing || ing == c_ing) {
                             if active {
                                 let arm = if ing == t_ing { 2 } else { 1 };
                                 if arm >= cohort.custom_tco_arm[r] {

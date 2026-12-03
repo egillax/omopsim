@@ -16,6 +16,8 @@
 //!      a forward-in-time post-event mortality hazard spike into Stage-5 competing mortality,
 //!      causing realistic event-dependent observation truncation.
 
+use std::borrow::Cow;
+
 use crate::biology::{DAYS_PER_YEAR, EventSeverity, LatentCondition, LatentTreatment};
 use crate::calendar::days_to_ymd;
 use crate::hazards::DeathModifier;
@@ -94,9 +96,8 @@ pub fn simulate_sccs_for_person(
 
     let max_exp_season = sccs.seasonality_amp_exposure.abs().exp();
     let max_out_season = sccs.seasonality_amp_outcome.abs().exp();
-    let max_exp_mod = 1.0_f64
-        .max(sccs.event_exposure_deferral_rr)
-        .max(sccs.post_event_contraindication_rr);
+    let max_exp_mod = 1.0_f64.max(sccs.event_exposure_deferral_rr)
+        * 1.0_f64.max(sccs.post_event_contraindication_rr);
     let max_out_mod = 1.0_f64.max(sccs.true_irr);
 
     let max_exp_daily = (base_exp_annual * max_exp_season * max_exp_mod) / DAYS_PER_YEAR;
@@ -171,11 +172,12 @@ pub fn simulate_sccs_for_person(
             last_exp_day = Some(day);
             let stop_day = (day + exp_dur - 1).min(cal_end).max(day);
             out.exposures.push(LatentTreatment {
-                pathway: "sccs",
+                pathway: Cow::Borrowed("sccs"),
                 drug_concept_id: sccs.exposure_drug_concept_id,
                 ingredient_concept_id: sccs.exposure_ingredient_concept_id,
                 start_day: day,
                 stop_day,
+                stop_exclusive: false,
                 days_supply: exp_dur.min(60),
                 true_propensity: None,
                 true_log_hr: sccs.true_irr.ln(),
@@ -184,7 +186,7 @@ pub fn simulate_sccs_for_person(
             ev_days.push(day);
             last_ev_day = Some(day);
             out.outcomes.push(LatentCondition {
-                pathway: "sccs",
+                pathway: Cow::Borrowed("sccs"),
                 concept_id: sccs.outcome_concept_id,
                 onset_day: day,
                 recognition_day: day,

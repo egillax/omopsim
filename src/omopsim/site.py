@@ -28,6 +28,18 @@ def _validate_iso_date(raw: str, label: str) -> date:
     return parsed
 
 
+def _require_bool(val: Any, label: str) -> bool:  # noqa: ANN401
+    if not isinstance(val, bool):
+        raise SpecificationError(f"{label} must be a boolean, got {val!r}")
+    return val
+
+
+def _require_float(val: Any, label: str) -> float:  # noqa: ANN401
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise SpecificationError(f"{label} must be a number, got {val!r}")
+    return float(val)
+
+
 SitePresetName = Literal["gp", "claims", "ehr", "linked"]
 ObservationMode = Literal["registration", "enrollment", "open_world_encounter", "linked_registry"]
 
@@ -48,6 +60,9 @@ class EtlQuirks:
     day0_outcome_leakage_prob: float = 0.0
 
     def __post_init__(self) -> None:
+        _require_bool(self.drop_unit_concept_id, "EtlQuirks.drop_unit_concept_id")
+        _require_bool(self.drop_reference_ranges, "EtlQuirks.drop_reference_ranges")
+        _require_bool(self.drop_death_table, "EtlQuirks.drop_death_table")
         if self.truncate_lookback_days is not None:
             if (
                 isinstance(self.truncate_lookback_days, bool)
@@ -72,11 +87,19 @@ class EtlQuirks:
     def from_spec_dict(cls, data: dict[str, Any]) -> EtlQuirks:
         """Reconstruct a validated ``EtlQuirks`` from a spec or config dictionary."""
         return cls(
-            drop_unit_concept_id=bool(data.get("drop_unit_concept_id", False)),
-            drop_reference_ranges=bool(data.get("drop_reference_ranges", False)),
-            drop_death_table=bool(data.get("drop_death_table", False)),
+            drop_unit_concept_id=_require_bool(
+                data.get("drop_unit_concept_id", False), "site.quirks.drop_unit_concept_id"
+            ),
+            drop_reference_ranges=_require_bool(
+                data.get("drop_reference_ranges", False), "site.quirks.drop_reference_ranges"
+            ),
+            drop_death_table=_require_bool(
+                data.get("drop_death_table", False), "site.quirks.drop_death_table"
+            ),
             truncate_lookback_days=data.get("truncate_lookback_days"),
-            day0_outcome_leakage_prob=float(data.get("day0_outcome_leakage_prob", 0.0)),
+            day0_outcome_leakage_prob=_require_float(
+                data.get("day0_outcome_leakage_prob", 0.0), "site.quirks.day0_outcome_leakage_prob"
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -115,20 +138,21 @@ class MisclassificationProfile:
     ascertainment_scale: float = 1.0
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "MisclassificationProfile.enabled")
         if (
             not math.isfinite(self.rule_out_fp_per_visit_prob)
-            or not 0.0 <= self.rule_out_fp_per_visit_prob <= 1.0
+            or not 0.0 <= self.rule_out_fp_per_visit_prob <= 0.5
         ):
             raise SpecificationError(
-                f"rule_out_fp_per_visit_prob must be finite and in [0, 1], "
+                f"rule_out_fp_per_visit_prob must be finite and in [0, 0.5], "
                 f"got {self.rule_out_fp_per_visit_prob}"
             )
         if (
             not math.isfinite(self.reverse_miscode_prob)
-            or not 0.0 <= self.reverse_miscode_prob <= 1.0
+            or not 0.0 <= self.reverse_miscode_prob <= 0.5
         ):
             raise SpecificationError(
-                f"reverse_miscode_prob must be finite and in [0, 1], "
+                f"reverse_miscode_prob must be finite and in [0, 0.5], "
                 f"got {self.reverse_miscode_prob}"
             )
         if (
@@ -171,10 +195,19 @@ class MisclassificationProfile:
     def from_spec_dict(cls, data: dict[str, Any]) -> MisclassificationProfile:
         """Reconstruct a validated ``MisclassificationProfile`` from a spec or config dict."""
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            rule_out_fp_per_visit_prob=float(data.get("rule_out_fp_per_visit_prob", 0.0)),
-            reverse_miscode_prob=float(data.get("reverse_miscode_prob", 0.0)),
-            ascertainment_scale=float(data.get("ascertainment_scale", 1.0)),
+            enabled=_require_bool(data.get("enabled", False), "site.misclassification.enabled"),
+            rule_out_fp_per_visit_prob=_require_float(
+                data.get("rule_out_fp_per_visit_prob", 0.0),
+                "site.misclassification.rule_out_fp_per_visit_prob",
+            ),
+            reverse_miscode_prob=_require_float(
+                data.get("reverse_miscode_prob", 0.0),
+                "site.misclassification.reverse_miscode_prob",
+            ),
+            ascertainment_scale=_require_float(
+                data.get("ascertainment_scale", 1.0),
+                "site.misclassification.ascertainment_scale",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -256,6 +289,10 @@ class InpatientConfig:
     readmission_30d_rate_multiplier: float = 1.0
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "InpatientConfig.enabled")
+        _require_bool(self.inpatient_mar_enabled, "InpatientConfig.inpatient_mar_enabled")
+        _require_bool(self.daily_ip_labs_enabled, "InpatientConfig.daily_ip_labs_enabled")
+        _require_bool(self.readmission_30d_enabled, "InpatientConfig.readmission_30d_enabled")
         if (
             not math.isfinite(self.readmission_30d_rate_multiplier)
             or not 0.0 <= self.readmission_30d_rate_multiplier <= 5.0
@@ -285,11 +322,20 @@ class InpatientConfig:
     def from_spec_dict(cls, data: dict[str, Any]) -> InpatientConfig:
         """Reconstruct a validated ``InpatientConfig`` from a dictionary."""
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            inpatient_mar_enabled=bool(data.get("inpatient_mar_enabled", True)),
-            daily_ip_labs_enabled=bool(data.get("daily_ip_labs_enabled", True)),
-            readmission_30d_enabled=bool(data.get("readmission_30d_enabled", True)),
-            readmission_30d_rate_multiplier=float(data.get("readmission_30d_rate_multiplier", 1.0)),
+            enabled=_require_bool(data.get("enabled", False), "site.inpatient.enabled"),
+            inpatient_mar_enabled=_require_bool(
+                data.get("inpatient_mar_enabled", True), "site.inpatient.inpatient_mar_enabled"
+            ),
+            daily_ip_labs_enabled=_require_bool(
+                data.get("daily_ip_labs_enabled", True), "site.inpatient.daily_ip_labs_enabled"
+            ),
+            readmission_30d_enabled=_require_bool(
+                data.get("readmission_30d_enabled", True), "site.inpatient.readmission_30d_enabled"
+            ),
+            readmission_30d_rate_multiplier=_require_float(
+                data.get("readmission_30d_rate_multiplier", 1.0),
+                "site.inpatient.readmission_30d_rate_multiplier",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -410,6 +456,12 @@ class SiteProfile:
             raise SpecificationError(
                 f"coding_granularity must be finite and in [0, 2], got {self.coding_granularity}"
             )
+        for sh in self.calendar_shocks:
+            if not isinstance(sh, SiteCalendarShock):
+                raise SpecificationError(
+                    f"SiteProfile.calendar_shocks elements must be SiteCalendarShock, "
+                    f"got {type(sh).__name__}"
+                )
 
     @classmethod
     def preset(
@@ -514,6 +566,12 @@ class SiteProfile:
 
     def with_calendar_shocks(self, *shocks: SiteCalendarShock) -> SiteProfile:
         """Return a copy of this site profile with updated Layer-2 calendar shocks."""
+        for sh in shocks:
+            if not isinstance(sh, SiteCalendarShock):
+                raise SpecificationError(
+                    f"SiteProfile.with_calendar_shocks expects SiteCalendarShock instances, "
+                    f"got {type(sh).__name__}"
+                )
         return replace(self, calendar_shocks=tuple(shocks))
 
     def to_spec_dict(self) -> dict[str, Any]:

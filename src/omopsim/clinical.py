@@ -25,6 +25,24 @@ def _validate_iso_date(raw: str, label: str) -> date:
     return parsed
 
 
+def _require_bool(val: Any, label: str) -> bool:  # noqa: ANN401
+    if not isinstance(val, bool):
+        raise SpecificationError(f"{label} must be a boolean, got {val!r}")
+    return val
+
+
+def _require_int(val: Any, label: str) -> int:  # noqa: ANN401
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise SpecificationError(f"{label} must be an integer, got {val!r}")
+    return val
+
+
+def _require_float(val: Any, label: str) -> float:  # noqa: ANN401
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise SpecificationError(f"{label} must be a number, got {val!r}")
+    return float(val)
+
+
 KNOWN_PATHWAYS: frozenset[str] = frozenset(
     {
         "cardiometabolic_renal",
@@ -193,6 +211,7 @@ class DrugUtilizationConfig:
     gap_noise_scale: float = 1.0
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "DrugUtilizationConfig.enabled")
         for lbl, val in (
             ("acei_to_arb_switch_prob", self.acei_to_arb_switch_prob),
             ("warfarin_to_doac_switch_prob", self.warfarin_to_doac_switch_prob),
@@ -232,13 +251,31 @@ class DrugUtilizationConfig:
     def from_spec_dict(cls, data: dict[str, Any]) -> DrugUtilizationConfig:
         """Reconstruct a validated ``DrugUtilizationConfig`` from a dictionary."""
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            acei_to_arb_switch_prob=float(data.get("acei_to_arb_switch_prob", 0.0)),
-            warfarin_to_doac_switch_prob=float(data.get("warfarin_to_doac_switch_prob", 0.0)),
-            metformin_titration_prob=float(data.get("metformin_titration_prob", 0.0)),
-            statin_titration_prob=float(data.get("statin_titration_prob", 0.0)),
-            stockpiling_prob=float(data.get("stockpiling_prob", 0.0)),
-            gap_noise_scale=float(data.get("gap_noise_scale", 1.0)),
+            enabled=_require_bool(data.get("enabled", False), "drug_utilization.enabled"),
+            acei_to_arb_switch_prob=_require_float(
+                data.get("acei_to_arb_switch_prob", 0.0),
+                "drug_utilization.acei_to_arb_switch_prob",
+            ),
+            warfarin_to_doac_switch_prob=_require_float(
+                data.get("warfarin_to_doac_switch_prob", 0.0),
+                "drug_utilization.warfarin_to_doac_switch_prob",
+            ),
+            metformin_titration_prob=_require_float(
+                data.get("metformin_titration_prob", 0.0),
+                "drug_utilization.metformin_titration_prob",
+            ),
+            statin_titration_prob=_require_float(
+                data.get("statin_titration_prob", 0.0),
+                "drug_utilization.statin_titration_prob",
+            ),
+            stockpiling_prob=_require_float(
+                data.get("stockpiling_prob", 0.0),
+                "drug_utilization.stockpiling_prob",
+            ),
+            gap_noise_scale=_require_float(
+                data.get("gap_noise_scale", 1.0),
+                "drug_utilization.gap_noise_scale",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -280,6 +317,7 @@ class SccsScenarioConfig:
     outcome_concept_id: int = DEFAULT_SCCS_OUTCOME_CONCEPT
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "SccsScenarioConfig.enabled")
         if not math.isfinite(self.true_irr) or not 0.05 <= self.true_irr <= 50.0:
             raise SpecificationError(
                 f"true_irr must be finite and in [0.05, 50], got {self.true_irr}"
@@ -336,6 +374,14 @@ class SccsScenarioConfig:
         ):
             if not math.isfinite(amp) or not -2.5 <= amp <= 2.5:
                 raise SpecificationError(f"{lbl} must be finite and in [-2.5, 2.5], got {amp}")
+        if (
+            not math.isfinite(self.seasonality_peak_day)
+            or not 0.0 <= self.seasonality_peak_day <= 366.0
+        ):
+            raise SpecificationError(
+                f"seasonality_peak_day must be finite and in [0, 366], "
+                f"got {self.seasonality_peak_day}"
+            )
         if (
             isinstance(self.event_exposure_deferral_days, bool)
             or not 0 <= self.event_exposure_deferral_days <= 180
@@ -424,30 +470,65 @@ class SccsScenarioConfig:
     def from_spec_dict(cls, data: dict[str, Any]) -> SccsScenarioConfig:
         """Reconstruct a validated ``SccsScenarioConfig`` from a dictionary."""
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            true_irr=float(data.get("true_irr", 1.0)),
-            exposure_annual_rate=float(data.get("exposure_annual_rate", 0.30)),
-            baseline_outcome_annual_rate=float(data.get("baseline_outcome_annual_rate", 0.0025)),
-            exposure_duration_days=int(data.get("exposure_duration_days", 14)),
-            exposure_min_gap_days=int(data.get("exposure_min_gap_days", 30)),
-            risk_window_start_days=int(data.get("risk_window_start_days", 1)),
-            risk_window_end_days=int(data.get("risk_window_end_days", 28)),
-            refractory_days=int(data.get("refractory_days", 7)),
-            seasonality_amp_exposure=float(data.get("seasonality_amp_exposure", 0.0)),
-            seasonality_amp_outcome=float(data.get("seasonality_amp_outcome", 0.0)),
-            seasonality_peak_day=float(data.get("seasonality_peak_day", 15.0)),
-            event_exposure_deferral_days=int(data.get("event_exposure_deferral_days", 0)),
-            event_exposure_deferral_rr=float(data.get("event_exposure_deferral_rr", 1.0)),
-            post_event_contraindication_rr=float(data.get("post_event_contraindication_rr", 1.0)),
-            post_event_mortality_log_hr=float(data.get("post_event_mortality_log_hr", 0.0)),
-            post_event_mortality_days=int(data.get("post_event_mortality_days", 30)),
-            exposure_drug_concept_id=int(
-                data.get("exposure_drug_concept_id", DEFAULT_SCCS_EXPOSURE_DRUG)
+            enabled=_require_bool(data.get("enabled", False), "sccs.enabled"),
+            true_irr=_require_float(data.get("true_irr", 1.0), "sccs.true_irr"),
+            exposure_annual_rate=_require_float(
+                data.get("exposure_annual_rate", 0.30), "sccs.exposure_annual_rate"
             ),
-            exposure_ingredient_concept_id=int(
-                data.get("exposure_ingredient_concept_id", DEFAULT_SCCS_EXPOSURE_INGREDIENT)
+            baseline_outcome_annual_rate=_require_float(
+                data.get("baseline_outcome_annual_rate", 0.0025),
+                "sccs.baseline_outcome_annual_rate",
             ),
-            outcome_concept_id=int(data.get("outcome_concept_id", DEFAULT_SCCS_OUTCOME_CONCEPT)),
+            exposure_duration_days=_require_int(
+                data.get("exposure_duration_days", 14), "sccs.exposure_duration_days"
+            ),
+            exposure_min_gap_days=_require_int(
+                data.get("exposure_min_gap_days", 30), "sccs.exposure_min_gap_days"
+            ),
+            risk_window_start_days=_require_int(
+                data.get("risk_window_start_days", 1), "sccs.risk_window_start_days"
+            ),
+            risk_window_end_days=_require_int(
+                data.get("risk_window_end_days", 28), "sccs.risk_window_end_days"
+            ),
+            refractory_days=_require_int(data.get("refractory_days", 7), "sccs.refractory_days"),
+            seasonality_amp_exposure=_require_float(
+                data.get("seasonality_amp_exposure", 0.0), "sccs.seasonality_amp_exposure"
+            ),
+            seasonality_amp_outcome=_require_float(
+                data.get("seasonality_amp_outcome", 0.0), "sccs.seasonality_amp_outcome"
+            ),
+            seasonality_peak_day=_require_float(
+                data.get("seasonality_peak_day", 15.0), "sccs.seasonality_peak_day"
+            ),
+            event_exposure_deferral_days=_require_int(
+                data.get("event_exposure_deferral_days", 0), "sccs.event_exposure_deferral_days"
+            ),
+            event_exposure_deferral_rr=_require_float(
+                data.get("event_exposure_deferral_rr", 1.0), "sccs.event_exposure_deferral_rr"
+            ),
+            post_event_contraindication_rr=_require_float(
+                data.get("post_event_contraindication_rr", 1.0),
+                "sccs.post_event_contraindication_rr",
+            ),
+            post_event_mortality_log_hr=_require_float(
+                data.get("post_event_mortality_log_hr", 0.0), "sccs.post_event_mortality_log_hr"
+            ),
+            post_event_mortality_days=_require_int(
+                data.get("post_event_mortality_days", 30), "sccs.post_event_mortality_days"
+            ),
+            exposure_drug_concept_id=_require_int(
+                data.get("exposure_drug_concept_id", DEFAULT_SCCS_EXPOSURE_DRUG),
+                "sccs.exposure_drug_concept_id",
+            ),
+            exposure_ingredient_concept_id=_require_int(
+                data.get("exposure_ingredient_concept_id", DEFAULT_SCCS_EXPOSURE_INGREDIENT),
+                "sccs.exposure_ingredient_concept_id",
+            ),
+            outcome_concept_id=_require_int(
+                data.get("outcome_concept_id", DEFAULT_SCCS_OUTCOME_CONCEPT),
+                "sccs.outcome_concept_id",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -491,6 +572,7 @@ class NonlinearHazardConfig:
     interaction_coef: float = 0.08
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "NonlinearHazardConfig.enabled")
         for lbl, val, lo, hi in (
             ("hba1c_hinge_coef", self.hba1c_hinge_coef, 0.0, 2.0),
             ("sbp_hinge_coef", self.sbp_hinge_coef, 0.0, 2.0),
@@ -516,11 +598,19 @@ class NonlinearHazardConfig:
     def from_spec_dict(cls, data: dict[str, Any]) -> NonlinearHazardConfig:
         """Reconstruct a validated ``NonlinearHazardConfig`` from a dictionary."""
         return cls(
-            enabled=bool(data.get("enabled", False)),
-            hba1c_hinge_coef=float(data.get("hba1c_hinge_coef", 0.28)),
-            sbp_hinge_coef=float(data.get("sbp_hinge_coef", 0.14)),
-            egfr_hinge_coef=float(data.get("egfr_hinge_coef", 0.25)),
-            interaction_coef=float(data.get("interaction_coef", 0.08)),
+            enabled=_require_bool(data.get("enabled", False), "nonlinear_hazards.enabled"),
+            hba1c_hinge_coef=_require_float(
+                data.get("hba1c_hinge_coef", 0.28), "nonlinear_hazards.hba1c_hinge_coef"
+            ),
+            sbp_hinge_coef=_require_float(
+                data.get("sbp_hinge_coef", 0.14), "nonlinear_hazards.sbp_hinge_coef"
+            ),
+            egfr_hinge_coef=_require_float(
+                data.get("egfr_hinge_coef", 0.25), "nonlinear_hazards.egfr_hinge_coef"
+            ),
+            interaction_coef=_require_float(
+                data.get("interaction_coef", 0.08), "nonlinear_hazards.interaction_coef"
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -549,6 +639,7 @@ class CausalScenarioConfig:
     hte_ulcer_shift: float = 0.0
 
     def __post_init__(self) -> None:
+        _require_bool(self.enabled, "CausalScenarioConfig.enabled")
         if self.pathway not in {"oa_nsaid_gibleed", "afib_stroke"}:
             raise SpecificationError(
                 f"CausalScenarioConfig.pathway must be 'oa_nsaid_gibleed' or 'afib_stroke', "
@@ -586,15 +677,33 @@ class CausalScenarioConfig:
         raw_early = data.get("early_log_hr")
         raw_late = data.get("late_log_hr")
         return cls(
-            enabled=bool(data.get("enabled", False)),
+            enabled=_require_bool(data.get("enabled", False), "causal_scenario.enabled"),
             pathway=str(data.get("pathway", "oa_nsaid_gibleed")),
-            early_log_hr=None if raw_early is None else float(raw_early),
-            late_log_hr=None if raw_late is None else float(raw_late),
-            changepoint_days=int(data.get("changepoint_days", 90)),
-            hte_age_slope=float(data.get("hte_age_slope", 0.0)),
-            hte_female_shift=float(data.get("hte_female_shift", 0.0)),
-            hte_u1_slope=float(data.get("hte_u1_slope", 0.0)),
-            hte_ulcer_shift=float(data.get("hte_ulcer_shift", 0.0)),
+            early_log_hr=(
+                None
+                if raw_early is None
+                else _require_float(raw_early, "causal_scenario.early_log_hr")
+            ),
+            late_log_hr=(
+                None
+                if raw_late is None
+                else _require_float(raw_late, "causal_scenario.late_log_hr")
+            ),
+            changepoint_days=_require_int(
+                data.get("changepoint_days", 90), "causal_scenario.changepoint_days"
+            ),
+            hte_age_slope=_require_float(
+                data.get("hte_age_slope", 0.0), "causal_scenario.hte_age_slope"
+            ),
+            hte_female_shift=_require_float(
+                data.get("hte_female_shift", 0.0), "causal_scenario.hte_female_shift"
+            ),
+            hte_u1_slope=_require_float(
+                data.get("hte_u1_slope", 0.0), "causal_scenario.hte_u1_slope"
+            ),
+            hte_ulcer_shift=_require_float(
+                data.get("hte_ulcer_shift", 0.0), "causal_scenario.hte_ulcer_shift"
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -716,9 +825,9 @@ class CustomTcoPathway:
         true_hr: float,
         target_drug_concept_id: int = 1_551_170,
         target_ingredient_concept_id: int = 1_551_099,
-        comparator_drug_concept_id: int = 19_073_187,
-        comparator_ingredient_concept_id: int = 1_713_332,
-        outcome_concept_id: int = 4_245_975,
+        comparator_drug_concept_id: int = 40_222_834,
+        comparator_ingredient_concept_id: int = 701_322,
+        outcome_concept_id: int = 374_022,
         initiation_annual_rate: float = 0.18,
         baseline_outcome_annual_rate: float = 0.03,
         treatment_stop_annual_rate: float = 0.35,
@@ -746,27 +855,70 @@ class CustomTcoPathway:
         raw_late = data.get("late_log_hr")
         return cls(
             name=str(data["name"]),
-            target_drug_concept_id=int(data["target_drug_concept_id"]),
-            target_ingredient_concept_id=int(data["target_ingredient_concept_id"]),
-            comparator_drug_concept_id=int(data["comparator_drug_concept_id"]),
-            comparator_ingredient_concept_id=int(data["comparator_ingredient_concept_id"]),
-            outcome_concept_id=int(data["outcome_concept_id"]),
-            initiation_annual_rate=float(data.get("initiation_annual_rate", 0.12)),
-            propensity_intercept=float(data.get("propensity_intercept", 0.0)),
-            propensity_age_coef=float(data.get("propensity_age_coef", 0.0)),
-            propensity_u1_coef=float(data.get("propensity_u1_coef", 0.0)),
-            propensity_u_unobs_coef=float(data.get("propensity_u_unobs_coef", 0.0)),
-            baseline_outcome_annual_rate=float(data.get("baseline_outcome_annual_rate", 0.02)),
-            outcome_age_coef=float(data.get("outcome_age_coef", 0.0)),
-            outcome_u1_coef=float(data.get("outcome_u1_coef", 0.0)),
-            outcome_u_unobs_coef=float(data.get("outcome_u_unobs_coef", 0.0)),
-            true_log_hr=float(data.get("true_log_hr", 0.0)),
-            early_log_hr=None if raw_early is None else float(raw_early),
-            late_log_hr=None if raw_late is None else float(raw_late),
-            changepoint_days=int(data.get("changepoint_days", 90)),
-            hte_age_slope=float(data.get("hte_age_slope", 0.0)),
-            hte_female_shift=float(data.get("hte_female_shift", 0.0)),
-            treatment_stop_annual_rate=float(data.get("treatment_stop_annual_rate", 0.50)),
+            target_drug_concept_id=_require_int(
+                data["target_drug_concept_id"], "custom_tco.target_drug_concept_id"
+            ),
+            target_ingredient_concept_id=_require_int(
+                data["target_ingredient_concept_id"], "custom_tco.target_ingredient_concept_id"
+            ),
+            comparator_drug_concept_id=_require_int(
+                data["comparator_drug_concept_id"], "custom_tco.comparator_drug_concept_id"
+            ),
+            comparator_ingredient_concept_id=_require_int(
+                data["comparator_ingredient_concept_id"],
+                "custom_tco.comparator_ingredient_concept_id",
+            ),
+            outcome_concept_id=_require_int(
+                data["outcome_concept_id"], "custom_tco.outcome_concept_id"
+            ),
+            initiation_annual_rate=_require_float(
+                data.get("initiation_annual_rate", 0.12), "custom_tco.initiation_annual_rate"
+            ),
+            propensity_intercept=_require_float(
+                data.get("propensity_intercept", 0.0), "custom_tco.propensity_intercept"
+            ),
+            propensity_age_coef=_require_float(
+                data.get("propensity_age_coef", 0.0), "custom_tco.propensity_age_coef"
+            ),
+            propensity_u1_coef=_require_float(
+                data.get("propensity_u1_coef", 0.0), "custom_tco.propensity_u1_coef"
+            ),
+            propensity_u_unobs_coef=_require_float(
+                data.get("propensity_u_unobs_coef", 0.0), "custom_tco.propensity_u_unobs_coef"
+            ),
+            baseline_outcome_annual_rate=_require_float(
+                data.get("baseline_outcome_annual_rate", 0.02),
+                "custom_tco.baseline_outcome_annual_rate",
+            ),
+            outcome_age_coef=_require_float(
+                data.get("outcome_age_coef", 0.0), "custom_tco.outcome_age_coef"
+            ),
+            outcome_u1_coef=_require_float(
+                data.get("outcome_u1_coef", 0.0), "custom_tco.outcome_u1_coef"
+            ),
+            outcome_u_unobs_coef=_require_float(
+                data.get("outcome_u_unobs_coef", 0.0), "custom_tco.outcome_u_unobs_coef"
+            ),
+            true_log_hr=_require_float(data.get("true_log_hr", 0.0), "custom_tco.true_log_hr"),
+            early_log_hr=(
+                None if raw_early is None else _require_float(raw_early, "custom_tco.early_log_hr")
+            ),
+            late_log_hr=(
+                None if raw_late is None else _require_float(raw_late, "custom_tco.late_log_hr")
+            ),
+            changepoint_days=_require_int(
+                data.get("changepoint_days", 90), "custom_tco.changepoint_days"
+            ),
+            hte_age_slope=_require_float(
+                data.get("hte_age_slope", 0.0), "custom_tco.hte_age_slope"
+            ),
+            hte_female_shift=_require_float(
+                data.get("hte_female_shift", 0.0), "custom_tco.hte_female_shift"
+            ),
+            treatment_stop_annual_rate=_require_float(
+                data.get("treatment_stop_annual_rate", 0.50),
+                "custom_tco.treatment_stop_annual_rate",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -897,14 +1049,19 @@ class ClinicalModel:
                 f"baseline_hazard_multiplier must be finite and in (0, 100], "
                 f"got {self.baseline_hazard_multiplier}"
             )
-        if (
-            not math.isfinite(self.chronic_recognition_lag_days)
-            or not 0.0 <= self.chronic_recognition_lag_days <= 730.0
+        if not math.isfinite(self.chronic_recognition_lag_days) or not (
+            0.0 <= self.chronic_recognition_lag_days <= 730.0
         ):
             raise SpecificationError(
                 f"chronic_recognition_lag_days must be finite and in [0, 730], "
                 f"got {self.chronic_recognition_lag_days}"
             )
+        for sh in self.calendar_shocks:
+            if not isinstance(sh, ClinicalCalendarShock):
+                raise SpecificationError(
+                    f"ClinicalModel.calendar_shocks elements must be ClinicalCalendarShock, "
+                    f"got {type(sh).__name__}"
+                )
         seen: set[str] = set()
         for ov in self.overrides:
             if ov.pathway in seen:
@@ -976,7 +1133,9 @@ class ClinicalModel:
                 raise SpecificationError(
                     "clinical.negative_control_concepts must be a list of ints"
                 )
-            nc_cids = tuple(int(x) for x in raw_nc_cids)
+            nc_cids = tuple(
+                _require_int(x, "clinical.negative_control_concepts[]") for x in raw_nc_cids
+            )
         raw_dus = data.get("drug_utilization") or {}
         if not isinstance(raw_dus, dict):
             raise SpecificationError("clinical.drug_utilization must be a mapping")

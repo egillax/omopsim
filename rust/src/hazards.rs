@@ -589,6 +589,22 @@ pub fn pathway_has_non_ph_or_hte(spec: &SimulationSpec, pathway: &str) -> bool {
     non_ph || hte
 }
 
+/// Constant structural log-HR on `pathway` when `!pathway_has_non_ph_or_hte(spec, pathway)`.
+///
+/// Accounts for constant-PH `CausalScenarioSpec` overrides where `early_log_hr == late_log_hr`
+/// with zero HTE modifiers.
+#[inline]
+pub fn constant_causal_log_hr(spec: &SimulationSpec, pathway: &str, base_log_hr: f64) -> f64 {
+    let cs = &spec.clinical.causal_scenario;
+    if !cs.enabled || cs.pathway != pathway {
+        return base_log_hr;
+    }
+    cs.early_log_hr
+        .or(cs.late_log_hr)
+        .unwrap_or(base_log_hr)
+        .clamp(-15.0, 15.0)
+}
+
 /// Effective treatment log-HR on `pathway` incorporating optional Non-PH & HTE modifiers.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -628,6 +644,15 @@ pub fn custom_tco_has_non_ph_or_hte(tco: &CustomTcoSpec) -> bool {
         (None, None) => false,
     };
     non_ph || tco.hte_age_slope.abs() > 1e-12 || tco.hte_female_shift.abs() > 1e-12
+}
+
+/// Constant structural log-HR for a `CustomTcoSpec` when `!custom_tco_has_non_ph_or_hte(tco)`.
+#[inline]
+pub fn constant_custom_tco_log_hr(tco: &CustomTcoSpec) -> f64 {
+    tco.early_log_hr
+        .or(tco.late_log_hr)
+        .unwrap_or(tco.true_log_hr)
+        .clamp(-10.0, 10.0)
 }
 
 /// Effective treatment log-HR for a declarative `CustomTcoSpec` (target vs comparator).

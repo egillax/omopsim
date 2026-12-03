@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from numpy.typing import NDArray
 
 from omopsim._errors import SpecificationError
 
@@ -55,6 +56,40 @@ _OUTCOME_TO_PATHWAY: dict[str, str] = {
     "stroke": "afib_stroke",
     "ami": "cardiometabolic_renal",
 }
+_PATHWAY_DEFAULT_CONTRAST: dict[str, tuple[str, str]] = {
+    "oa_nsaid_gibleed": ("celecoxib", "non_selective_nsaid"),
+    "afib_stroke": ("warfarin", "no_anticoag"),
+}
+_TREATMENT_EXPLICIT_CANON: dict[str, tuple[str, str]] = {
+    "no_nsaid": ("nsaid", "no_nsaid"),
+    "non_selective_nsaid": ("nsaid", "non_selective_nsaid"),
+    "nsaid": ("nsaid", "non_selective_nsaid"),
+    "diclofenac": ("nsaid", "non_selective_nsaid"),
+    "naproxen": ("nsaid", "non_selective_nsaid"),
+    "ibuprofen": ("nsaid", "non_selective_nsaid"),
+    "celecoxib": ("nsaid", "celecoxib"),
+    "1118084": ("nsaid", "celecoxib"),
+    "no_anticoag": ("anticoag", "no_anticoag"),
+    "warfarin": ("anticoag", "warfarin"),
+    "1310149": ("anticoag", "warfarin"),
+    "doac": ("anticoag", "doac"),
+    "apixaban": ("anticoag", "doac"),
+    "rivaroxaban": ("anticoag", "doac"),
+    "43013024": ("anticoag", "doac"),
+    "40241331": ("anticoag", "doac"),
+    "no_ppi": ("ppi", "no_ppi"),
+    "omeprazole": ("ppi", "omeprazole"),
+    "ppi": ("ppi", "omeprazole"),
+    "923645": ("ppi", "omeprazole"),
+}
+_UNEXPOSED_ALIASES: frozenset[str] = frozenset({"none", "unexposed"})
+_CLASS_TO_UNEXPOSED: dict[str, str] = {
+    "nsaid": "no_nsaid",
+    "anticoag": "no_anticoag",
+    "ppi": "no_ppi",
+}
+_GI_BLEED_NONSELECTIVE_LOG_HR: float = 0.75
+_AFIB_DOAC_VS_WARFARIN_LOG_HR: float = -0.10
 
 __all__ = [
     "EffectScale",
@@ -154,6 +189,63 @@ def _oracle_person_count(handle: OracleHandle) -> int:
     return int(pq.read_metadata(person_path).num_rows)
 
 
+def _alive_at_index_mask(handle: OracleHandle, norm_cohort: pa.Table) -> NDArray[np.bool_]:
+    """Return boolean mask of cohort rows strictly alive at ``cohort_start_date``."""
+    person_path = handle.path / "oracle_person.parquet"
+    if not person_path.is_file():
+        raise FileNotFoundError(f"oracle_person.parquet not found in {handle.path}")
+    p_tbl = pq.read_table(person_path, columns=["person_id", "true_death_date"])
+    pids_p = p_tbl["person_id"].to_pylist()
+    deaths_p = p_tbl["true_death_date"].cast(pa.int32()).to_pylist()
+    death_by_pid: dict[int, int] = {
+        int(pid): int(dday)
+        for pid, dday in zip(pids_p, deaths_p, strict=True)
+        if pid is not None and dday is not None
+    }
+    if not death_by_pid:
+        return np.ones(norm_cohort.num_rows, dtype=np.bool_)
+    c_pids = norm_cohort["person_id"].to_pylist()
+    c_days = norm_cohort["cohort_start_date"].cast(pa.int32()).to_pylist()
+    alive = np.empty(len(c_pids), dtype=np.bool_)
+    for idx, (pid, cday) in enumerate(zip(c_pids, c_days, strict=True)):
+        assert pid is not None and cday is not None
+        dday = death_by_pid.get(int(pid))
+        alive[idx] = dday is None or dday > int(cday)
+    return alive
+
+
+def _canonicalize_treatment_pair(
+    target: str,
+    comparator: str,
+    canon_outcome: str,
+) -> tuple[str, str]:
+    """Canonicalize a ``(target, comparator)`` contrast matching Rust oracle aliases."""
+    low_t = target.strip().lower()
+    low_c = comparator.strip().lower()
+    exp_t = _TREATMENT_EXPLICIT_CANON.get(low_t)
+    exp_c = _TREATMENT_EXPLICIT_CANON.get(low_c)
+
+    def resolve_unexposed(peer: tuple[str, str] | None) -> str:
+        if peer is not None:
+            return _CLASS_TO_UNEXPOSED[peer[0]]
+        return "no_anticoag" if canon_outcome == "stroke" else "no_nsaid"
+
+    if low_t in _UNEXPOSED_ALIASES:
+        t_canon = resolve_unexposed(exp_c)
+    else:
+        t_canon = exp_t[1] if exp_t is not None else low_t
+
+    if low_c in _UNEXPOSED_ALIASES:
+        peer_for_c = exp_t
+        if peer_for_c is None and t_canon in _TREATMENT_EXPLICIT_CANON:
+            peer_for_c = _TREATMENT_EXPLICIT_CANON[t_canon]
+        c_canon = resolve_unexposed(peer_for_c)
+    else:
+        c_canon = exp_c[1] if exp_c is not None else low_c
+
+    return t_canon, c_canon
+
+
 def _resolve_site_oracle_dir(base_dir: Path) -> Path | None:
     """Resolve a site directory to a path accepted by ``OracleHandle.open``."""
     if (base_dir / "oracle" / "oracle_metadata.parquet").is_file():
@@ -192,9 +284,11 @@ def _extract_superpopulation(
     params: Mapping[str, Any] | None,
     outcome: str,
     scale: EffectScale,
+    target: str,
+    comparator: str,
 ) -> tuple[float | None, float | None]:
     """Extract matching ``(superpopulation_mu, superpopulation_tau2)`` if applicable."""
-    if not params:
+    if not params or scale != "log_hr":
         return None, None
 
     norm_out = outcome.strip().lower()
@@ -213,8 +307,9 @@ def _extract_superpopulation(
         return None, None
 
     raw_pathway = entry.get("pathway")
-    if raw_pathway is not None:
-        if outcome_pathway is None or str(raw_pathway).strip().lower() != outcome_pathway:
+    entry_pathway = None if raw_pathway is None else str(raw_pathway).strip().lower()
+    if entry_pathway is not None:
+        if outcome_pathway is None or entry_pathway != outcome_pathway:
             return None, None
 
     raw_outcome = entry.get("outcome")
@@ -248,7 +343,42 @@ def _extract_superpopulation(
             f"superpopulation_params['tau2'] must be finite and >= 0, got {tau2!r}"
         )
 
-    return mu, tau2
+    raw_target = entry.get("target")
+    raw_comp = entry.get("comparator")
+    if raw_target is not None and raw_comp is not None:
+        entry_t, entry_c = _canonicalize_treatment_pair(str(raw_target), str(raw_comp), canon_out)
+    else:
+        resolved_pw = entry_pathway or outcome_pathway
+        if resolved_pw is None or resolved_pw not in _PATHWAY_DEFAULT_CONTRAST:
+            return None, None
+        entry_t, entry_c = _PATHWAY_DEFAULT_CONTRAST[resolved_pw]
+
+    q_t, q_c = _canonicalize_treatment_pair(target, comparator, canon_out)
+    if (q_t, q_c) == (entry_t, entry_c):
+        return mu, tau2
+    if (q_t, q_c) == (entry_c, entry_t):
+        return (None if mu is None else -mu), tau2
+
+    if outcome_pathway == "afib_stroke" and (entry_t, entry_c) == ("warfarin", "no_anticoag"):
+        if (q_t, q_c) == ("doac", "no_anticoag"):
+            return (None if mu is None else mu + _AFIB_DOAC_VS_WARFARIN_LOG_HR), tau2
+        if (q_t, q_c) == ("no_anticoag", "doac"):
+            return (None if mu is None else -(mu + _AFIB_DOAC_VS_WARFARIN_LOG_HR)), tau2
+        if (q_t, q_c) == ("doac", "warfarin"):
+            return _AFIB_DOAC_VS_WARFARIN_LOG_HR, 0.0
+        if (q_t, q_c) == ("warfarin", "doac"):
+            return -_AFIB_DOAC_VS_WARFARIN_LOG_HR, 0.0
+
+    if outcome_pathway == "oa_nsaid_gibleed" and (entry_t, entry_c) == (
+        "celecoxib",
+        "non_selective_nsaid",
+    ):
+        if (q_t, q_c) == ("celecoxib", "no_nsaid"):
+            return (None if mu is None else _GI_BLEED_NONSELECTIVE_LOG_HR + mu), tau2
+        if (q_t, q_c) == ("no_nsaid", "celecoxib"):
+            return (None if mu is None else -(_GI_BLEED_NONSELECTIVE_LOG_HR + mu)), tau2
+
+    return None, None
 
 
 def _der_simonian_laird_tau2(effects: list[float], ses: list[float]) -> float | None:
@@ -569,8 +699,12 @@ class NetworkOracleHandle:
                     comparator,
                     horizon_days=horizon_f,
                 )
-                r1 = np.asarray(cf["risk_1"].to_numpy(), dtype=np.float64)
-                r0 = np.asarray(cf["risk_0"].to_numpy(), dtype=np.float64)
+                alive_mask = _alive_at_index_mask(handle, norm_cohort)
+                r1 = np.asarray(cf["risk_1"].to_numpy(), dtype=np.float64)[alive_mask]
+                r0 = np.asarray(cf["risk_0"].to_numpy(), dtype=np.float64)[alive_mask]
+                n_site = int(r1.size)
+                if n_site == 0:
+                    continue
                 r1_bar = float(np.mean(r1))
                 r0_bar = float(np.mean(r0))
 
@@ -587,12 +721,16 @@ class NetworkOracleHandle:
                     if is_death:
                         structural_log_hr = None
                     else:
-                        hr_val = handle.true_hr(outcome, target, comparator)
-                        structural_log_hr = (
-                            float(math.log(hr_val))
-                            if math.isfinite(hr_val) and hr_val > 0.0
-                            else None
-                        )
+                        try:
+                            hr_val = handle.true_hr(outcome, target, comparator)
+                        except SpecificationError:
+                            structural_log_hr = None
+                        else:
+                            structural_log_hr = (
+                                float(math.log(hr_val))
+                                if math.isfinite(hr_val) and hr_val > 0.0
+                                else None
+                            )
 
                     if scale == "risk_difference":
                         diff = r1 - r0
@@ -664,10 +802,10 @@ class NetworkOracleHandle:
         elif effective_weighting == "equal":
             raw_weights = [1.0 for _ in raw_records]
         else:  # inverse_variance
-            if all(rec[3] == 0.0 for rec in raw_records):
-                raw_weights = [float(rec[1]) for rec in raw_records]
+            if all(rec[1] >= 2 and math.isfinite(rec[3]) and rec[3] > 0.0 for rec in raw_records):
+                raw_weights = [1.0 / (rec[3] * rec[3]) for rec in raw_records]
             else:
-                raw_weights = [1.0 / max(rec[3] * rec[3], 1e-12) for rec in raw_records]
+                raw_weights = [float(rec[1]) for rec in raw_records]
 
         weight_sum = sum(raw_weights)
         if weight_sum <= 0.0 or not math.isfinite(weight_sum):
@@ -707,7 +845,13 @@ class NetworkOracleHandle:
             sample_var = None
 
         dl_tau2 = _der_simonian_laird_tau2(effects, ses)
-        sp_mu, sp_tau2 = _extract_superpopulation(self._superpopulation_params, outcome, scale)
+        sp_mu, sp_tau2 = _extract_superpopulation(
+            self._superpopulation_params,
+            outcome,
+            scale,
+            target,
+            comparator,
+        )
 
         return NetworkEffectReport(
             outcome=outcome,

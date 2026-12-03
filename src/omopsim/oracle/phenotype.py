@@ -16,6 +16,7 @@ complementary modes:
 
 from __future__ import annotations
 
+import json
 import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
@@ -187,11 +188,46 @@ class PhenotypeEvaluationReport:
         }
 
 
-def _canonical_condition_name(resolved: ResolvedCondition) -> str:
+def _load_nc_concepts(oracle_dir: Path) -> tuple[int, ...]:
+    """Load dynamic negative-control concept IDs from ``oracle_metadata.parquet`` if present."""
+    meta_path = oracle_dir / "oracle_metadata.parquet"
+    if meta_path.is_file():
+        schema_names = set(pq.read_schema(meta_path).names)
+        if "negative_control_concepts_json" in schema_names:
+            meta = pq.read_table(meta_path, columns=["negative_control_concepts_json"])
+            if meta.num_rows > 0:
+                raw = meta.column("negative_control_concepts_json").to_pylist()[0]
+                if isinstance(raw, str) and raw.strip():
+                    try:
+                        parsed = json.loads(raw)
+                    except Exception as exc:
+                        raise SpecificationError(
+                            f"Invalid negative_control_concepts_json in {oracle_dir}: {exc}"
+                        ) from exc
+                    if not isinstance(parsed, list):
+                        raise SpecificationError(
+                            f"negative_control_concepts_json in {oracle_dir} must be a JSON list"
+                        )
+                    return tuple(int(x) for x in parsed)
+    return tuple(NEGATIVE_CONTROL_IDS)
+
+
+def _canonical_condition_name(
+    resolved: ResolvedCondition,
+    nc_pool: Sequence[int] = NEGATIVE_CONTROL_IDS,
+) -> str:
     if resolved.is_death:
         return "death"
     assert resolved.concept_id is not None
-    return _CONCEPT_ID_TO_NAME.get(resolved.concept_id, resolved.label)
+    if resolved.label.startswith("negative_control:"):
+        return resolved.label
+    if resolved.concept_id in _CONCEPT_ID_TO_NAME:
+        return _CONCEPT_ID_TO_NAME[resolved.concept_id]
+    try:
+        nc_idx = nc_pool.index(resolved.concept_id)
+    except ValueError:
+        return resolved.label
+    return f"negative_control:{nc_idx}"
 
 
 def _validate_mode(mode: str) -> PhenotypeMode:
@@ -626,6 +662,7 @@ def _evaluate_person_mode(
     base_pop_cte: str,
     resolved: ResolvedCondition,
     d_sql: str | None,
+    cdm_death_sql: str | None,
     has_first_obs_col: bool,
     w_start: date,
     w_end: date,
@@ -637,19 +674,44 @@ def _evaluate_person_mode(
 ) -> tuple[PhenotypeMetrics, dict[str, PhenotypeMetrics]]:
     ws = w_start.isoformat()
     we = w_end.isoformat()
-    first_obs_expr = "first_observed_date" if has_first_obs_col else "CAST(NULL AS DATE)"
+    first_obs_expr = "d.first_observed_date" if has_first_obs_col else "CAST(NULL AS DATE)"
+    death_unobs_select = (
+        "CASE WHEN cd.person_id IS NULL THEN 1::TINYINT ELSE 0::TINYINT END"
+        if cdm_death_sql is not None
+        else "0::TINYINT"
+    )
+    death_obs_join = (
+        f"""
+        LEFT JOIN (
+            SELECT DISTINCT person_id
+            FROM read_parquet({cdm_death_sql})
+            WHERE death_date <= DATE '{we}'
+        ) cd ON cd.person_id = d.person_id
+        """
+        if cdm_death_sql is not None
+        else ""
+    )
 
     if mode == "person_prevalent":
+        denom_cte = f"""
+        denom AS (
+            SELECT person_id, sex, age_group, true_death_date
+            FROM base_pop
+            WHERE true_death_date IS NULL OR true_death_date >= DATE '{ws}'
+        )
+        """
         if resolved.is_death:
             true_cte = f"""
             true_case AS (
                 SELECT
-                    person_id,
-                    true_death_date AS first_true_date,
-                    0::TINYINT AS is_unobserved
-                FROM base_pop
-                WHERE true_death_date IS NOT NULL
-                  AND true_death_date <= DATE '{we}'
+                    d.person_id,
+                    d.true_death_date AS first_true_date,
+                    {death_unobs_select} AS is_unobserved
+                FROM denom d
+                {death_obs_join}
+                WHERE d.true_death_date IS NOT NULL
+                  AND d.true_death_date >= DATE '{ws}'
+                  AND d.true_death_date <= DATE '{we}'
             )
             """
         else:
@@ -658,19 +720,25 @@ def _evaluate_person_mode(
             true_cte = f"""
             true_case AS (
                 SELECT
-                    person_id,
-                    MIN(true_onset_date) AS first_true_date,
+                    d.person_id,
+                    MIN(d.true_onset_date) AS first_true_date,
                     CASE
-                        WHEN MAX(CASE WHEN {first_obs_expr} IS NOT NULL THEN 1 ELSE 0 END) = 0
+                        WHEN MAX(
+                            CASE
+                                WHEN {first_obs_expr} IS NOT NULL
+                                 AND {first_obs_expr} <= DATE '{we}'
+                                THEN 1 ELSE 0
+                            END
+                        ) = 0
                         THEN 1::TINYINT ELSE 0::TINYINT
                     END AS is_unobserved
-                FROM read_parquet({d_sql})
-                WHERE condition_concept_id = {cid}
-                  AND true_onset_date <= DATE '{we}'
-                GROUP BY person_id
+                FROM read_parquet({d_sql}) d
+                JOIN denom el ON el.person_id = d.person_id
+                WHERE d.condition_concept_id = {cid}
+                  AND d.true_onset_date <= DATE '{we}'
+                GROUP BY d.person_id
             )
             """
-        denom_cte = "denom AS (SELECT person_id, sex, age_group FROM base_pop)"
     else:
         # person_incident: alive at w_start and free of prior onset < w_start
         if resolved.is_death:
@@ -685,13 +753,14 @@ def _evaluate_person_mode(
             true_cte = f"""
             true_case AS (
                 SELECT
-                    person_id,
-                    true_death_date AS first_true_date,
-                    0::TINYINT AS is_unobserved
-                FROM denom
-                WHERE true_death_date IS NOT NULL
-                  AND true_death_date >= DATE '{ws}'
-                  AND true_death_date <= DATE '{we}'
+                    d.person_id,
+                    d.true_death_date AS first_true_date,
+                    {death_unobs_select} AS is_unobserved
+                FROM denom d
+                {death_obs_join}
+                WHERE d.true_death_date IS NOT NULL
+                  AND d.true_death_date >= DATE '{ws}'
+                  AND d.true_death_date <= DATE '{we}'
             )
             """
         else:
@@ -716,13 +785,13 @@ def _evaluate_person_mode(
             true_cte = f"""
             true_inc_raw AS (
                 SELECT
-                    person_id,
-                    true_onset_date,
+                    d.person_id,
+                    d.true_onset_date,
                     {first_obs_expr} AS first_obs_date
-                FROM read_parquet({d_sql})
-                WHERE condition_concept_id = {cid}
-                  AND true_onset_date >= DATE '{ws}'
-                  AND true_onset_date <= DATE '{we}'
+                FROM read_parquet({d_sql}) d
+                WHERE d.condition_concept_id = {cid}
+                  AND d.true_onset_date >= DATE '{ws}'
+                  AND d.true_onset_date <= DATE '{we}'
             ),
             true_inc_min AS (
                 SELECT person_id, MIN(true_onset_date) AS first_true_date
@@ -734,7 +803,13 @@ def _evaluate_person_mode(
                     m.person_id,
                     m.first_true_date,
                     CASE
-                        WHEN MAX(CASE WHEN r.first_obs_date IS NOT NULL THEN 1 ELSE 0 END) = 0
+                        WHEN MAX(
+                            CASE
+                                WHEN r.first_obs_date IS NOT NULL
+                                 AND r.first_obs_date <= DATE '{we}'
+                                THEN 1 ELSE 0
+                            END
+                        ) = 0
                         THEN 1::TINYINT ELSE 0::TINYINT
                     END AS is_unobserved
                 FROM true_inc_min m
@@ -850,6 +925,7 @@ def _evaluate_episode_mode(
     base_pop_cte: str,
     resolved: ResolvedCondition,
     d_sql: str | None,
+    cdm_death_sql: str | None,
     has_first_obs_col: bool,
     w_start: date,
     w_end: date,
@@ -864,18 +940,38 @@ def _evaluate_episode_mode(
     first_obs_expr = "d.first_observed_date" if has_first_obs_col else "CAST(NULL AS DATE)"
 
     if resolved.is_death:
-        true_sql = f"""
-        WITH {base_pop_cte}
-        SELECT
-            person_id,
-            DATE_DIFF('day', DATE '1970-01-01', true_death_date)::INTEGER AS event_day,
-            0::TINYINT AS is_unobserved
-        FROM base_pop
-        WHERE true_death_date IS NOT NULL
-          AND true_death_date >= DATE '{ws}'
-          AND true_death_date <= DATE '{we}'
-        ORDER BY person_id, event_day
-        """
+        if cdm_death_sql is not None:
+            true_sql = f"""
+            WITH {base_pop_cte},
+            cdm_deaths AS (
+                SELECT DISTINCT person_id
+                FROM read_parquet({cdm_death_sql})
+                WHERE death_date <= DATE '{we}'
+            )
+            SELECT
+                bp.person_id,
+                DATE_DIFF('day', DATE '1970-01-01', bp.true_death_date)::INTEGER AS event_day,
+                CASE WHEN cd.person_id IS NULL THEN 1::TINYINT ELSE 0::TINYINT END AS is_unobserved
+            FROM base_pop bp
+            LEFT JOIN cdm_deaths cd ON cd.person_id = bp.person_id
+            WHERE bp.true_death_date IS NOT NULL
+              AND bp.true_death_date >= DATE '{ws}'
+              AND bp.true_death_date <= DATE '{we}'
+            ORDER BY bp.person_id, event_day
+            """
+        else:
+            true_sql = f"""
+            WITH {base_pop_cte}
+            SELECT
+                person_id,
+                DATE_DIFF('day', DATE '1970-01-01', true_death_date)::INTEGER AS event_day,
+                0::TINYINT AS is_unobserved
+            FROM base_pop
+            WHERE true_death_date IS NOT NULL
+              AND true_death_date >= DATE '{ws}'
+              AND true_death_date <= DATE '{we}'
+            ORDER BY person_id, event_day
+            """
     else:
         assert d_sql is not None and resolved.concept_id is not None
         cid = resolved.concept_id
@@ -884,7 +980,10 @@ def _evaluate_episode_mode(
         SELECT
             d.person_id,
             DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)::INTEGER AS event_day,
-            CASE WHEN {first_obs_expr} IS NULL THEN 1::TINYINT ELSE 0::TINYINT END AS is_unobserved
+            CASE
+                WHEN {first_obs_expr} IS NULL OR {first_obs_expr} > DATE '{we}'
+                THEN 1::TINYINT ELSE 0::TINYINT
+            END AS is_unobserved
         FROM read_parquet({d_sql}) d
         JOIN base_pop p ON p.person_id = d.person_id
         WHERE d.condition_concept_id = {cid}
@@ -1018,6 +1117,7 @@ def evaluate_phenotype(
     stratify_by: Sequence[Stratum] = (),
     bootstrap_samples: int = 200,
     seed: int = 42,
+    nc_concepts: Sequence[int] | None = None,
 ) -> PhenotypeEvaluationReport:
     """Evaluate a phenotype cohort against exact Layer-1 biological oracle truth.
 
@@ -1027,7 +1127,7 @@ def evaluate_phenotype(
         cohort: Table or dict with ``(person_id | subject_id, cohort_start_date | index_date)``.
         true_condition: Standard OMOP integer ``condition_concept_id`` or canonical
             string alias (e.g., ``"ami"``, ``"stroke"``, ``"gi_bleed"``, ``"t2dm"``,
-            ``"afib"``, ``"pneumonia"``, ``"death"``, or ``"negative_control:<0..24>"``).
+            ``"afib"``, ``"pneumonia"``, ``"death"``, or ``"negative_control:<idx>"``).
         mode: Evaluation mode: ``"person_prevalent"``, ``"person_incident"``, or
             ``"episode"``.
         population: Optional denominator population as a PyArrow table
@@ -1044,6 +1144,9 @@ def evaluate_phenotype(
             person-clustered sensitivity/PPV/F1 CIs (episode mode). Set to ``0`` to
             omit bootstrap CIs.
         seed: Non-negative integer seed for ``numpy.random.default_rng``.
+        nc_concepts: Optional resolved negative-control concept ID catalogue. When
+            ``None``, automatically loads ``negative_control_concepts_json`` from
+            ``oracle_metadata.parquet`` (falling back to the 25 legacy IDs).
 
     Returns:
         A :class:`PhenotypeEvaluationReport` containing overall and stratified metrics.
@@ -1054,7 +1157,8 @@ def evaluate_phenotype(
     """
     from omopsim.oracle import _normalize_cohort_table
 
-    resolved = resolve_condition(true_condition)
+    nc_pool = _load_nc_concepts(oracle_dir) if nc_concepts is None else tuple(nc_concepts)
+    resolved = resolve_condition(true_condition, nc_concepts=nc_pool)
     valid_mode = _validate_mode(mode)
     w_start, w_end = _validate_calendar(calendar, spec_json)
     lo, hi = _validate_index_window(index_window_days)
@@ -1072,7 +1176,12 @@ def evaluate_phenotype(
 
     has_first_obs_col = False
     d_sql: str | None = None
-    if not resolved.is_death:
+    cdm_death_sql: str | None = None
+    if resolved.is_death:
+        cdm_death_path = oracle_dir.parent / "cdm" / "death.parquet"
+        if cdm_death_path.is_file():
+            cdm_death_sql = _sql_path(cdm_death_path)
+    else:
         d_sql = _sql_path(onset_path)
         has_first_obs_col = "first_observed_date" in set(pq.read_schema(onset_path).names)
 
@@ -1115,6 +1224,7 @@ def evaluate_phenotype(
                 base_pop_cte=base_pop_cte,
                 resolved=resolved,
                 d_sql=d_sql,
+                cdm_death_sql=cdm_death_sql,
                 has_first_obs_col=has_first_obs_col,
                 w_start=w_start,
                 w_end=w_end,
@@ -1131,6 +1241,7 @@ def evaluate_phenotype(
                 base_pop_cte=base_pop_cte,
                 resolved=resolved,
                 d_sql=d_sql,
+                cdm_death_sql=cdm_death_sql,
                 has_first_obs_col=has_first_obs_col,
                 w_start=w_start,
                 w_end=w_end,
@@ -1146,7 +1257,7 @@ def evaluate_phenotype(
     return PhenotypeEvaluationReport(
         mode=valid_mode,
         condition_concept_id=resolved.concept_id,
-        condition_name=_canonical_condition_name(resolved),
+        condition_name=_canonical_condition_name(resolved, nc_pool),
         overall=overall,
         by_stratum=by_stratum,
     )

@@ -224,6 +224,9 @@ class OracleHandle:
     _nc_concepts_cache: tuple[int, ...] | None = field(
         default=None, init=False, repr=False, compare=False, hash=False
     )
+    _custom_tco_outcome_ids_cache: frozenset[int] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
 
     @classmethod
     def open(cls, path: str | Path) -> OracleHandle:
@@ -312,12 +315,37 @@ class OracleHandle:
         object.__setattr__(self, "_nc_concepts_cache", result)
         return result
 
+    def _custom_tco_outcome_ids(self) -> frozenset[int]:
+        """Return cached set of ``outcome_concept_id`` values declared in ``custom_tcos``."""
+        if self._custom_tco_outcome_ids_cache is not None:
+            return self._custom_tco_outcome_ids_cache
+        try:
+            spec = json.loads(self.spec_json())
+        except Exception:
+            spec = {}
+        raw_tcos = spec.get("clinical", {}).get("custom_tcos", ()) if isinstance(spec, dict) else ()
+        cids: set[int] = set()
+        if isinstance(raw_tcos, list):
+            for tco in raw_tcos:
+                if isinstance(tco, dict) and isinstance(tco.get("outcome_concept_id"), int):
+                    cids.add(int(tco["outcome_concept_id"]))
+        frozen = frozenset(cids)
+        object.__setattr__(self, "_custom_tco_outcome_ids_cache", frozen)
+        return frozen
+
     def _normalize_native_outcome(self, outcome: int | str) -> str:
-        """Map any dynamic negative-control concept ID to ``negative_control:<idx>``."""
+        """Map dynamic negative-control concept IDs to ``negative_control:<idx>``.
+
+        Primary outcomes and declarative ``custom_tcos`` take precedence over
+        ``negative_control_concepts`` to match Rust ``oracle_prep.rs``.
+        """
         if isinstance(outcome, bool):
             raise SpecificationError(f"outcome must be a str or int concept_id, got {outcome!r}")
         if isinstance(outcome, int):
-            if outcome not in _PRIMARY_OUTCOME_CIDS:
+            if (
+                outcome not in _PRIMARY_OUTCOME_CIDS
+                and outcome not in self._custom_tco_outcome_ids()
+            ):
                 nc_pool = self.negative_control_concepts()
                 try:
                     idx = nc_pool.index(outcome)
@@ -332,7 +360,7 @@ class OracleHandle:
         low = outcome.strip().lower()
         if low.isascii() and low.isdigit():
             cid = int(low)
-            if cid not in _PRIMARY_OUTCOME_CIDS:
+            if cid not in _PRIMARY_OUTCOME_CIDS and cid not in self._custom_tco_outcome_ids():
                 nc_pool = self.negative_control_concepts()
                 try:
                     idx = nc_pool.index(cid)

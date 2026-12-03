@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Any, Literal
 
@@ -25,8 +24,3 @@ def canonical_spec_json(payload: dict[str, Any]) -> str:
         )
     except ValueError as exc:
         raise SpecificationError(f"SimulationSpec contains non-JSON-finite value: {exc}") from exc
-
-
-def spec_sha256(canonical_json: str) -> str:
-    """Return the lowercase SHA-256 hex digest of a canonical JSON spec."""
-    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
