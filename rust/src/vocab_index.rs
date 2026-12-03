@@ -57,6 +57,7 @@ pub struct VocabIndex {
     leaves_by_anchor: FxHashMap<i32, Vec<LeafTarget>>,
     drug_leaves_by_ingredient: FxHashMap<i32, Vec<DrugLeafTarget>>,
     background_cloud: Vec<BgTarget>,
+    bg_by_concept: FxHashMap<i32, usize>,
     nc_sources: FxHashMap<i32, BgTarget>,
 }
 
@@ -273,8 +274,11 @@ impl VocabIndex {
                 if cids.is_null(i) {
                     continue;
                 }
+                let cid = cids.value(i);
+                let slot = self.background_cloud.len();
+                self.bg_by_concept.entry(cid).or_insert(slot);
                 self.background_cloud.push(BgTarget {
-                    concept_id: cids.value(i),
+                    concept_id: cid,
                     icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
                     icd10_code: if icd10_codes.is_null(i) {
                         String::new()
@@ -507,10 +511,11 @@ impl VocabIndex {
         if !self.is_external_vocab {
             return None;
         }
-        let target = self
-            .nc_sources
-            .get(&concept_id)
-            .or_else(|| self.background_cloud.iter().find(|t| t.concept_id == concept_id))?;
+        let target = self.nc_sources.get(&concept_id).or_else(|| {
+            self.bg_by_concept
+                .get(&concept_id)
+                .and_then(|&slot| self.background_cloud.get(slot))
+        })?;
         if day < icd_switch_day {
             if target.icd9_id != 0 && !target.icd9_code.is_empty() {
                 return Some((target.icd9_id, target.icd9_code.as_str()));

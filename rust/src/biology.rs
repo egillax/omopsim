@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 
+use rustc_hash::FxHashSet;
+
 use crate::calendar::ymd_to_days;
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
@@ -331,6 +333,7 @@ pub fn simulate_latent_person(
     cal_end: i32,
     bg_cloud_size: usize,
     nc_pool: &[i32],
+    nc_pool_set: &FxHashSet<i32>,
     vocab: &VocabIndex,
     rng: &mut Pcg64,
 ) -> LatentPerson {
@@ -1651,7 +1654,7 @@ pub fn simulate_latent_person(
             let idx = sample_zipf_index(rng, bg_cloud_size);
             let bg_cid = BG_COND_BASE_ID + idx as i32;
             let resolved_cid = vocab.background_concept_id(idx).unwrap_or(bg_cid);
-            if nc_pool.contains(&resolved_cid) {
+            if nc_pool_set.contains(&resolved_cid) {
                 continue;
             }
             // In Tier-0 dgp_version >= 2, never collide background draws with mimic slots 1190..=1193

@@ -1989,29 +1989,40 @@ pub fn project_to_omop(
             .collect();
         eligible_visits.sort_unstable();
 
+        // Precompute earliest latent/observed day per rule-out candidate in O(C) to avoid
+        // O(V * C) inner scans inside the visit loop.
+        let mut ro_earliest: [i32; 8] = [i32::MAX; 8];
+        for c in &latent.conditions {
+            for (k, &(cand_cid, _)) in RULE_OUT_CANDIDATES.iter().enumerate() {
+                if c.concept_id == cand_cid && c.onset_day < ro_earliest[k] {
+                    ro_earliest[k] = c.onset_day;
+                }
+            }
+        }
+        for c in &conditions {
+            for (k, &(cand_cid, _)) in RULE_OUT_CANDIDATES.iter().enumerate() {
+                if c.target_anchor_concept_id == cand_cid && c.start_day < ro_earliest[k] {
+                    ro_earliest[k] = c.start_day;
+                }
+            }
+        }
+
         for (v_day, v_idx) in eligible_visits {
             if !site_mc_rng.next_bernoulli(mc.rule_out_fp_per_visit_prob) {
                 continue;
             }
             let age_now =
                 ((i64::from(v_day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(0.0);
-            let mut valid_cands: [i32; 8] = [0; 8];
+            let mut valid_cands: [(i32, usize); 8] = [(0, 0); 8];
             let mut n_valid = 0_usize;
-            for &(cand_cid, min_age) in &RULE_OUT_CANDIDATES {
+            for (k, &(cand_cid, min_age)) in RULE_OUT_CANDIDATES.iter().enumerate() {
                 if age_now < min_age {
                     continue;
                 }
                 // STRICTLY CAUSAL: exclude ONLY conditions already present at <= v_day
                 // (NEVER inspect future onset_day > v_day!).
-                let already_present = latent
-                    .conditions
-                    .iter()
-                    .any(|c| c.concept_id == cand_cid && c.onset_day <= v_day)
-                    || conditions
-                        .iter()
-                        .any(|c| c.target_anchor_concept_id == cand_cid && c.start_day <= v_day);
-                if !already_present {
-                    valid_cands[n_valid] = cand_cid;
+                if ro_earliest[k] > v_day {
+                    valid_cands[n_valid] = (cand_cid, k);
                     n_valid += 1;
                 }
             }
@@ -2019,7 +2030,10 @@ pub fn project_to_omop(
                 continue;
             }
             let pick = (site_mc_rng.next_u64() as usize) % n_valid;
-            let cand_cid = valid_cands[pick];
+            let (cand_cid, cand_slot) = valid_cands[pick];
+            if v_day < ro_earliest[cand_slot] {
+                ro_earliest[cand_slot] = v_day;
+            }
             let (fp_cid, fp_src_id, fp_src_val): (i32, i32, Cow<'static, str>) =
                 if let Some((leaf_cid, leaf_src_id, leaf_src_code)) =
                     vocab.scatter_anchor(cand_cid, v_day, icd_switch_day, coding_gran, &mut site_mc_rng)
@@ -2114,6 +2128,32 @@ pub fn project_to_omop(
         ) {
             let capped_end = v_end.min(v_start.saturating_add(9));
             if ip_mar {
+                let mar_bit = |ing_cid: i32| -> u8 {
+                    if ing_cid == DRUG_ASPIRIN.1 {
+                        1 << 0
+                    } else if ing_cid == DRUG_METOPROLOL.1 {
+                        1 << 1
+                    } else if ing_cid == DRUG_OMEPRAZOLE.1 {
+                        1 << 2
+                    } else if ing_cid == DRUG_AMOXICILLIN.1 {
+                        1 << 3
+                    } else if ing_cid == DRUG_FUROSEMIDE.1 {
+                        1 << 4
+                    } else {
+                        0
+                    }
+                };
+                let mut seen_mar = [0u8; 10];
+                for d in drugs.iter() {
+                    if d.type_concept_id == TYPE_INPATIENT_MAR
+                        && d.visit_local_idx == Some(v_idx)
+                        && d.start_day >= v_start
+                        && d.start_day <= capped_end
+                    {
+                        seen_mar[(d.start_day - v_start) as usize] |=
+                            mar_bit(d.ingredient_concept_id);
+                    }
+                }
                 let mar_drugs: &[(i32, i32)] = match anchor_cid {
                     COND_AMI => &[DRUG_ASPIRIN, DRUG_METOPROLOL],
                     COND_STROKE => &[DRUG_ASPIRIN],
@@ -2122,22 +2162,19 @@ pub fn project_to_omop(
                     _ => &[DRUG_FUROSEMIDE],
                 };
                 for &(d_cid, ing_cid) in mar_drugs {
+                    let bit = mar_bit(ing_cid);
                     let emitted_cid = if vocab.is_external() {
                         vocab.scatter_drug(ing_cid, ip_rng).unwrap_or(d_cid)
                     } else {
                         d_cid
                     };
                     for day in v_start..=capped_end {
+                        let off = (day - v_start) as usize;
                         // Deduplicate MAR administrations per (visit, day, ingredient)
-                        let already_mar = drugs.iter().any(|d| {
-                            d.type_concept_id == TYPE_INPATIENT_MAR
-                                && d.visit_local_idx == Some(v_idx)
-                                && d.start_day == day
-                                && d.ingredient_concept_id == ing_cid
-                        });
-                        if already_mar {
+                        if (seen_mar[off] & bit) != 0 {
                             continue;
                         }
+                        seen_mar[off] |= bit;
                         drugs.push(DrugRec {
                             concept_id: emitted_cid,
                             ingredient_concept_id: ing_cid,
@@ -2155,13 +2192,30 @@ pub fn project_to_omop(
                 }
             }
             if ip_labs {
+                let lab_bit = |cid: i32| -> u8 {
+                    if cid == LAB_CREAT.concept_id {
+                        1 << 0
+                    } else if cid == LAB_HGB.concept_id {
+                        1 << 1
+                    } else if cid == LAB_CRP.concept_id {
+                        1 << 2
+                    } else if cid == LAB_TROPONIN.concept_id {
+                        1 << 3
+                    } else {
+                        0
+                    }
+                };
+                let mut seen_lab = [0u8; 10];
+                for x in pending_labs.iter() {
+                    if x.visit_local_idx == v_idx && x.day >= v_start && x.day <= capped_end {
+                        seen_lab[(x.day - v_start) as usize] |= lab_bit(x.lab.concept_id);
+                    }
+                }
                 for day in v_start..=capped_end {
+                    let off = (day - v_start) as usize;
                     let t_sec = 19_800 + (ip_rng.next_u64() % 7_200) as i32; // 05:30-07:30 inpatient labs
-                    let has_lab = |cid: i32, pl: &[PendingLab]| {
-                        pl.iter()
-                            .any(|x| x.visit_local_idx == v_idx && x.day == day && x.lab.concept_id == cid)
-                    };
-                    if !has_lab(LAB_CREAT.concept_id, pending_labs) {
+                    if (seen_lab[off] & (1 << 0)) == 0 {
+                        seen_lab[off] |= 1 << 0;
                         pending_labs.push(PendingLab {
                             lab: LAB_CREAT,
                             day,
@@ -2170,7 +2224,8 @@ pub fn project_to_omop(
                             visit_detail_local_idx: Some(vd_idx),
                         });
                     }
-                    if !has_lab(LAB_HGB.concept_id, pending_labs) {
+                    if (seen_lab[off] & (1 << 1)) == 0 {
+                        seen_lab[off] |= 1 << 1;
                         pending_labs.push(PendingLab {
                             lab: LAB_HGB,
                             day,
@@ -2181,8 +2236,9 @@ pub fn project_to_omop(
                     }
                     if (is_icu || matches!(anchor_cid, COND_PNEUMONIA | COND_SEPSIS))
                         && day > v_start
-                        && !has_lab(LAB_CRP.concept_id, pending_labs)
+                        && (seen_lab[off] & (1 << 2)) == 0
                     {
+                        seen_lab[off] |= 1 << 2;
                         pending_labs.push(PendingLab {
                             lab: LAB_CRP,
                             day,
@@ -2193,8 +2249,9 @@ pub fn project_to_omop(
                     }
                     if anchor_cid == COND_AMI
                         && day == v_start + 1
-                        && !has_lab(LAB_TROPONIN.concept_id, pending_labs)
+                        && (seen_lab[off] & (1 << 3)) == 0
                     {
+                        seen_lab[off] |= 1 << 3;
                         pending_labs.push(PendingLab {
                             lab: LAB_TROPONIN,
                             day,
@@ -2500,17 +2557,6 @@ pub fn project_to_omop(
         (pl.day, pl.time_of_day_sec, pl.visit_local_idx, priority, pl.lab.concept_id)
     });
 
-    // Helper: active treatment ingredient on calendar day `d` for real causal biomarker drug effects.
-    // Convention: a lab drawn on `day == stop_day` still reflects treatment active on that day
-    // (`start_day <= day <= stop_day`), whereas forward-looking Oracle hazard integrals over
-    // `(t0, t0 + h]` require strictly positive remaining exposure (`stop_day > t0`).
-    let on_ing_at = |ing_id: i32, day: i32| -> bool {
-        latent
-            .treatments
-            .iter()
-            .any(|t| t.ingredient_concept_id == ing_id && t.start_day <= day && day <= t.stop_day)
-    };
-
     if v2 {
         *rng = mk_site(FeatureTag::SiteLabs);
     }
@@ -2594,33 +2640,60 @@ pub fn project_to_omop(
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
     let is_female = latent.gender_concept_id == GENDER_FEMALE;
 
+    // Precompute compact acute onset arrays & treatment windows once in O(C + T) to avoid
+    // O(L * (C + T)) inner scans across all measurements.
+    let mut gibleed_days: Vec<i32> = Vec::new();
+    let mut ami_days: Vec<i32> = Vec::new();
+    let mut inf_days: Vec<i32> = Vec::new();
+    for c in &latent.conditions {
+        match c.concept_id {
+            COND_GIBLEED => gibleed_days.push(c.onset_day),
+            COND_AMI => ami_days.push(c.onset_day),
+            COND_PNEUMONIA | COND_SEPSIS => inf_days.push(c.onset_day),
+            _ => {}
+        }
+    }
+    let mut bp_wins: Vec<(i32, i32)> = Vec::new();
+    let mut met_wins: Vec<(i32, i32)> = Vec::new();
+    let mut dm2_wins: Vec<(i32, i32)> = Vec::new();
+    let mut statin_wins: Vec<(i32, i32)> = Vec::new();
+    for t in &latent.treatments {
+        let win = (t.start_day, t.stop_day);
+        let ing = t.ingredient_concept_id;
+        if ing == DRUG_LISINOPRIL.1
+            || ing == DRUG_AMLODIPINE.1
+            || ing == ING_HCTZ
+            || ing == ING_LOSARTAN
+        {
+            bp_wins.push(win);
+        } else if ing == DRUG_METFORMIN.1 {
+            met_wins.push(win);
+        } else if ing == DRUG_EMPAGLIFLOZIN.1 || ing == DRUG_GLIPIZIDE.1 {
+            dm2_wins.push(win);
+        } else if ing == DRUG_ATORVASTATIN.1 {
+            statin_wins.push(win);
+        }
+    }
+    let in_any_win = |wins: &[(i32, i32)], day: i32| -> bool {
+        wins.iter().any(|&(s, e)| day >= s && day <= e)
+    };
+    let in_acute_win = |days: &[i32], day: i32, max_lag: i32| -> bool {
+        days.iter().any(|&d| d <= day && day - d <= max_lag)
+    };
+
     for pl in pending_labs {
-        let has_htn = has_cond_by(COND_HTN, pl.day);
-        let has_t2dm = has_cond_by(COND_T2DM, pl.day);
-        let has_ckd = has_cond_by(COND_CKD, pl.day);
-        let on_bp = on_ing_at(DRUG_LISINOPRIL.1, pl.day)
-            || on_ing_at(DRUG_AMLODIPINE.1, pl.day)
-            || on_ing_at(ING_HCTZ, pl.day)
-            || on_ing_at(ING_LOSARTAN, pl.day);
-        let on_met = on_ing_at(DRUG_METFORMIN.1, pl.day);
-        let on_dm2 =
-            on_ing_at(DRUG_EMPAGLIFLOZIN.1, pl.day) || on_ing_at(DRUG_GLIPIZIDE.1, pl.day);
-        let on_statin = on_ing_at(DRUG_ATORVASTATIN.1, pl.day);
+        let has_htn = htn_onset_opt.is_some_and(|d| d <= pl.day);
+        let has_t2dm = t2dm_onset_opt.is_some_and(|d| d <= pl.day);
+        let has_ckd = ckd_onset_opt.is_some_and(|d| d <= pl.day);
+        let on_bp = in_any_win(&bp_wins, pl.day);
+        let on_met = in_any_win(&met_wins, pl.day);
+        let on_dm2 = in_any_win(&dm2_wins, pl.day);
+        let on_statin = in_any_win(&statin_wins, pl.day);
 
         // Evaluate site-invariant biological OU physiology from latent clinical state at `pl.day`
-        let acute_gibleed = latent
-            .conditions
-            .iter()
-            .any(|c| c.concept_id == COND_GIBLEED && c.onset_day <= pl.day && pl.day - c.onset_day <= 3);
-        let acute_ami = latent
-            .conditions
-            .iter()
-            .any(|c| c.concept_id == COND_AMI && c.onset_day <= pl.day && pl.day - c.onset_day <= 3);
-        let acute_inf = latent.conditions.iter().any(|c| {
-            matches!(c.concept_id, COND_PNEUMONIA | COND_SEPSIS)
-                && c.onset_day <= pl.day
-                && pl.day - c.onset_day <= 7
-        });
+        let acute_gibleed = in_acute_win(&gibleed_days, pl.day, 3);
+        let acute_ami = in_acute_win(&ami_days, pl.day, 3);
+        let acute_inf = in_acute_win(&inf_days, pl.day, 7);
         let bio_val = if let Some(ref ou_chain) = latent.ou_chain {
             // Strictly forward-adapted left-knot OU evaluation + smooth exponential-filtered m(t)
             // (ZERO future-knot peeking!).
