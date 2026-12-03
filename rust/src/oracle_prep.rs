@@ -67,6 +67,8 @@ pub struct OwnedOracleCohort {
     pub afib_rec_days: Vec<i32>,
     pub oa_rec_days: Vec<i32>,
     pub last_sccs_ev_days: Vec<i32>,
+    pub sccs_recent_ev_days: Vec<Vec<i32>>,
+    pub sccs_recent_exp_days: Vec<Vec<i32>>,
     pub bp_drug_start_days: Vec<i32>,
     pub met_start_days: Vec<i32>,
     pub dm2_start_days: Vec<i32>,
@@ -115,6 +117,8 @@ impl OwnedOracleCohort {
             afib_rec_days: Some(&self.afib_rec_days),
             oa_rec_days: Some(&self.oa_rec_days),
             last_sccs_ev_days: Some(&self.last_sccs_ev_days),
+            sccs_recent_ev_days: Some(&self.sccs_recent_ev_days),
+            sccs_recent_exp_days: Some(&self.sccs_recent_exp_days),
             bp_drug_start_days: Some(&self.bp_drug_start_days),
             met_start_days: Some(&self.met_start_days),
             dm2_start_days: Some(&self.dm2_start_days),
@@ -156,7 +160,17 @@ pub fn read_oracle_metadata(oracle_dir: &Path) -> Result<OracleParquetMeta, Stri
         .and_then(|c| c.as_any().downcast_ref::<StringArray>())
         .ok_or("missing Utf8 column spec_json in oracle_metadata.parquet")?;
     let spec_json = spec_col.value(0).to_string();
-    let spec = SimulationSpec::parse_and_validate(&spec_json)?;
+    let mut spec = SimulationSpec::parse_and_validate(&spec_json)?;
+    // Preserve legacy v0.1 metadata parity: pre-v0.2 oracle_metadata.parquet files lack both the
+    // `dgp_version` column and the `"dgp_version"` key inside `spec_json` -> treat as v1.
+    if batch.column_by_name("dgp_version").is_none()
+        && serde_json::from_str::<serde_json::Value>(&spec_json)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| !m.contains_key("dgp_version")))
+            .unwrap_or(false)
+    {
+        spec.dgp_version = 1;
+    }
 
     let nc_concepts: Vec<i32> = if let Some(nc_col) = batch
         .column_by_name("negative_control_concepts_json")
@@ -271,6 +285,8 @@ pub fn prepare_oracle_cohort_from_parquet(
         afib_rec_days: vec![NO_DAY; n],
         oa_rec_days: vec![NO_DAY; n],
         last_sccs_ev_days: vec![NO_DAY; n],
+        sccs_recent_ev_days: vec![Vec::new(); n],
+        sccs_recent_exp_days: vec![Vec::new(); n],
         bp_drug_start_days: vec![NO_DAY; n],
         met_start_days: vec![NO_DAY; n],
         dm2_start_days: vec![NO_DAY; n],
@@ -409,6 +425,23 @@ pub fn prepare_oracle_cohort_from_parquet(
         ));
     }
 
+    let sccs_cfg = &meta.spec.clinical.sccs;
+    let sccs_mort_days = if sccs_cfg.enabled
+        && sccs_cfg.post_event_mortality_log_hr.abs() > 1e-12
+        && sccs_cfg.post_event_mortality_days > 0
+    {
+        sccs_cfg.post_event_mortality_days
+    } else {
+        0
+    };
+    let sccs_exp_lookback = if sccs_mort_days > 0 {
+        let exp_dur = sccs_cfg.exposure_duration_days.max(1);
+        let exp_cooldown = (exp_dur + sccs_cfg.exposure_min_gap_days.max(0)).max(1);
+        sccs_cfg.risk_window_end_days.max(exp_cooldown)
+    } else {
+        0
+    };
+
     // 2. Scan `oracle_disease_onset.parquet` strictly for `true_onset_date <= index_day`
     let custom_tco_pw: Option<String> =
         custom_tco_idx.map(|idx| format!("custom_tco:{}", meta.spec.clinical.custom_tcos[idx].name));
@@ -464,11 +497,15 @@ pub fn prepare_oracle_cohort_from_parquet(
                     if td > t0 {
                         continue;
                     }
-                    if pw == "sccs"
-                        && (cohort.last_sccs_ev_days[r] == NO_DAY
-                            || td > cohort.last_sccs_ev_days[r])
-                    {
-                        cohort.last_sccs_ev_days[r] = td;
+                    if pw == "sccs" {
+                        if cohort.last_sccs_ev_days[r] == NO_DAY
+                            || td > cohort.last_sccs_ev_days[r]
+                        {
+                            cohort.last_sccs_ev_days[r] = td;
+                        }
+                        if sccs_mort_days > 0 && td.saturating_add(sccs_mort_days) > t0 {
+                            cohort.sccs_recent_ev_days[r].push(td);
+                        }
                     }
                     match cid {
                         COND_HTN => {
@@ -657,6 +694,10 @@ pub fn prepare_oracle_cohort_from_parquet(
                     let t0 = cohort.index_days[r];
                     if tx_start > t0 {
                         continue;
+                    }
+                    if pw == "sccs" && sccs_exp_lookback > 0 && (t0 - tx_start) <= sccs_exp_lookback
+                    {
+                        cohort.sccs_recent_exp_days[r].push(tx_start);
                     }
                     let active = tx_stop > t0;
                     if (pw.is_empty() || pw == "oa_nsaid_gibleed")

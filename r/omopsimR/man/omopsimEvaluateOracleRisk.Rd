@@ -54,5 +54,5 @@ annual hazard (`true_annual_hazard`) conditioned strictly on history
 Preserves timezone-local calendar dates for `POSIXt` inputs and lossless 64-bit
 `person_id` precision (returning `integer` when numeric/integer inputs fit in
 32-bit integers, `bit64::integer64` for `integer64` inputs, and exact `character`
-for `character` inputs or values exceeding `2^53`).
+for `character` inputs or values exceeding `2^53 - 1`).
 }

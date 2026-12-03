@@ -268,7 +268,11 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if isinstance(self.dgp_version, bool) or self.dgp_version not in (1, 2):
+        if (
+            isinstance(self.dgp_version, bool)
+            or not isinstance(self.dgp_version, int)
+            or self.dgp_version not in (1, 2)
+        ):
             raise SpecificationError(
                 f"Simulation.dgp_version must be 1 or 2, got {self.dgp_version!r}"
             )
@@ -407,13 +411,25 @@ class Simulation:
                 raise SpecificationError(f"Simulation config in {src_path} must be a mapping")
             data = loaded
 
-        if "schema_version" in data and data["schema_version"] != SPEC_SCHEMA_VERSION:
-            raise SpecificationError(
-                f"Unsupported schema_version {data['schema_version']!r} "
-                f"(expected {SPEC_SCHEMA_VERSION})"
-            )
-        pop = Population.from_spec_dict(data.get("population") or {})
-        clin = ClinicalModel.from_spec_dict(data.get("clinical") or {})
+        if "schema_version" in data:
+            sv = data["schema_version"]
+            if isinstance(sv, bool) or not isinstance(sv, int) or sv != SPEC_SCHEMA_VERSION:
+                raise SpecificationError(
+                    f"Unsupported schema_version {sv!r} (expected {SPEC_SCHEMA_VERSION})"
+                )
+        raw_pop = data.get("population")
+        if raw_pop is None:
+            raw_pop = {}
+        if not isinstance(raw_pop, dict):
+            raise SpecificationError("config 'population' must be a mapping")
+        pop = Population.from_spec_dict(raw_pop)
+
+        raw_clin = data.get("clinical")
+        if raw_clin is None:
+            raw_clin = {}
+        if not isinstance(raw_clin, dict):
+            raise SpecificationError("config 'clinical' must be a mapping")
+        clin = ClinicalModel.from_spec_dict(raw_clin)
         raw_site = data.get("site")
         if raw_site is None:
             site = SiteProfile.preset("gp")

@@ -12,8 +12,8 @@ pub const MAX_POPULATION_N: usize = 100_000_000;
 pub const MAX_CHUNK_SIZE: usize = 10_000_000;
 pub const MAX_NEGATIVE_CONTROLS: usize = 60;
 
-fn default_dgp_version_legacy() -> u32 {
-    1
+fn default_dgp_version() -> u32 {
+    DEFAULT_DGP_VERSION
 }
 
 fn default_cdm_version() -> String {
@@ -27,7 +27,7 @@ fn default_one() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SimulationSpec {
     pub schema_version: u32,
-    #[serde(default = "default_dgp_version_legacy")]
+    #[serde(default = "default_dgp_version")]
     pub dgp_version: u32,
     #[serde(default = "default_cdm_version")]
     pub cdm_version: String,
@@ -629,6 +629,11 @@ impl SimulationSpec {
                 if cid <= 0 {
                     return Err(format!(
                         "clinical.negative_control_concepts must contain positive concept IDs, got {cid}"
+                    ));
+                }
+                if matches!(cid, 192_671 | 443_454 | 312_327) {
+                    return Err(format!(
+                        "clinical.negative_control_concepts cannot contain primary outcome concept_id {cid}"
                     ));
                 }
                 if !seen_nc.insert(cid) {

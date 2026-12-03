@@ -24,7 +24,7 @@ from scipy.optimize import brentq
 
 import omopsim as osim
 from omopsim._cli import main as cli_main
-from omopsim._errors import SpecificationError
+from omopsim._errors import SpecificationError, VocabularyError
 from omopsim.clinical import (
     CausalScenarioConfig,
     ClinicalCalendarShock,
@@ -374,25 +374,26 @@ def test_marginal_effect_late_calendar_and_contrast_guards(tmp_path: Path) -> No
         assert rep.rmst_treated > 300.0, f"RMST truncated at cal_end? {rep.rmst_treated}"
         assert rep.rmst_comparator > 300.0, f"RMST truncated at cal_end? {rep.rmst_comparator}"
 
-        # Compare against 180-day horizon (strictly inside calendar_end): marginal_effect matches
-        # predict_risk identically inside calendar, and 365d risk is ~2x the cal_end-capped risk
-        rep_180 = run.oracle.marginal_effect(
-            cohort, "gi_bleed", "celecoxib", "non_selective_nsaid", horizon_days=180.0
+        # Explicit counterfactuals (do(A = a)) ALSO integrate uncensored past calendar_end,
+        # matching marginal_effect() identically even at t0 = 2024-07-01 over 365 days (R1-P2-2)
+        pr_365_1 = run.oracle.predict_risk(
+            cohort, "gi_bleed", horizon_days=365.0, intervention="celecoxib"
         )
-        pr_180_1 = run.oracle.predict_risk(
-            cohort, "gi_bleed", horizon_days=180.0, intervention="celecoxib"
+        pr_365_0 = run.oracle.predict_risk(
+            cohort, "gi_bleed", horizon_days=365.0, intervention="non_selective_nsaid"
         )
-        pr_180_0 = run.oracle.predict_risk(
-            cohort, "gi_bleed", horizon_days=180.0, intervention="non_selective_nsaid"
+        assert rep.mean_risk_treated == pytest.approx(
+            float(np.mean(pr_365_1["true_risk"].to_numpy())), abs=1e-12
         )
-        assert rep_180.mean_risk_treated == pytest.approx(
-            float(np.mean(pr_180_1["true_risk"].to_numpy())), abs=1e-12
+        assert rep.mean_risk_comparator == pytest.approx(
+            float(np.mean(pr_365_0["true_risk"].to_numpy())), abs=1e-12
         )
-        assert rep_180.mean_risk_comparator == pytest.approx(
-            float(np.mean(pr_180_0["true_risk"].to_numpy())), abs=1e-12
+        cf_365 = run.oracle.counterfactuals(
+            cohort, "gi_bleed", "celecoxib", "non_selective_nsaid", horizon_days=365.0
         )
-        assert rep.mean_risk_treated > 1.8 * rep_180.mean_risk_treated
-        assert rep.mean_risk_comparator > 1.8 * rep_180.mean_risk_comparator
+        assert rep.marginal_rd == pytest.approx(
+            float(np.mean(cf_365["cate"].to_numpy())), abs=1e-12
+        )
 
         # P2-6: Reject "observed" and cross-class contrasts loudly
         with pytest.raises(SpecificationError):
@@ -884,12 +885,19 @@ def test_inpatient_gp_no_phantom_chf_sepsis_no_overlap_mar_dedup_and_gp_v2_lag(
 
 def test_specs_tco_isolation_nc_len_precedence_dead_chr_and_legacy_guard(tmp_path: Path) -> None:
     """Verify TCO defaults/isolation/precedence, custom NC len, dead conditional_hr, strict bool."""
-    # P1-3: CustomTcoPathway.positive_control clean defaults & stop_rate = 0.0
+    # P1-3 / R1-P1-2: CustomTcoPathway.positive_control uses collision-free Loratadine vs Cetirizine
     pc_def = CustomTcoPathway.positive_control(
         "pc_default", true_hr=1.5, treatment_stop_annual_rate=0.0
     )
-    assert pc_def.comparator_ingredient_concept_id == 701_322
+    assert pc_def.target_drug_concept_id == 1_107_882
+    assert pc_def.target_ingredient_concept_id == 1_107_830
+    assert pc_def.comparator_drug_concept_id == 40_228_214
+    assert pc_def.comparator_ingredient_concept_id == 1_149_196
     assert pc_def.outcome_concept_id == 374_022
+
+    # R1-P2-1: Primary outcomes rejected in negative_control_concepts
+    with pytest.raises(SpecificationError):
+        ClinicalModel.general_population(negative_control_concepts=(192_671,))
 
     # P1-4 & P2-10: Custom NC concepts > negative_control_count + TCO takes precedence over NC
     custom_ncs = (434_613, 374_022, 439_777, 134_736, 405_1466, 4_112_853, 4_144_289)
@@ -1078,18 +1086,77 @@ def test_sccs_mle_network_truth_offset_phenotype_and_dus_background(tmp_path: Pa
         assert rep.empirical_biological_irr is not None
         assert 1.5 <= rep.empirical_biological_irr <= 5.5
 
-        # Independent cross-check via brentq on the exact score equation
+        # Independent cross-check via brentq on the exact conditional Poisson score equation
+        # directly from oracle_person / oracle_disease_onset / oracle_treatment Parquets!
         con = run_s.to_duckdb(":memory:", materialize=False)
         try:
+            cal_start_d = date(2016, 1, 1)
+            cal_end_d = date(2024, 12, 31)
+            cases = con.execute(
+                """
+                SELECT p.person_id, COALESCE(p.true_death_date, DATE '2024-12-31') AS end_d
+                FROM oracle.oracle_person p
+                WHERE EXISTS (
+                    SELECT 1 FROM oracle.oracle_disease_onset d
+                    WHERE d.person_id = p.person_id AND d.pathway = 'sccs'
+                )
+                """
+            ).fetchall()
+            case_terms: list[tuple[int, int, float, float]] = []
+            for pid_c, end_d in cases:
+                obs_end = min(end_d, cal_end_d)
+                tot_days = float((obs_end - cal_start_d).days + 1)
+                exps = [
+                    r[0]
+                    for r in con.execute(
+                        f"SELECT index_date FROM oracle.oracle_treatment "
+                        f"WHERE person_id = {int(pid_c)} AND pathway = 'sccs' ORDER BY index_date"
+                    ).fetchall()
+                ]
+                evs = [
+                    r[0]
+                    for r in con.execute(
+                        f"SELECT true_onset_date FROM oracle.oracle_disease_onset "
+                        f"WHERE person_id = {int(pid_c)} AND pathway = 'sccs'"
+                    ).fetchall()
+                ]
+                # Merge inclusive [e + 1, e + 28] risk intervals clamped to [cal_start_d, obs_end]
+                intervals: list[tuple[int, int]] = []
+                for ed in exps:
+                    s_i = max(0, (ed + timedelta(days=1) - cal_start_d).days)
+                    e_i = min(
+                        (obs_end - cal_start_d).days, (ed + timedelta(days=28) - cal_start_d).days
+                    )
+                    if s_i <= e_i:
+                        if intervals and s_i <= intervals[-1][1] + 1:
+                            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], e_i))
+                        else:
+                            intervals.append((s_i, e_i))
+                t_in = float(sum(e - s + 1 for s, e in intervals))
+                t_out = max(0.0, tot_days - t_in)
+                y_in = sum(
+                    1 for ev in evs if any(s <= (ev - cal_start_d).days <= e for s, e in intervals)
+                )
+                y_out = len(evs) - y_in
+                if t_in > 0.0 and t_out > 0.0:
+                    case_terms.append((y_in, y_out, t_in, t_out))
+
+            total_y_in = sum(t[0] for t in case_terms)
+
+            def _score(beta: float) -> float:
+                eb = math.exp(beta)
+                return total_y_in - sum(
+                    (y1 + y0) * (ti * eb) / (ti * eb + to) for y1, y0, ti, to in case_terms
+                )
+
+            beta_hat = float(brentq(_score, -10.0, 10.0))
+            assert math.exp(beta_hat) == pytest.approx(rep.empirical_biological_irr, rel=1e-9)
+
             # Verify no background Losartan leaks into DUS cardiometabolic_renal report (P3-1)
             dus_rep = run_s.oracle.true_drug_utilization()
             assert dus_rep.by_ingredient
         finally:
             con.close()
-
-        # Verify brentq solves the single-stratum sanity check cleanly
-        root = float(brentq(lambda b: math.exp(b) - 3.0, -5.0, 5.0))
-        assert math.exp(root) == pytest.approx(3.0, rel=1e-9)
 
         # P2-4: Direct evaluate_phenotype on oracle_dir auto-loads nc_concepts
         coh_empty = pa.table(
@@ -1302,6 +1369,24 @@ def test_tier1_athena_nc_index_strict_era_gating_and_no_mimic_collision(tmp_path
     compiled = tmp_path / "athena_compiled"
     compile_athena(csv_dir, compiled)
 
+    # P2-7: With identical negative_control_count=35 and background_cloud_size=500, Tier-0 vs
+    # Tier-1 Athena resolve different extended NC pools -> bio_spec_sha256 MUST differ!
+    sim_t0_nc35 = Simulation(
+        population=Population(n=50),
+        clinical=ClinicalModel.general_population(
+            negative_control_count=35, background_cloud_size=500
+        ),
+        vocab=Vocab.core(),
+    )
+    sim_t1_nc35 = Simulation(
+        population=Population(n=50),
+        clinical=ClinicalModel.general_population(
+            negative_control_count=35, background_cloud_size=500
+        ),
+        vocab=Vocab.athena(compiled),
+    )
+    assert sim_t0_nc35.bio_spec_sha256() != sim_t1_nc35.bio_spec_sha256()
+
     # _omopsim_nc_index.parquet must exist and contain 139099 with both ICD-9 & ICD-10
     nc_idx_tbl = pq.read_table(compiled / "_omopsim_nc_index.parquet")
     nc_rows = {
@@ -1390,7 +1475,7 @@ def test_tier1_athena_nc_index_strict_era_gating_and_no_mimic_collision(tmp_path
 
 def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path) -> None:
     """Verify dgp_version=1 determinism and person_id_offset > 0 across all M4b modules + CLI."""
-    # A. dgp_version=1 bit-for-bit reproducibility across threads and identical bio_spec_sha256
+    # A. Pinned golden dgp_version=1 freeze (hashes + exact row counts + thread invariance)
     sim_v1 = Simulation(
         population=Population(n=64, calendar=("2016-01-01", "2024-12-31")),
         clinical=ClinicalModel.general_population(),
@@ -1399,12 +1484,40 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
         dgp_version=1,
         seed=42,
     )
+    assert sim_v1.bio_spec_sha256() == (
+        "701d0cc1c0f5a7f6c936d54fee8bad5737869552e9ce9de4e7b4c7f85d8c7a5c"
+    )
     with (
         sim_v1.generate(tmp_path / "v1_t1", oracle=True, num_threads=1) as r1,
         sim_v1.generate(tmp_path / "v1_t4", oracle=True, num_threads=4) as r4,
     ):
-        assert r1.fingerprint == r4.fingerprint
-        assert r1.row_counts == r4.row_counts
+        assert (
+            r1.fingerprint
+            == r4.fingerprint
+            == ("50adb71e6e11d32df31c8c288d7b929cc2e24a77106cfe1a21f27df19911fb45")
+        )
+        assert (
+            r1.row_counts
+            == r4.row_counts
+            == {
+                "person": 64,
+                "observation_period": 64,
+                "visit_occurrence": 1026,
+                "visit_detail": 14,
+                "condition_occurrence": 941,
+                "condition_era": 926,
+                "drug_exposure": 3897,
+                "drug_era": 609,
+                "measurement": 2194,
+                "observation": 128,
+                "procedure_occurrence": 77,
+                "death": 9,
+                "payer_plan_period": 0,
+            }
+        )
+        assert _sha256_file(r1.parquet_dir / "oracle" / "oracle_person.parquet") == (
+            "0e06113b7033093278214a63bf83349b5cc4d7dc54a52dd30559bafa3846f5f4"
+        )
         for fname in ("person.parquet", "condition_occurrence.parquet", "drug_exposure.parquet"):
             assert _sha256_file(r1.parquet_dir / "cdm" / fname) == _sha256_file(
                 r4.parquet_dir / "cdm" / fname
@@ -1480,3 +1593,417 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
                 assert math.isnan(cli_risk)
             else:
                 assert cli_risk == pytest.approx(py_risk, abs=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# 11. Round-2 Sign-Off Hardening: Hardlink safety, aging_dementia shock, SCCS
+#     pre-index state, do(no_nsaid) CDE, omitted dgp_version parity, int64 CLI,
+#     vocab SHA-256 verification, and NetworkSimulation + M4b/M5 integration
+# ---------------------------------------------------------------------------
+
+
+def test_round2_hardlink_safety_allow_int64_dgp_default_and_vocab_sha(tmp_path: Path) -> None:
+    """Verify P0 hardlink/symlink protection, --allow-int64-keys, dgp_version default, vocab SHA."""
+    # 1. R2-P0-NEW-1: Re-running Tier-0 core vocab into an output previously generated with
+    #    --athena-dir MUST NOT overwrite the hardlinked Athena cache file in place!
+    athena_cache = tmp_path / "athena_cache"
+    athena_cache.mkdir()
+    vdir = core_vocab_dir()
+    for fname in (
+        "concept.parquet",
+        "vocabulary.parquet",
+        "domain.parquet",
+        "concept_class.parquet",
+        "concept_relationship.parquet",
+        "relationship.parquet",
+        "concept_synonym.parquet",
+        "concept_ancestor.parquet",
+        "drug_strength.parquet",
+    ):
+        (athena_cache / fname).write_bytes((vdir / fname).read_bytes())
+    # Give concept.parquet a distinct 5-row sentinel copy in athena_cache + minimal index files
+    c_small = pq.read_table(vdir / "concept.parquet").slice(0, 5)
+    pq.write_table(c_small, athena_cache / "concept.parquet")
+    pq.write_table(
+        pa.table(
+            {
+                "anchor_concept_id": pa.array([], type=pa.int32()),
+                "leaf_concept_id": pa.array([], type=pa.int32()),
+                "icd10_concept_id": pa.array([], type=pa.int32()),
+                "icd10_code": pa.array([], type=pa.string()),
+                "icd9_concept_id": pa.array([], type=pa.int32()),
+                "icd9_code": pa.array([], type=pa.string()),
+                "min_levels_of_separation": pa.array([], type=pa.int32()),
+                "weight": pa.array([], type=pa.float64()),
+            }
+        ),
+        athena_cache / "_omopsim_leaf_index.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "concept_id": pa.array([], type=pa.int32()),
+                "icd10_concept_id": pa.array([], type=pa.int32()),
+                "icd10_code": pa.array([], type=pa.string()),
+                "icd9_concept_id": pa.array([], type=pa.int32()),
+                "icd9_code": pa.array([], type=pa.string()),
+            }
+        ),
+        athena_cache / "_omopsim_background_cloud.parquet",
+    )
+    orig_athena_sha = _sha256_file(athena_cache / "concept.parquet")
+    orig_athena_rows = pq.read_table(athena_cache / "concept.parquet").num_rows
+    assert orig_athena_rows == 5
+
+    out_hl = tmp_path / "out_hl"
+    r1 = _run_cli(
+        [
+            "generate",
+            "--site",
+            "gp",
+            "--n",
+            "10",
+            "--athena-dir",
+            str(athena_cache),
+            "--out",
+            str(out_hl),
+        ]
+    )
+    assert r1.returncode == 0, r1.stderr
+
+    # Now overwrite the SAME --out with Tier-0 core vocab -> must unlink before write!
+    r2 = _run_cli(["generate", "--site", "gp", "--n", "10", "--out", str(out_hl)])
+    assert r2.returncode == 0, r2.stderr
+    assert _sha256_file(athena_cache / "concept.parquet") == orig_athena_sha
+    assert pq.read_table(athena_cache / "concept.parquet").num_rows == 5
+    assert pq.read_table(out_hl / "cdm" / "concept.parquet").num_rows > 100
+
+    # Broken symlink at cdm/concept.parquet must be cleanly replaced without error
+    (out_hl / "cdm" / "concept.parquet").unlink()
+    (out_hl / "cdm" / "concept.parquet").symlink_to(tmp_path / "nonexistent_dir" / "target.parquet")
+    r3 = _run_cli(["generate", "--site", "gp", "--n", "10", "--out", str(out_hl)])
+    assert r3.returncode == 0, r3.stderr
+    assert not (out_hl / "cdm" / "concept.parquet").is_symlink()
+    assert pq.read_table(out_hl / "cdm" / "concept.parquet").num_rows > 100
+
+    # 2. R2-P1-NEW-1: --allow-int64-keys works in BOTH omopsim-cli and Python CLI
+    out_i64_rust = tmp_path / "i64_rust"
+    r_i64 = _run_cli(
+        [
+            "generate",
+            "--site",
+            "gp",
+            "--n",
+            "15",
+            "--person-id-offset",
+            "3000000000",
+            "--allow-int64-keys",
+            "--out",
+            str(out_i64_rust),
+        ]
+    )
+    assert r_i64.returncode == 0, r_i64.stderr
+    pids_rust = pq.read_table(out_i64_rust / "cdm" / "person.parquet")["person_id"].to_numpy()
+    assert int(pids_rust.min()) == 3_000_000_001
+    assert int(pids_rust.max()) == 3_000_000_015
+
+    out_i64_py = tmp_path / "i64_py"
+    rc_i64_py = cli_main(
+        [
+            "generate",
+            "--profile",
+            "gp",
+            "--n",
+            "15",
+            "--person-id-offset",
+            "3000000000",
+            "--allow-int64-keys",
+            "--out",
+            str(out_i64_py),
+        ]
+    )
+    assert rc_i64_py == 0
+    pids_py = pq.read_table(out_i64_py / "cdm" / "person.parquet")["person_id"].to_numpy()
+    assert int(pids_py.min()) == 3_000_000_001
+
+    # 3. R3-P1-2: Omitted dgp_version defaults identically to 2 in Python AND Rust CLI
+    base_dict = Simulation(population=Population(n=20), seed=314).to_config_dict()
+    base_dict.pop("dgp_version", None)
+    cfg_no_dgp = tmp_path / "no_dgp.json"
+    cfg_no_dgp.write_text(json.dumps(base_dict), encoding="utf-8")
+
+    sim_py = Simulation.from_config(cfg_no_dgp)
+    assert sim_py.dgp_version == 2
+    out_rust_nodgp = tmp_path / "rust_nodgp"
+    r_nodgp = _run_cli(["generate", "--config", str(cfg_no_dgp), "--out", str(out_rust_nodgp)])
+    assert r_nodgp.returncode == 0, r_nodgp.stderr
+    rust_summary = json.loads(r_nodgp.stdout)
+    assert rust_summary["spec_sha256"] == sim_py.fingerprint()
+
+    # 4. R2-P2-NEW-3 / R3-P2-1: Python Simulation.from_config verifies vocab.content_sha256
+    bad_vocab = Simulation(population=Population(n=20), seed=314).to_config_dict()
+    bad_vocab["vocab"]["content_sha256"] = "0" * 64
+    with pytest.raises(VocabularyError):
+        Simulation.from_config(bad_vocab)
+    bad_core_path = Simulation(population=Population(n=20), seed=314).to_config_dict()
+    bad_core_path["vocab"]["path"] = "/tmp/unused"
+    with pytest.raises(SpecificationError):
+        Simulation.from_config(bad_core_path)
+
+    # 5. R2-P3-1: 0-row Parquet cohort with bogus columns fails loudly in omopsim-cli
+    bad_empty_pq = tmp_path / "bad_empty.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "wrong_id": pa.array([], type=pa.int64()),
+                "wrong_date": pa.array([], type=pa.date32()),
+            }
+        ),
+        bad_empty_pq,
+    )
+    r_empty = _run_cli(
+        [
+            "oracle",
+            "--oracle-dir",
+            str(out_hl),
+            "--cohort",
+            str(bad_empty_pq),
+            "--outcome",
+            "gi_bleed",
+        ]
+    )
+    assert r_empty.returncode != 0
+
+
+def test_round2_oracle_aging_shock_sccs_history_cde_and_network_m4b(tmp_path: Path) -> None:
+    """Verify aging_dementia shock, pre-index SCCS history, do(no_nsaid) CDE, and Network+M4b."""
+    # 1. R1-P1-1: aging_dementia ClinicalCalendarShock propagates into Oracle death risk
+    shock_ag = ClinicalCalendarShock("2018-01-01", "2020-12-31", "aging_dementia", 12.0)
+    sim_ag_base = Simulation(
+        population=Population(
+            n=150, calendar=("2016-01-01", "2024-12-31"), age_dist="elderly_medicare"
+        ),
+        clinical=ClinicalModel.general_population(background_cloud_size=0),
+        site=SiteProfile.preset("gp"),
+        seed=1301,
+    )
+    sim_ag_sh = Simulation(
+        population=Population(
+            n=150, calendar=("2016-01-01", "2024-12-31"), age_dist="elderly_medicare"
+        ),
+        clinical=ClinicalModel.general_population(
+            background_cloud_size=0, calendar_shocks=(shock_ag,)
+        ),
+        site=SiteProfile.preset("gp"),
+        seed=1301,
+    )
+    with (
+        sim_ag_base.generate(tmp_path / "ag_base", oracle=True) as rb,
+        sim_ag_sh.generate(tmp_path / "ag_sh", oracle=True) as rs,
+    ):
+        assert rb.oracle is not None and rs.oracle is not None
+        p_b = rb.oracle.person_table()
+        p_s = rs.oracle.person_table()
+        t0 = date(2018, 1, 1)
+        alive = [
+            int(pid)
+            for pid, d1, d2 in zip(
+                p_b["person_id"].to_pylist(),
+                p_b["true_death_date"].to_pylist(),
+                p_s["true_death_date"].to_pylist(),
+                strict=True,
+            )
+            if (d1 is None or d1 > t0) and (d2 is None or d2 > t0)
+        ][:40]
+        coh = pa.table(
+            {
+                "person_id": pa.array(alive, type=pa.int64()),
+                "cohort_start_date": pa.array([t0] * len(alive), type=pa.date32()),
+            }
+        )
+        r_base = rb.oracle.predict_risk(coh, "death", horizon_days=1095.0)["true_risk"].to_numpy()
+        r_sh = rs.oracle.predict_risk(coh, "death", horizon_days=1095.0)["true_risk"].to_numpy()
+        assert float(np.mean(r_sh)) > 1.25 * float(np.mean(r_base))
+
+    # 2. R1-P1-3: Pre-index SCCS exposure elevates future SCCS event & mortality risk in Oracle
+    sccs_cfg = SccsScenarioConfig.clean(
+        true_irr=6.0,
+        exposure_annual_rate=0.8,
+        baseline_outcome_annual_rate=0.05,
+        risk_window_days=(1, 28),
+    ).with_event_dependent_observation(mortality_log_hr=4.0, days=30)
+    sim_sccs = Simulation(
+        population=Population(n=250, calendar=("2016-01-01", "2024-12-31")),
+        clinical=ClinicalModel.general_population(background_cloud_size=0).with_sccs(sccs_cfg),
+        site=SiteProfile.preset("linked"),
+        seed=1302,
+    )
+    with sim_sccs.generate(tmp_path / "sccs_hist", oracle=True) as r_sc:
+        assert r_sc.oracle is not None
+        p_tbl = r_sc.oracle.person_table()
+        t_tbl = r_sc.oracle.treatment_table()
+        d_tbl = r_sc.oracle.disease_onset_table()
+        deaths = {
+            int(pid): dd
+            for pid, dd in zip(
+                p_tbl["person_id"].to_pylist(),
+                p_tbl["true_death_date"].to_pylist(),
+                strict=True,
+            )
+        }
+        sccs_evs_by_pid: dict[int, list[date]] = {}
+        for pid, pw, od in zip(
+            d_tbl["person_id"].to_pylist(),
+            d_tbl["pathway"].to_pylist(),
+            d_tbl["true_onset_date"].to_pylist(),
+            strict=True,
+        ):
+            if pw == "sccs":
+                sccs_evs_by_pid.setdefault(int(pid), []).append(od)
+        exp_candidates: list[tuple[int, date]] = []
+        seen_p: set[int] = set()
+        for pid, pw, idx_d in zip(
+            t_tbl["person_id"].to_pylist(),
+            t_tbl["pathway"].to_pylist(),
+            t_tbl["index_date"].to_pylist(),
+            strict=True,
+        ):
+            pid_i = int(pid)
+            if (
+                pw == "sccs"
+                and pid_i not in seen_p
+                and idx_d >= date(2017, 1, 1)
+                and idx_d <= date(2024, 1, 1)
+                and (deaths[pid_i] is None or deaths[pid_i] > idx_d)
+                and all(ev > idx_d for ev in sccs_evs_by_pid.get(pid_i, ()))
+            ):
+                seen_p.add(pid_i)
+                exp_candidates.append((pid_i, idx_d))
+                if len(exp_candidates) >= 25:
+                    break
+        assert len(exp_candidates) >= 10
+        coh_exp = pa.table(
+            {
+                "person_id": pa.array([c[0] for c in exp_candidates], type=pa.int64()),
+                "cohort_start_date": pa.array([c[1] for c in exp_candidates], type=pa.date32()),
+            }
+        )
+        coh_ctrl = pa.table(
+            {
+                "person_id": pa.array([c[0] for c in exp_candidates], type=pa.int64()),
+                "cohort_start_date": pa.array(
+                    [c[1] - timedelta(days=90) for c in exp_candidates], type=pa.date32()
+                ),
+            }
+        )
+        d_exp = r_sc.oracle.predict_risk(coh_exp, "death", horizon_days=30.0)[
+            "true_risk"
+        ].to_numpy()
+        d_ctrl = r_sc.oracle.predict_risk(coh_ctrl, "death", horizon_days=30.0)[
+            "true_risk"
+        ].to_numpy()
+        assert float(np.mean(d_exp)) > 1.15 * float(np.mean(d_ctrl))
+        # 1-day horizon evaluates cleanly without error
+        d_1d = r_sc.oracle.predict_risk(coh_exp, "death", horizon_days=1.0)["true_risk"].to_numpy()
+        assert np.all(np.isfinite(d_1d))
+
+    # 3. R1-P1-4: do(no_nsaid) holds baseline PPI constant (Controlled Direct Effect parity)
+    sim_cde = Simulation(
+        population=Population(n=600, calendar=("2016-01-01", "2024-12-31")),
+        clinical=ClinicalModel.general_population(background_cloud_size=0),
+        site=SiteProfile.preset("gp"),
+        seed=1303,
+    )
+    with sim_cde.generate(tmp_path / "cde_ppi", oracle=True) as r_cde:
+        assert r_cde.oracle is not None
+        con = r_cde.to_duckdb(":memory:", materialize=False)
+        try:
+            ppi_nsaid_rows = con.execute(
+                """
+                SELECT DISTINCT n.person_id, n.index_date
+                FROM oracle.oracle_treatment n
+                JOIN oracle.oracle_treatment p
+                  ON p.person_id = n.person_id
+                 AND p.pathway = 'oa_nsaid_gibleed'
+                 AND p.ingredient_concept_id = 923645
+                 AND p.index_date <= n.index_date
+                 AND p.stop_date > n.index_date
+                JOIN oracle.oracle_person op ON op.person_id = n.person_id
+                WHERE n.pathway = 'oa_nsaid_gibleed'
+                  AND n.ingredient_concept_id IN (1118084, 1124300, 1115008, 1177480)
+                  AND (op.true_death_date IS NULL OR op.true_death_date > n.index_date)
+                LIMIT 30
+                """
+            ).fetchall()
+        finally:
+            con.close()
+        assert len(ppi_nsaid_rows) >= 10
+        coh_ppi = pa.table(
+            {
+                "person_id": pa.array([int(r[0]) for r in ppi_nsaid_rows], type=pa.int64()),
+                "cohort_start_date": pa.array([r[1] for r in ppi_nsaid_rows], type=pa.date32()),
+            }
+        )
+        h_cel = r_cde.oracle.predict_risk(
+            coh_ppi, "gi_bleed", horizon_days=1.0, intervention="celecoxib"
+        )["true_annual_hazard"].to_numpy()
+        h_no = r_cde.oracle.predict_risk(
+            coh_ppi, "gi_bleed", horizon_days=1.0, intervention="no_nsaid"
+        )["true_annual_hazard"].to_numpy()
+        expected_cde_hr = r_cde.oracle.true_hr("gi_bleed", "celecoxib", "no_nsaid")
+        assert float(np.max(np.abs((h_cel / h_no) - expected_cde_hr))) < 1e-12
+        me_cde = r_cde.oracle.marginal_effect(
+            coh_ppi, "gi_bleed", "celecoxib", "no_nsaid", horizon_days=365.0
+        )
+        assert me_cde.pseudo_true_marginal_log_hr == pytest.approx(
+            math.log(expected_cde_hr), abs=0.05
+        )
+
+    # 4. R1-P1-2 & R3-P2-6: Disjoint Loratadine vs Cetirizine + NetworkSimulation M4b/M5 integration
+    rich_clin = ClinicalModel.general_population(
+        background_cloud_size=50,
+        drug_utilization=DrugUtilizationConfig.realistic(),
+        sccs=SccsScenarioConfig.clean(true_irr=2.0),
+        nonlinear_hazards=NonlinearHazardConfig.default_coupled(),
+        custom_tcos=(CustomTcoPathway.positive_control("pc_clean", true_hr=2.0),),
+    )
+    net_m4b = NetworkSimulation(
+        sites=(
+            NetworkSite(
+                site_id="s_ehr",
+                population=Population(
+                    n=120, calendar=("2018-01-01", "2023-12-31"), age_dist="elderly_medicare"
+                ),
+                clinical=rich_clin,
+                site=SiteProfile.preset("ehr").with_inpatient(InpatientConfig.realistic()),
+            ),
+            NetworkSite(
+                site_id="s_claims",
+                population=Population(n=120, calendar=("2018-01-01", "2023-12-31")),
+                clinical=rich_clin,
+                site=SiteProfile.preset("claims"),
+            ),
+        ),
+        population_mode="independent",
+        seed=1304,
+    )
+    cfg_net = tmp_path / "net_m4b.json"
+    net_m4b.to_config(cfg_net)
+    net_rt = NetworkSimulation.from_config(cfg_net)
+    with net_rt.generate(tmp_path / "net_m4b_out", oracle=True) as nrun:
+        for sid, srun in nrun.runs.items():
+            dqd = validate_parquet(srun.parquet_dir)
+            assert dqd.passed, f"Network M4b/M5 site {sid} DQD failed: {dqd.failed_checks()}"
+        # Verify zero Loratadine/Cetirizine contamination outside custom_tco:pc_clean
+        con_e = nrun.runs["s_ehr"].to_duckdb(":memory:", materialize=False)
+        try:
+            leaked = con_e.execute(
+                """
+                SELECT COUNT(*) FROM oracle.oracle_treatment
+                WHERE ingredient_concept_id IN (1107830, 1149196)
+                  AND pathway <> 'custom_tco:pc_clean'
+                """
+            ).fetchone()
+            assert leaked is not None and leaked[0] == 0
+        finally:
+            con_e.close()

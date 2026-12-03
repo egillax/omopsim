@@ -85,12 +85,22 @@ pub fn write_embedded_core_vocab(cdm_dir: &Path, is_v55: bool) -> Result<(), Str
     fs::create_dir_all(cdm_dir)
         .map_err(|e| format!("failed to create {}: {e}", cdm_dir.display()))?;
     for (name, bytes) in V54_CORE_VOCAB_FILES {
-        fs::write(cdm_dir.join(name), bytes)
+        let dst = cdm_dir.join(name);
+        if dst.symlink_metadata().is_ok() {
+            fs::remove_file(&dst)
+                .map_err(|e| format!("failed to replace {name}: {e}"))?;
+        }
+        fs::write(&dst, bytes)
             .map_err(|e| format!("failed to write embedded {name}: {e}"))?;
     }
     if is_v55 {
         for (name, bytes) in V55_EXTRA_CORE_VOCAB_FILES {
-            fs::write(cdm_dir.join(name), bytes)
+            let dst = cdm_dir.join(name);
+            if dst.symlink_metadata().is_ok() {
+                fs::remove_file(&dst)
+                    .map_err(|e| format!("failed to replace {name}: {e}"))?;
+            }
+            fs::write(&dst, bytes)
                 .map_err(|e| format!("failed to write embedded {name}: {e}"))?;
         }
     } else {

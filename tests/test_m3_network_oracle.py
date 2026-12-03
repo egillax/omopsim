@@ -619,24 +619,20 @@ def test_network_oracle_validation_errors(tmp_path: Path) -> None:
             scale="risk_difference",
         )
 
-    # Zero comparator risk (r0 == 0 at calendar_end -> zero remaining follow-up) fails loudly
-    zero_risk_cohorts = {
-        "s1": {"person_id": [1, 2, 3], "cohort_start_date": ["2020-12-31"] * 3},
-        "s2": {"person_id": [1, 2, 3], "cohort_start_date": ["2020-12-31"] * 3},
-    }
+    # Zero comparator risk (disabled negative control -> target_blocked -> r0 == 0) fails loudly
     with pytest.raises(SpecificationError, match="risk_ratio is undefined"):
         net.network_true_effect(
-            outcome="gi_bleed",
+            outcome="negative_control:0",
             target="celecoxib",
             comparator="non_selective_nsaid",
-            cohorts_by_site=zero_risk_cohorts,
+            cohorts_by_site=valid_cohorts,
             scale="risk_ratio",
         )
     with pytest.raises(SpecificationError, match="log_risk_ratio is undefined"):
         net.network_true_effect(
-            outcome="gi_bleed",
+            outcome="negative_control:0",
             target="celecoxib",
             comparator="non_selective_nsaid",
-            cohorts_by_site=zero_risk_cohorts,
+            cohorts_by_site=valid_cohorts,
             scale="log_risk_ratio",
         )

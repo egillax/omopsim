@@ -16,6 +16,7 @@ _VALID_AGE_DISTS: frozenset[str] = frozenset(
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_POPULATION_N = 100_000_000
+_MAX_INT64 = (1 << 63) - 1
 
 
 def _parse_strict_iso_date(raw: str) -> date:
@@ -113,10 +114,17 @@ class Population:
                 f"Population.person_id_offset must be a non-negative integer, "
                 f"got {self.person_id_offset!r}"
             )
+        if self.person_id_offset + self.n > _MAX_INT64:
+            raise SpecificationError(
+                f"Population.person_id_offset ({self.person_id_offset}) + n ({self.n}) "
+                f"exceeds int64 limit ({_MAX_INT64})"
+            )
 
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> Population:
         """Reconstruct a validated ``Population`` from a spec or config dictionary."""
+        if not isinstance(data, dict):
+            raise SpecificationError(f"population must be a mapping, got {type(data).__name__}")
         if "calendar" in data:
             raw_cal = data["calendar"]
             if not isinstance(raw_cal, (list, tuple)) or len(raw_cal) != 2:

@@ -42,14 +42,14 @@ _NON_SELECTIVE_NSAID_INGS: tuple[int, ...] = (1_124_300, 1_115_008, 1_177_480)
 _GI_BLEED_CID: int = 192_671
 _PC_NAME: str = "pc_2x"
 _PC_TRUE_HR: float = 2.0
-# Clean RxNorm concepts for pc_2x that do NOT collide with Pneumonia Amoxicillin (1713332):
-# Prednisone (1551170 / 1551099, 0% background when SCCS disabled) vs
-# Donepezil (40223778 / 715997), outcome Acute Hepatic Failure (4245975).
-_PC_TARGET_DRUG: int = 1_551_170
-_PC_TARGET_ING: int = 1_551_099
-_PC_COMPARATOR_DRUG: int = 40_223_778
-_PC_COMPARATOR_ING: int = 715_997
-_PC_OUTCOME_CID: int = 4_245_975
+# Clean, disjoint RxNorm concepts for pc_2x that do NOT collide with any built-in clinical
+# pathway or SCCS exposure: Loratadine 10 MG Oral Tablet (1107882 / 1107830) vs
+# Cetirizine hydrochloride 10 MG Oral Tablet (40228214 / 1149196), outcome Hemiplegia (374022).
+_PC_TARGET_DRUG: int = 1_107_882
+_PC_TARGET_ING: int = 1_107_830
+_PC_COMPARATOR_DRUG: int = 40_228_214
+_PC_COMPARATOR_ING: int = 1_149_196
+_PC_OUTCOME_CID: int = 374_022
 
 __all__ = ["run_causal_bench"]
 

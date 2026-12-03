@@ -147,9 +147,9 @@
     if (any(!is.finite(raw_pid)) || any(raw_pid != floor(raw_pid))) {
       stop("`cohort` person_id/subject_id column must contain integer values.", call. = FALSE)
     }
-    if (any(abs(raw_pid) > 9007199254740992)) {
+    if (any(abs(raw_pid) > 9007199254740991)) {
       stop(
-        "`cohort` numeric person_id values exceed exact IEEE-754 double precision (2^53); ",
+        "`cohort` numeric person_id values exceed exact IEEE-754 double precision (2^53 - 1); ",
         "pass `person_id` as character or bit64::integer64 instead.",
         call. = FALSE
       )
@@ -203,7 +203,7 @@
 #' Preserves timezone-local calendar dates for `POSIXt` inputs and lossless 64-bit
 #' `person_id` precision (returning `integer` when numeric/integer inputs fit in
 #' 32-bit integers, `bit64::integer64` for `integer64` inputs, and exact `character`
-#' for `character` inputs or values exceeding `2^53`).
+#' for `character` inputs or values exceeding `2^53 - 1`).
 #'
 #' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or a character
 #'   path to an `oracle/` directory or dataset root containing `oracle/`.

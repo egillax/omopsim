@@ -1271,6 +1271,25 @@ _DRUGS: tuple[_DrugEntry, ...] = (
         "pantoprazole 40 MG Delayed Release Oral Tablet",
         40.0,
     ),
+    # Dedicated collision-free active-comparator pair for CustomTcoPathway positive controls
+    _DrugEntry(
+        1107830,
+        "28889",
+        "loratadine",
+        1107882,
+        "311372",
+        "loratadine 10 MG Oral Tablet",
+        10.0,
+    ),
+    _DrugEntry(
+        1149196,
+        "20610",
+        "cetirizine",
+        40228214,
+        "1014678",
+        "cetirizine hydrochloride 10 MG Oral Tablet",
+        10.0,
+    ),
 )
 
 # ---------------------------------------------------------------------------

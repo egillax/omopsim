@@ -57,14 +57,123 @@
 }
 
 .quote_duckdb_catalog <- function(catalog) {
-  if (grepl("^[A-Za-z_][A-Za-z0-9_]*$", catalog)) {
-    catalog
-  } else {
-    paste0('"', gsub('"', '""', catalog, fixed = TRUE), '"')
-  }
+  paste0('"', gsub('"', '""', catalog, fixed = TRUE), '"')
 }
 
-.read_oracle_parquet_dir <- function(orcDir) {
+.read_oracle_duckdb_table <- function(
+    con,
+    source_sql,
+    tbl,
+    has_bit64 = requireNamespace("bit64", quietly = TRUE)) {
+  desc <- DBI::dbGetQuery(con, sprintf("DESCRIBE SELECT * FROM %s", source_sql))
+  if (nrow(desc) == 0L) {
+    return(DBI::dbGetQuery(con, sprintf("SELECT * FROM %s", source_sql)))
+  }
+  col_names <- as.character(desc$column_name)
+  col_types <- toupper(trimws(as.character(desc$column_type)))
+  q_cols <- vapply(
+    col_names,
+    function(cn) as.character(DBI::dbQuoteIdentifier(con, cn)),
+    character(1)
+  )
+
+  # Unsigned 64-bit and 128-bit integers cannot be losslessly represented in
+  # signed bit64::integer64 or double; always cast them to VARCHAR.
+  cast_to_chr <- col_types %in% c("UBIGINT", "HUGEINT", "UHUGEINT")
+  if (identical(tbl, "oracle_metadata")) {
+    cast_to_chr[tolower(col_names) == "seed"] <- TRUE
+  }
+
+  if (!isTRUE(has_bit64)) {
+    bigint_idx <- which(!cast_to_chr & col_types %in% c("BIGINT", "INT8"))
+    if (length(bigint_idx) > 0L) {
+      chk_exprs <- vapply(
+        seq_along(bigint_idx),
+        function(k) {
+          qc <- q_cols[[bigint_idx[[k]]]]
+          sprintf(
+            "COALESCE(BOOL_OR(%s > 9007199254740991 OR %s < -9007199254740991), FALSE) AS c_%d",
+            qc, qc, k
+          )
+        },
+        character(1)
+      )
+      chk <- DBI::dbGetQuery(
+        con,
+        sprintf("SELECT %s FROM %s", paste(chk_exprs, collapse = ", "), source_sql)
+      )
+      if (nrow(chk) == 1L) {
+        for (k in seq_along(bigint_idx)) {
+          if (isTRUE(chk[[k]][1L])) {
+            cast_to_chr[bigint_idx[[k]]] <- TRUE
+          }
+        }
+      }
+    }
+  }
+
+  sel_exprs <- ifelse(cast_to_chr, sprintf("CAST(%s AS VARCHAR) AS %s", q_cols, q_cols), q_cols)
+  DBI::dbGetQuery(
+    con,
+    sprintf("SELECT %s FROM %s", paste(sel_exprs, collapse = ", "), source_sql)
+  )
+}
+
+.read_oracle_sqlite_table <- function(
+    con,
+    tbl,
+    has_bit64 = requireNamespace("bit64", quietly = TRUE)) {
+  q_tbl <- as.character(DBI::dbQuoteIdentifier(con, tbl))
+  info <- DBI::dbGetQuery(con, sprintf("PRAGMA table_info(%s)", q_tbl))
+  if (nrow(info) == 0L) {
+    return(DBI::dbGetQuery(con, sprintf("SELECT * FROM %s", q_tbl)))
+  }
+  col_names <- as.character(info$name)
+  col_types <- toupper(trimws(as.character(info$type)))
+  q_cols <- vapply(
+    col_names,
+    function(cn) as.character(DBI::dbQuoteIdentifier(con, cn)),
+    character(1)
+  )
+
+  cast_to_text <- rep(FALSE, length(col_names))
+  if (identical(tbl, "oracle_metadata")) {
+    cast_to_text[tolower(col_names) == "seed"] <- TRUE
+  }
+
+  if (!isTRUE(has_bit64)) {
+    int_idx <- which(!cast_to_text & (!nzchar(col_types) | grepl("INT|NUM", col_types)))
+    if (length(int_idx) > 0L) {
+      chk_exprs <- vapply(
+        seq_along(int_idx),
+        function(k) {
+          qc <- q_cols[[int_idx[[k]]]]
+          sprintf(
+            "COALESCE(MAX(CASE WHEN typeof(%s) = 'integer' AND (%s > 9007199254740991 OR %s < -9007199254740991) THEN 1 ELSE 0 END), 0) AS c_%d",
+            qc, qc, qc, k
+          )
+        },
+        character(1)
+      )
+      chk <- DBI::dbGetQuery(
+        con,
+        sprintf("SELECT %s FROM %s", paste(chk_exprs, collapse = ", "), q_tbl)
+      )
+      if (nrow(chk) == 1L) {
+        for (k in seq_along(int_idx)) {
+          if (isTRUE(as.integer(chk[[k]][1L]) == 1L)) {
+            cast_to_text[int_idx[[k]]] <- TRUE
+          }
+        }
+      }
+    }
+  }
+
+  sel_exprs <- ifelse(cast_to_text, sprintf("CAST(%s AS TEXT) AS %s", q_cols, q_cols), q_cols)
+  DBI::dbGetQuery(con, sprintf("SELECT %s FROM %s", paste(sel_exprs, collapse = ", "), q_tbl))
+}
+
+.read_oracle_parquet_dir <- function(orcDir, has_bit64 = requireNamespace("bit64", quietly = TRUE)) {
   if (!dir.exists(orcDir)) {
     return(NULL)
   }
@@ -74,21 +183,27 @@
   if (length(present) == 0L) {
     return(NULL)
   }
-  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:")
+  has_bit64 <- isTRUE(has_bit64)
+  con <- DBI::dbConnect(
+    duckdb::duckdb(),
+    dbdir = ":memory:",
+    bigint = if (has_bit64) "integer64" else "numeric"
+  )
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
   out <- list()
   for (tbl in present) {
     f <- file.path(orcDir, paste0(tbl, ".parquet"))
-    out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM read_parquet(%s)", .sql_quote_path(f)))
+    src_sql <- sprintf("read_parquet(%s)", .sql_quote_path(f))
+    out[[tbl]] <- .read_oracle_duckdb_table(con, src_sql, tbl, has_bit64 = has_bit64)
   }
   out
 }
 
 #' Build HADES-ready `DatabaseConnector` connection details and schema names
 #'
-#' Automatically handles DuckDB's catalog-qualified schemas (`<catalog>.main` and
-#' `<catalog>.results`, properly double-quoted when filenames contain hyphens,
-#' spaces, or other non-identifier characters) required by HADES packages such as
+#' Automatically handles DuckDB's catalog-qualified schemas (`"<catalog>".main` and
+#' `"<catalog>".results`, always double-quoted so filenames with hyphens, spaces,
+#' or SQL keywords work cleanly) required by HADES packages such as
 #' `CohortMethod`, `PatientLevelPrediction`, `CohortGenerator`, and `Strategus`.
 #'
 #' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or path to a `.duckdb`/`.sqlite` file.
@@ -232,11 +347,17 @@ omopsimOracleTables <- function(x) {
   }
 
   if (is.character(x) && length(x) == 1L && !is.na(x) && file.exists(x)) {
+    has_bit64 <- requireNamespace("bit64", quietly = TRUE)
     if (.is_sqlite_file(x) || grepl("\\.(sqlite|sqlite3)$", x, ignore.case = TRUE)) {
       if (!requireNamespace("RSQLite", quietly = TRUE)) {
         stop("Package `RSQLite` is required to read oracle tables from SQLite files.", call. = FALSE)
       }
-      con <- DBI::dbConnect(RSQLite::SQLite(), dbname = x, flags = RSQLite::SQLITE_RO)
+      con <- DBI::dbConnect(
+        RSQLite::SQLite(),
+        dbname = x,
+        flags = RSQLite::SQLITE_RO,
+        bigint = if (has_bit64) "integer64" else "numeric"
+      )
       on.exit(DBI::dbDisconnect(con), add = TRUE)
       existing <- DBI::dbListTables(con)
       found <- intersect(.OMOP_ORACLE_ALLOWED_TABLES, existing)
@@ -245,13 +366,17 @@ omopsimOracleTables <- function(x) {
       }
       out <- list()
       for (tbl in found) {
-        q_tbl <- as.character(DBI::dbQuoteIdentifier(con, tbl))
-        out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM %s", q_tbl))
+        out[[tbl]] <- .read_oracle_sqlite_table(con, tbl, has_bit64 = has_bit64)
       }
       return(out)
     }
 
-    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = x, read_only = TRUE)
+    con <- DBI::dbConnect(
+      duckdb::duckdb(),
+      dbdir = x,
+      read_only = TRUE,
+      bigint = if (has_bit64) "integer64" else "numeric"
+    )
     on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     existing <- DBI::dbGetQuery(
       con,
@@ -263,7 +388,12 @@ omopsimOracleTables <- function(x) {
     }
     out <- list()
     for (tbl in found) {
-      out[[tbl]] <- DBI::dbGetQuery(con, sprintf("SELECT * FROM %s", .quote_schema_table(con, "oracle", tbl)))
+      out[[tbl]] <- .read_oracle_duckdb_table(
+        con,
+        .quote_schema_table(con, "oracle", tbl),
+        tbl,
+        has_bit64 = has_bit64
+      )
     }
     return(out)
   }

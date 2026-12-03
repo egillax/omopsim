@@ -643,7 +643,11 @@ class NetworkSimulation:
             raise SpecificationError(
                 f"NetworkSimulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if isinstance(self.dgp_version, bool) or self.dgp_version not in (1, 2):
+        if (
+            isinstance(self.dgp_version, bool)
+            or not isinstance(self.dgp_version, int)
+            or self.dgp_version not in (1, 2)
+        ):
             raise SpecificationError(
                 f"NetworkSimulation.dgp_version must be 1 or 2, got {self.dgp_version!r}"
             )
@@ -1357,11 +1361,17 @@ class NetworkSimulation:
                 raise SpecificationError(f"Network config in {src_path} must be a mapping")
             data = loaded
 
-        if "schema_version" in data and data["schema_version"] != NETWORK_CONFIG_SCHEMA_VERSION:
-            raise SpecificationError(
-                f"Unsupported network schema_version {data['schema_version']!r} "
-                f"(expected {NETWORK_CONFIG_SCHEMA_VERSION})"
-            )
+        if "schema_version" in data:
+            sv = data["schema_version"]
+            if (
+                isinstance(sv, bool)
+                or not isinstance(sv, int)
+                or sv != NETWORK_CONFIG_SCHEMA_VERSION
+            ):
+                raise SpecificationError(
+                    f"Unsupported network schema_version {sv!r} "
+                    f"(expected {NETWORK_CONFIG_SCHEMA_VERSION})"
+                )
 
         raw_sites = data.get("sites")
         if not isinstance(raw_sites, (list, tuple)) or not raw_sites:

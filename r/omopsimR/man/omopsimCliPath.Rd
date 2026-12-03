@@ -13,7 +13,8 @@ omopsimCliPath(path = NULL)
 Normalized path to the `omopsim-cli` executable.
 }
 \description{
-Searches (in order): explicit `path`, `OMOPSIM_CLI` environment variable,
-`PATH`, and a local source-tree build (`rust/target/release/omopsim-cli`,
-with `.exe` suffix on Windows).
+If an explicit `path` is provided, validates that it exists and is executable
+(failing fast instead of silently falling back). Otherwise searches (in order):
+`OMOPSIM_CLI` environment variable, `PATH`, and a local source-tree build
+(`rust/target/release/omopsim-cli`, with `.exe` suffix on Windows).
 }

@@ -11,6 +11,35 @@ from typing import Any
 from omopsim._errors import SpecificationError
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MAX_INT32: int = (1 << 31) - 1
+_PRIMARY_OUTCOME_CONCEPT_IDS: frozenset[int] = frozenset({192_671, 443_454, 312_327})
+
+
+def _require_mapping(val: Any, label: str) -> dict[str, Any]:  # noqa: ANN401
+    if not isinstance(val, dict):
+        raise SpecificationError(f"{label} must be a mapping, got {type(val).__name__}")
+    return val
+
+
+def _require_optional_mapping(data: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    raw = data.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SpecificationError(f"{label} must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _require_str(val: Any, label: str) -> str:  # noqa: ANN401
+    if not isinstance(val, str):
+        raise SpecificationError(f"{label} must be a string, got {val!r}")
+    return val
+
+
+def _require_key(data: dict[str, Any], key: str, ctx: str) -> Any:  # noqa: ANN401
+    if key not in data:
+        raise SpecificationError(f"{ctx} requires {key!r}")
+    return data[key]
 
 
 def _validate_iso_date(raw: str, label: str) -> date:
@@ -114,15 +143,27 @@ class PathwayOverride:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> PathwayOverride:
         """Reconstruct a validated ``PathwayOverride`` from a spec or config dictionary."""
-        if "pathway" not in data:
-            raise SpecificationError("PathwayOverride config requires 'pathway'")
-        raw_hr = data.get("true_log_hr")
-        raw_cs = data.get("confounding_strength")
+        mapping = _require_mapping(data, "PathwayOverride config")
+        raw_pathway = _require_str(
+            _require_key(mapping, "pathway", "PathwayOverride config"),
+            "pathway_override.pathway",
+        )
+        raw_hr = mapping.get("true_log_hr")
+        raw_cs = mapping.get("confounding_strength")
         return cls(
-            pathway=str(data["pathway"]),
-            prevalence_multiplier=float(data.get("prevalence_multiplier", 1.0)),
-            true_log_hr=None if raw_hr is None else float(raw_hr),
-            confounding_strength=None if raw_cs is None else float(raw_cs),
+            pathway=raw_pathway,
+            prevalence_multiplier=_require_float(
+                mapping.get("prevalence_multiplier", 1.0),
+                "pathway_override.prevalence_multiplier",
+            ),
+            true_log_hr=(
+                None if raw_hr is None else _require_float(raw_hr, "pathway_override.true_log_hr")
+            ),
+            confounding_strength=(
+                None
+                if raw_cs is None
+                else _require_float(raw_cs, "pathway_override.confounding_strength")
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -171,11 +212,24 @@ class ClinicalCalendarShock:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> ClinicalCalendarShock:
         """Reconstruct a validated ``ClinicalCalendarShock`` from a dictionary."""
+        mapping = _require_mapping(data, "ClinicalCalendarShock config")
         return cls(
-            start_date=str(data["start_date"]),
-            end_date=str(data["end_date"]),
-            pathway=str(data["pathway"]),
-            hazard_multiplier=float(data.get("hazard_multiplier", 1.0)),
+            start_date=_require_str(
+                _require_key(mapping, "start_date", "ClinicalCalendarShock config"),
+                "clinical_calendar_shock.start_date",
+            ),
+            end_date=_require_str(
+                _require_key(mapping, "end_date", "ClinicalCalendarShock config"),
+                "clinical_calendar_shock.end_date",
+            ),
+            pathway=_require_str(
+                _require_key(mapping, "pathway", "ClinicalCalendarShock config"),
+                "clinical_calendar_shock.pathway",
+            ),
+            hazard_multiplier=_require_float(
+                mapping.get("hazard_multiplier", 1.0),
+                "clinical_calendar_shock.hazard_multiplier",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -250,30 +304,31 @@ class DrugUtilizationConfig:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> DrugUtilizationConfig:
         """Reconstruct a validated ``DrugUtilizationConfig`` from a dictionary."""
+        mapping = _require_mapping(data, "clinical.drug_utilization")
         return cls(
-            enabled=_require_bool(data.get("enabled", False), "drug_utilization.enabled"),
+            enabled=_require_bool(mapping.get("enabled", False), "drug_utilization.enabled"),
             acei_to_arb_switch_prob=_require_float(
-                data.get("acei_to_arb_switch_prob", 0.0),
+                mapping.get("acei_to_arb_switch_prob", 0.0),
                 "drug_utilization.acei_to_arb_switch_prob",
             ),
             warfarin_to_doac_switch_prob=_require_float(
-                data.get("warfarin_to_doac_switch_prob", 0.0),
+                mapping.get("warfarin_to_doac_switch_prob", 0.0),
                 "drug_utilization.warfarin_to_doac_switch_prob",
             ),
             metformin_titration_prob=_require_float(
-                data.get("metformin_titration_prob", 0.0),
+                mapping.get("metformin_titration_prob", 0.0),
                 "drug_utilization.metformin_titration_prob",
             ),
             statin_titration_prob=_require_float(
-                data.get("statin_titration_prob", 0.0),
+                mapping.get("statin_titration_prob", 0.0),
                 "drug_utilization.statin_titration_prob",
             ),
             stockpiling_prob=_require_float(
-                data.get("stockpiling_prob", 0.0),
+                mapping.get("stockpiling_prob", 0.0),
                 "drug_utilization.stockpiling_prob",
             ),
             gap_noise_scale=_require_float(
-                data.get("gap_noise_scale", 1.0),
+                mapping.get("gap_noise_scale", 1.0),
                 "drug_utilization.gap_noise_scale",
             ),
         )
@@ -340,33 +395,42 @@ class SccsScenarioConfig:
             )
         if (
             isinstance(self.exposure_duration_days, bool)
+            or not isinstance(self.exposure_duration_days, int)
             or not 1 <= self.exposure_duration_days <= 60
         ):
             raise SpecificationError(
-                f"exposure_duration_days must be in 1..=60 (DQD safe), "
-                f"got {self.exposure_duration_days}"
+                f"exposure_duration_days must be an integer in 1..=60 (DQD safe), "
+                f"got {self.exposure_duration_days!r}"
             )
         if (
             isinstance(self.exposure_min_gap_days, bool)
+            or not isinstance(self.exposure_min_gap_days, int)
             or not 0 <= self.exposure_min_gap_days <= 365
         ):
             raise SpecificationError(
-                f"exposure_min_gap_days must be in 0..=365, got {self.exposure_min_gap_days}"
+                f"exposure_min_gap_days must be an integer in 0..=365, "
+                f"got {self.exposure_min_gap_days!r}"
             )
         if (
             isinstance(self.risk_window_start_days, bool)
+            or not isinstance(self.risk_window_start_days, int)
             or isinstance(self.risk_window_end_days, bool)
+            or not isinstance(self.risk_window_end_days, int)
             or self.risk_window_start_days < 0
             or self.risk_window_end_days < self.risk_window_start_days
             or self.risk_window_end_days > 365
         ):
             raise SpecificationError(
-                "risk_window_start_days..=risk_window_end_days must satisfy "
+                "risk_window_start_days..=risk_window_end_days must be integers satisfying "
                 "0 <= start <= end <= 365"
             )
-        if isinstance(self.refractory_days, bool) or not 0 <= self.refractory_days <= 90:
+        if (
+            isinstance(self.refractory_days, bool)
+            or not isinstance(self.refractory_days, int)
+            or not 0 <= self.refractory_days <= 90
+        ):
             raise SpecificationError(
-                f"refractory_days must be in 0..=90, got {self.refractory_days}"
+                f"refractory_days must be an integer in 0..=90, got {self.refractory_days!r}"
             )
         for lbl, amp in (
             ("seasonality_amp_exposure", self.seasonality_amp_exposure),
@@ -384,11 +448,12 @@ class SccsScenarioConfig:
             )
         if (
             isinstance(self.event_exposure_deferral_days, bool)
+            or not isinstance(self.event_exposure_deferral_days, int)
             or not 0 <= self.event_exposure_deferral_days <= 180
         ):
             raise SpecificationError(
-                f"event_exposure_deferral_days must be in 0..=180, "
-                f"got {self.event_exposure_deferral_days}"
+                f"event_exposure_deferral_days must be an integer in 0..=180, "
+                f"got {self.event_exposure_deferral_days!r}"
             )
         for lbl, rr in (
             ("event_exposure_deferral_rr", self.event_exposure_deferral_rr),
@@ -406,19 +471,22 @@ class SccsScenarioConfig:
             )
         if (
             isinstance(self.post_event_mortality_days, bool)
+            or not isinstance(self.post_event_mortality_days, int)
             or not 0 <= self.post_event_mortality_days <= 365
         ):
             raise SpecificationError(
-                f"post_event_mortality_days must be in 0..=365, "
-                f"got {self.post_event_mortality_days}"
+                f"post_event_mortality_days must be an integer in 0..=365, "
+                f"got {self.post_event_mortality_days!r}"
             )
         for lbl, cid in (
             ("exposure_drug_concept_id", self.exposure_drug_concept_id),
             ("exposure_ingredient_concept_id", self.exposure_ingredient_concept_id),
             ("outcome_concept_id", self.outcome_concept_id),
         ):
-            if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
-                raise SpecificationError(f"{lbl} must be a positive integer, got {cid!r}")
+            if isinstance(cid, bool) or not isinstance(cid, int) or not 1 <= cid <= _MAX_INT32:
+                raise SpecificationError(
+                    f"{lbl} must be an integer in 1..={_MAX_INT32}, got {cid!r}"
+                )
 
     @classmethod
     def disabled(cls) -> SccsScenarioConfig:
@@ -469,6 +537,7 @@ class SccsScenarioConfig:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> SccsScenarioConfig:
         """Reconstruct a validated ``SccsScenarioConfig`` from a dictionary."""
+        data = _require_mapping(data, "clinical.sccs")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "sccs.enabled"),
             true_irr=_require_float(data.get("true_irr", 1.0), "sccs.true_irr"),
@@ -597,6 +666,7 @@ class NonlinearHazardConfig:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> NonlinearHazardConfig:
         """Reconstruct a validated ``NonlinearHazardConfig`` from a dictionary."""
+        data = _require_mapping(data, "clinical.nonlinear_hazards")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "nonlinear_hazards.enabled"),
             hba1c_hinge_coef=_require_float(
@@ -645,10 +715,14 @@ class CausalScenarioConfig:
                 f"CausalScenarioConfig.pathway must be 'oa_nsaid_gibleed' or 'afib_stroke', "
                 f"got {self.pathway!r}"
             )
-        if isinstance(self.changepoint_days, bool) or not 1 <= self.changepoint_days <= 3650:
+        if (
+            isinstance(self.changepoint_days, bool)
+            or not isinstance(self.changepoint_days, int)
+            or not 1 <= self.changepoint_days <= 3650
+        ):
             raise SpecificationError(
-                f"CausalScenarioConfig.changepoint_days must be in 1..=3650, "
-                f"got {self.changepoint_days}"
+                f"CausalScenarioConfig.changepoint_days must be an integer in 1..=3650, "
+                f"got {self.changepoint_days!r}"
             )
         for lbl, opt in (("early_log_hr", self.early_log_hr), ("late_log_hr", self.late_log_hr)):
             if opt is not None and (not math.isfinite(opt) or not -10.0 <= opt <= 10.0):
@@ -674,11 +748,14 @@ class CausalScenarioConfig:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> CausalScenarioConfig:
         """Reconstruct a validated ``CausalScenarioConfig`` from a dictionary."""
+        data = _require_mapping(data, "clinical.causal_scenario")
         raw_early = data.get("early_log_hr")
         raw_late = data.get("late_log_hr")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "causal_scenario.enabled"),
-            pathway=str(data.get("pathway", "oa_nsaid_gibleed")),
+            pathway=_require_str(
+                data.get("pathway", "oa_nsaid_gibleed"), "causal_scenario.pathway"
+            ),
             early_log_hr=(
                 None
                 if raw_early is None
@@ -760,9 +837,9 @@ class CustomTcoPathway:
             ("comparator_ingredient_concept_id", self.comparator_ingredient_concept_id),
             ("outcome_concept_id", self.outcome_concept_id),
         ):
-            if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+            if isinstance(cid, bool) or not isinstance(cid, int) or not 1 <= cid <= _MAX_INT32:
                 raise SpecificationError(
-                    f"CustomTcoPathway.{lbl} must be a positive int, got {cid!r}"
+                    f"CustomTcoPathway.{lbl} must be an integer in 1..={_MAX_INT32}, got {cid!r}"
                 )
         if self.target_ingredient_concept_id == self.comparator_ingredient_concept_id:
             raise SpecificationError(
@@ -799,9 +876,13 @@ class CustomTcoPathway:
         for lbl, opt in (("early_log_hr", self.early_log_hr), ("late_log_hr", self.late_log_hr)):
             if opt is not None and (not math.isfinite(opt) or not -10.0 <= opt <= 10.0):
                 raise SpecificationError(f"{lbl} must be finite and in [-10, 10], got {opt}")
-        if isinstance(self.changepoint_days, bool) or not 1 <= self.changepoint_days <= 3650:
+        if (
+            isinstance(self.changepoint_days, bool)
+            or not isinstance(self.changepoint_days, int)
+            or not 1 <= self.changepoint_days <= 3650
+        ):
             raise SpecificationError(
-                f"changepoint_days must be in 1..=3650, got {self.changepoint_days}"
+                f"changepoint_days must be an integer in 1..=3650, got {self.changepoint_days!r}"
             )
         for lbl, val in (
             ("propensity_intercept", self.propensity_intercept),
@@ -823,17 +904,18 @@ class CustomTcoPathway:
         name: str,
         *,
         true_hr: float,
-        target_drug_concept_id: int = 1_551_170,
-        target_ingredient_concept_id: int = 1_551_099,
-        comparator_drug_concept_id: int = 40_222_834,
-        comparator_ingredient_concept_id: int = 701_322,
+        target_drug_concept_id: int = 1_107_882,
+        target_ingredient_concept_id: int = 1_107_830,
+        comparator_drug_concept_id: int = 40_228_214,
+        comparator_ingredient_concept_id: int = 1_149_196,
         outcome_concept_id: int = 374_022,
         initiation_annual_rate: float = 0.18,
         baseline_outcome_annual_rate: float = 0.03,
         treatment_stop_annual_rate: float = 0.35,
     ) -> CustomTcoPathway:
         """Build a declarative positive-control TCO pathway with known exact ``true_hr``."""
-        if not math.isfinite(true_hr) or true_hr <= 0.0:
+        hr = _require_float(true_hr, "positive_control.true_hr")
+        if not math.isfinite(hr) or hr <= 0.0:
             raise SpecificationError(f"true_hr must be finite and > 0, got {true_hr}")
         return cls(
             name=name,
@@ -844,62 +926,72 @@ class CustomTcoPathway:
             outcome_concept_id=outcome_concept_id,
             initiation_annual_rate=initiation_annual_rate,
             baseline_outcome_annual_rate=baseline_outcome_annual_rate,
-            true_log_hr=math.log(true_hr),
+            true_log_hr=math.log(hr),
             treatment_stop_annual_rate=treatment_stop_annual_rate,
         )
 
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> CustomTcoPathway:
         """Reconstruct a validated ``CustomTcoPathway`` from a dictionary."""
-        raw_early = data.get("early_log_hr")
-        raw_late = data.get("late_log_hr")
+        mapping = _require_mapping(data, "CustomTcoPathway config")
+        raw_early = mapping.get("early_log_hr")
+        raw_late = mapping.get("late_log_hr")
         return cls(
-            name=str(data["name"]),
+            name=_require_str(
+                _require_key(mapping, "name", "CustomTcoPathway config"),
+                "custom_tco.name",
+            ),
             target_drug_concept_id=_require_int(
-                data["target_drug_concept_id"], "custom_tco.target_drug_concept_id"
+                _require_key(mapping, "target_drug_concept_id", "CustomTcoPathway config"),
+                "custom_tco.target_drug_concept_id",
             ),
             target_ingredient_concept_id=_require_int(
-                data["target_ingredient_concept_id"], "custom_tco.target_ingredient_concept_id"
+                _require_key(mapping, "target_ingredient_concept_id", "CustomTcoPathway config"),
+                "custom_tco.target_ingredient_concept_id",
             ),
             comparator_drug_concept_id=_require_int(
-                data["comparator_drug_concept_id"], "custom_tco.comparator_drug_concept_id"
+                _require_key(mapping, "comparator_drug_concept_id", "CustomTcoPathway config"),
+                "custom_tco.comparator_drug_concept_id",
             ),
             comparator_ingredient_concept_id=_require_int(
-                data["comparator_ingredient_concept_id"],
+                _require_key(
+                    mapping, "comparator_ingredient_concept_id", "CustomTcoPathway config"
+                ),
                 "custom_tco.comparator_ingredient_concept_id",
             ),
             outcome_concept_id=_require_int(
-                data["outcome_concept_id"], "custom_tco.outcome_concept_id"
+                _require_key(mapping, "outcome_concept_id", "CustomTcoPathway config"),
+                "custom_tco.outcome_concept_id",
             ),
             initiation_annual_rate=_require_float(
-                data.get("initiation_annual_rate", 0.12), "custom_tco.initiation_annual_rate"
+                mapping.get("initiation_annual_rate", 0.12), "custom_tco.initiation_annual_rate"
             ),
             propensity_intercept=_require_float(
-                data.get("propensity_intercept", 0.0), "custom_tco.propensity_intercept"
+                mapping.get("propensity_intercept", 0.0), "custom_tco.propensity_intercept"
             ),
             propensity_age_coef=_require_float(
-                data.get("propensity_age_coef", 0.0), "custom_tco.propensity_age_coef"
+                mapping.get("propensity_age_coef", 0.0), "custom_tco.propensity_age_coef"
             ),
             propensity_u1_coef=_require_float(
-                data.get("propensity_u1_coef", 0.0), "custom_tco.propensity_u1_coef"
+                mapping.get("propensity_u1_coef", 0.0), "custom_tco.propensity_u1_coef"
             ),
             propensity_u_unobs_coef=_require_float(
-                data.get("propensity_u_unobs_coef", 0.0), "custom_tco.propensity_u_unobs_coef"
+                mapping.get("propensity_u_unobs_coef", 0.0), "custom_tco.propensity_u_unobs_coef"
             ),
             baseline_outcome_annual_rate=_require_float(
-                data.get("baseline_outcome_annual_rate", 0.02),
+                mapping.get("baseline_outcome_annual_rate", 0.02),
                 "custom_tco.baseline_outcome_annual_rate",
             ),
             outcome_age_coef=_require_float(
-                data.get("outcome_age_coef", 0.0), "custom_tco.outcome_age_coef"
+                mapping.get("outcome_age_coef", 0.0), "custom_tco.outcome_age_coef"
             ),
             outcome_u1_coef=_require_float(
-                data.get("outcome_u1_coef", 0.0), "custom_tco.outcome_u1_coef"
+                mapping.get("outcome_u1_coef", 0.0), "custom_tco.outcome_u1_coef"
             ),
             outcome_u_unobs_coef=_require_float(
-                data.get("outcome_u_unobs_coef", 0.0), "custom_tco.outcome_u_unobs_coef"
+                mapping.get("outcome_u_unobs_coef", 0.0), "custom_tco.outcome_u_unobs_coef"
             ),
-            true_log_hr=_require_float(data.get("true_log_hr", 0.0), "custom_tco.true_log_hr"),
+            true_log_hr=_require_float(mapping.get("true_log_hr", 0.0), "custom_tco.true_log_hr"),
             early_log_hr=(
                 None if raw_early is None else _require_float(raw_early, "custom_tco.early_log_hr")
             ),
@@ -907,16 +999,16 @@ class CustomTcoPathway:
                 None if raw_late is None else _require_float(raw_late, "custom_tco.late_log_hr")
             ),
             changepoint_days=_require_int(
-                data.get("changepoint_days", 90), "custom_tco.changepoint_days"
+                mapping.get("changepoint_days", 90), "custom_tco.changepoint_days"
             ),
             hte_age_slope=_require_float(
-                data.get("hte_age_slope", 0.0), "custom_tco.hte_age_slope"
+                mapping.get("hte_age_slope", 0.0), "custom_tco.hte_age_slope"
             ),
             hte_female_shift=_require_float(
-                data.get("hte_female_shift", 0.0), "custom_tco.hte_female_shift"
+                mapping.get("hte_female_shift", 0.0), "custom_tco.hte_female_shift"
             ),
             treatment_stop_annual_rate=_require_float(
-                data.get("treatment_stop_annual_rate", 0.50),
+                mapping.get("treatment_stop_annual_rate", 0.50),
                 "custom_tco.treatment_stop_annual_rate",
             ),
         )
@@ -1015,9 +1107,14 @@ class ClinicalModel:
                 )
             seen_nc: set[int] = set()
             for cid in self.negative_control_concepts:
-                if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+                if isinstance(cid, bool) or not isinstance(cid, int) or not 1 <= cid <= _MAX_INT32:
                     raise SpecificationError(
-                        f"negative_control_concepts must contain positive ints, got {cid!r}"
+                        f"negative_control_concepts must contain integers in 1..={_MAX_INT32}, "
+                        f"got {cid!r}"
+                    )
+                if cid in _PRIMARY_OUTCOME_CONCEPT_IDS:
+                    raise SpecificationError(
+                        f"Primary outcome concept_id {cid} cannot be used as a negative control"
                     )
                 if cid in seen_nc:
                     raise SpecificationError(
@@ -1116,17 +1213,18 @@ class ClinicalModel:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> ClinicalModel:
         """Reconstruct a validated ``ClinicalModel`` from a spec or config dictionary."""
-        raw_ovs = data.get("overrides", ())
+        mapping = _require_mapping(data, "clinical")
+        raw_ovs = mapping.get("overrides", ())
         if not isinstance(raw_ovs, (list, tuple)):
             raise SpecificationError("clinical.overrides must be a list of PathwayOverride dicts")
         overrides = tuple(PathwayOverride.from_spec_dict(ov) for ov in raw_ovs)
-        raw_shocks = data.get("calendar_shocks", ())
+        raw_shocks = mapping.get("calendar_shocks", ())
         if not isinstance(raw_shocks, (list, tuple)):
             raise SpecificationError(
                 "clinical.calendar_shocks must be a list of ClinicalCalendarShock dicts"
             )
         calendar_shocks = tuple(ClinicalCalendarShock.from_spec_dict(sh) for sh in raw_shocks)
-        raw_nc_cids = data.get("negative_control_concepts")
+        raw_nc_cids = mapping.get("negative_control_concepts")
         nc_cids: tuple[int, ...] | None = None
         if raw_nc_cids is not None:
             if not isinstance(raw_nc_cids, (list, tuple)):
@@ -1136,33 +1234,44 @@ class ClinicalModel:
             nc_cids = tuple(
                 _require_int(x, "clinical.negative_control_concepts[]") for x in raw_nc_cids
             )
-        raw_dus = data.get("drug_utilization") or {}
-        if not isinstance(raw_dus, dict):
-            raise SpecificationError("clinical.drug_utilization must be a mapping")
-        raw_sccs = data.get("sccs") or {}
-        if not isinstance(raw_sccs, dict):
-            raise SpecificationError("clinical.sccs must be a mapping")
-        raw_nl = data.get("nonlinear_hazards") or {}
-        if not isinstance(raw_nl, dict):
-            raise SpecificationError("clinical.nonlinear_hazards must be a mapping")
-        raw_cs = data.get("causal_scenario") or {}
-        if not isinstance(raw_cs, dict):
-            raise SpecificationError("clinical.causal_scenario must be a mapping")
-        raw_tcos = data.get("custom_tcos", ())
+        raw_dus = _require_optional_mapping(
+            mapping, "drug_utilization", "clinical.drug_utilization"
+        )
+        raw_sccs = _require_optional_mapping(mapping, "sccs", "clinical.sccs")
+        raw_nl = _require_optional_mapping(
+            mapping, "nonlinear_hazards", "clinical.nonlinear_hazards"
+        )
+        raw_cs = _require_optional_mapping(mapping, "causal_scenario", "clinical.causal_scenario")
+        raw_tcos = mapping.get("custom_tcos", ())
         if not isinstance(raw_tcos, (list, tuple)):
             raise SpecificationError(
                 "clinical.custom_tcos must be a list of CustomTcoPathway dicts"
             )
         custom_tcos = tuple(CustomTcoPathway.from_spec_dict(t) for t in raw_tcos)
         return cls(
-            model=str(data.get("model", "general_population")),
-            unmeasured_confounding=float(data.get("unmeasured_confounding", 0.5)),
-            negative_control_count=data.get("negative_control_count", 25),
+            model=_require_str(mapping.get("model", "general_population"), "clinical.model"),
+            unmeasured_confounding=_require_float(
+                mapping.get("unmeasured_confounding", 0.5), "clinical.unmeasured_confounding"
+            ),
+            negative_control_count=_require_int(
+                mapping.get("negative_control_count", 25), "clinical.negative_control_count"
+            ),
             negative_control_concepts=nc_cids,
-            negative_control_rate_scale=float(data.get("negative_control_rate_scale", 1.0)),
-            background_cloud_size=data.get("background_cloud_size", 1_500),
-            baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
-            chronic_recognition_lag_days=float(data.get("chronic_recognition_lag_days", 0.0)),
+            negative_control_rate_scale=_require_float(
+                mapping.get("negative_control_rate_scale", 1.0),
+                "clinical.negative_control_rate_scale",
+            ),
+            background_cloud_size=_require_int(
+                mapping.get("background_cloud_size", 1_500), "clinical.background_cloud_size"
+            ),
+            baseline_hazard_multiplier=_require_float(
+                mapping.get("baseline_hazard_multiplier", 1.0),
+                "clinical.baseline_hazard_multiplier",
+            ),
+            chronic_recognition_lag_days=_require_float(
+                mapping.get("chronic_recognition_lag_days", 0.0),
+                "clinical.chronic_recognition_lag_days",
+            ),
             calendar_shocks=calendar_shocks,
             drug_utilization=DrugUtilizationConfig.from_spec_dict(raw_dus),
             sccs=SccsScenarioConfig.from_spec_dict(raw_sccs),

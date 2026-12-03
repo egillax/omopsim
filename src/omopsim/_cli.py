@@ -278,6 +278,11 @@ def build_parser() -> argparse.ArgumentParser:
     gen_cmd.add_argument(
         "--no-oracle", action="store_true", help="Disable oracle.* sidecar output."
     )
+    gen_cmd.add_argument(
+        "--allow-int64-keys",
+        action="store_true",
+        help="Opt into 64-bit primary keys and person_id > 2^31-1.",
+    )
     gen_cmd.add_argument("--threads", type=int, default=None, help="Optional Rayon thread count.")
 
     val_cmd = sub.add_parser(
@@ -461,7 +466,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=None,
-        help="Optional .json or .toml network config file (overrides preset flags).",
+        help=(
+            "Optional .json or .toml network config file "
+            "(cannot be combined with spec-override flags)."
+        ),
     )
     net_gen.add_argument(
         "--threads",
@@ -510,6 +518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     if val is not None
                 ]
+                if args.allow_int64_keys:
+                    conflicts.append("--allow-int64-keys")
                 if conflicts:
                     raise SpecificationError(
                         "Cannot combine --config with spec-override flag(s): "
@@ -539,6 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     cdm_version=gen_ver,
                     dgp_version=gen_dgp,
                     seed=gen_seed,
+                    allow_int64_keys=args.allow_int64_keys,
                 )
             with sim.generate(
                 args.out,

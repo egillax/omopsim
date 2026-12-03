@@ -143,6 +143,8 @@ PATHWAY_DRUG_INGREDIENTS: tuple[int, ...] = (
     974166,  # hydrochlorothiazide
     1367500,  # losartan
     948078,  # pantoprazole
+    1107830,  # loratadine (CustomTcoPathway positive-control target)
+    1149196,  # cetirizine (CustomTcoPathway positive-control comparator)
 )
 
 LEAF_INDEX_FILENAME: str = "_omopsim_leaf_index.parquet"

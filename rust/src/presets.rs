@@ -115,6 +115,7 @@ pub fn default_simulation_spec(
     age_dist: &str,
     person_id_offset: i64,
     background_cloud_size: usize,
+    allow_int64_keys: bool,
 ) -> Result<SimulationSpec, String> {
     let spec = SimulationSpec {
         schema_version: SPEC_SCHEMA_VERSION,
@@ -122,7 +123,7 @@ pub fn default_simulation_spec(
         cdm_version: cdm_version.to_string(),
         seed,
         chunk_size: 8_192,
-        allow_int64_keys: false,
+        allow_int64_keys,
         population: PopulationSpec {
             n,
             calendar_start: calendar_start.to_string(),
