@@ -1841,7 +1841,7 @@ fn flush_chunk(
             dr_lot.append_null();
             dr_prov.append_value(dr.provider_id);
             dr_vo.append_option(dr.visit_local_idx.map(|idx| visit_global_ids[idx]));
-            dr_vd.append_null();
+            dr_vd.append_option(dr.visit_detail_local_idx.map(|idx| vdet_global_ids[idx]));
             fmt_buf.clear();
             let _ = write!(&mut fmt_buf, "RX{}", dr.concept_id);
             dr_src.append_value(&fmt_buf);

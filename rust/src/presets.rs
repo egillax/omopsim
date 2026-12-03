@@ -6,9 +6,9 @@ use serde_json::{Map, Value};
 use crate::core_vocab::core_vocab_content_sha256;
 use crate::sha256::sha256_hex;
 use crate::spec::{
-    CausalScenarioSpec, ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, MisclassificationSpec,
-    NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec, SiteProfileSpec,
-    VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
+    CausalScenarioSpec, ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, InpatientSpec,
+    MisclassificationSpec, NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec,
+    SiteProfileSpec, VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
 };
 
 /// Build one of the 4 built-in healthcare-system `SiteProfileSpec` presets.
@@ -31,6 +31,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             calendar_shocks: Vec::new(),
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
+            inpatient: InpatientSpec::default(),
         },
         "claims" => SiteProfileSpec {
             name: "claims".to_string(),
@@ -49,6 +50,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             calendar_shocks: Vec::new(),
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
+            inpatient: InpatientSpec::default(),
         },
         "ehr" => SiteProfileSpec {
             name: "ehr".to_string(),
@@ -67,6 +69,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             calendar_shocks: Vec::new(),
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
+            inpatient: InpatientSpec::default(),
         },
         "linked" => SiteProfileSpec {
             name: "linked".to_string(),
@@ -85,6 +88,7 @@ pub fn site_preset(name: &str, cdm_source_name: Option<&str>) -> Result<SiteProf
             calendar_shocks: Vec::new(),
             quirks: EtlQuirksSpec::default(),
             misclassification: MisclassificationSpec::default(),
+            inpatient: InpatientSpec::default(),
         },
         other => {
             return Err(format!(

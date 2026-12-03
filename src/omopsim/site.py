@@ -242,6 +242,68 @@ class SiteCalendarShock:
 
 
 @dataclass(frozen=True, slots=True)
+class InpatientConfig:
+    """Opt-in lean inpatient EHR enrichment (MAR 32818, daily IP labs, 30-day readmissions).
+
+    Builds directly on inpatient/ICU ``visit_detail`` stays while keeping ~1.1-1.25x row
+    overhead and 100% ``int32`` PK & OHDSI DQD compliance.
+    """
+
+    enabled: bool = False
+    inpatient_mar_enabled: bool = True
+    daily_ip_labs_enabled: bool = True
+    readmission_30d_enabled: bool = True
+    readmission_30d_rate_multiplier: float = 1.0
+
+    def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.readmission_30d_rate_multiplier)
+            or not 0.0 <= self.readmission_30d_rate_multiplier <= 5.0
+        ):
+            raise SpecificationError(
+                f"InpatientConfig.readmission_30d_rate_multiplier must be finite and in [0, 5], "
+                f"got {self.readmission_30d_rate_multiplier}"
+            )
+
+    @classmethod
+    def disabled(cls) -> InpatientConfig:
+        """Return a disabled inpatient enrichment configuration."""
+        return cls()
+
+    @classmethod
+    def realistic(cls, *, readmission_30d_rate_multiplier: float = 1.0) -> InpatientConfig:
+        """Return realistic opt-in inpatient MAR, daily IP labs, and 30-day readmission settings."""
+        return cls(
+            enabled=True,
+            inpatient_mar_enabled=True,
+            daily_ip_labs_enabled=True,
+            readmission_30d_enabled=True,
+            readmission_30d_rate_multiplier=readmission_30d_rate_multiplier,
+        )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> InpatientConfig:
+        """Reconstruct a validated ``InpatientConfig`` from a dictionary."""
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            inpatient_mar_enabled=bool(data.get("inpatient_mar_enabled", True)),
+            daily_ip_labs_enabled=bool(data.get("daily_ip_labs_enabled", True)),
+            readmission_30d_enabled=bool(data.get("readmission_30d_enabled", True)),
+            readmission_30d_rate_multiplier=float(data.get("readmission_30d_rate_multiplier", 1.0)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``InpatientSpec`` dictionary."""
+        return {
+            "enabled": self.enabled,
+            "inpatient_mar_enabled": self.inpatient_mar_enabled,
+            "daily_ip_labs_enabled": self.daily_ip_labs_enabled,
+            "readmission_30d_enabled": self.readmission_30d_enabled,
+            "readmission_30d_rate_multiplier": float(self.readmission_30d_rate_multiplier),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SiteProfile:
     """Healthcare-system observation lens projecting Layer-1 biology into OMOP CDM v5.4/v5.5.
 
@@ -276,6 +338,7 @@ class SiteProfile:
     calendar_shocks: tuple[SiteCalendarShock, ...] = ()
     quirks: EtlQuirks = EtlQuirks()
     misclassification: MisclassificationProfile = MisclassificationProfile()
+    inpatient: InpatientConfig = InpatientConfig()
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -400,6 +463,8 @@ class SiteProfile:
                 overrides["misclassification"] = MisclassificationProfile.from_spec_dict(
                     data["misclassification"]
                 )
+            if "inpatient" in data and data["inpatient"] is not None:
+                overrides["inpatient"] = InpatientConfig.from_spec_dict(data["inpatient"])
             return replace(base, **overrides)
 
         raw_quirks = data.get("quirks") or {}
@@ -408,6 +473,9 @@ class SiteProfile:
         raw_mc = data.get("misclassification") or {}
         if not isinstance(raw_mc, dict):
             raise SpecificationError("site.misclassification must be a mapping")
+        raw_ip = data.get("inpatient") or {}
+        if not isinstance(raw_ip, dict):
+            raise SpecificationError("site.inpatient must be a mapping")
         raw_shocks = data.get("calendar_shocks") or ()
         if not isinstance(raw_shocks, (list, tuple)):
             raise SpecificationError("site.calendar_shocks must be a list")
@@ -429,6 +497,7 @@ class SiteProfile:
             calendar_shocks=tuple(SiteCalendarShock.from_spec_dict(sh) for sh in raw_shocks),
             quirks=EtlQuirks.from_spec_dict(raw_quirks),
             misclassification=MisclassificationProfile.from_spec_dict(raw_mc),
+            inpatient=InpatientConfig.from_spec_dict(raw_ip),
         )
 
     def with_quirks(self, quirks: EtlQuirks) -> SiteProfile:
@@ -438,6 +507,10 @@ class SiteProfile:
     def with_misclassification(self, misclassification: MisclassificationProfile) -> SiteProfile:
         """Return a copy of this site profile with updated phenotype misclassification settings."""
         return replace(self, misclassification=misclassification)
+
+    def with_inpatient(self, inpatient: InpatientConfig) -> SiteProfile:
+        """Return a copy of this site profile with updated opt-in inpatient EHR enrichment."""
+        return replace(self, inpatient=inpatient)
 
     def with_calendar_shocks(self, *shocks: SiteCalendarShock) -> SiteProfile:
         """Return a copy of this site profile with updated Layer-2 calendar shocks."""
@@ -462,4 +535,5 @@ class SiteProfile:
             "calendar_shocks": [sh.to_spec_dict() for sh in self.calendar_shocks],
             "quirks": self.quirks.to_spec_dict(),
             "misclassification": self.misclassification.to_spec_dict(),
+            "inpatient": self.inpatient.to_spec_dict(),
         }

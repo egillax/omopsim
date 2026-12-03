@@ -30,7 +30,13 @@ from omopsim.io import load_parquet_into_duckdb, load_parquet_into_sqlite
 from omopsim.oracle import MarginalEffectReport, OracleHandle
 from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
-from omopsim.site import EtlQuirks, MisclassificationProfile, SiteCalendarShock, SiteProfile
+from omopsim.site import (
+    EtlQuirks,
+    InpatientConfig,
+    MisclassificationProfile,
+    SiteCalendarShock,
+    SiteProfile,
+)
 from omopsim.validate import ValidationCheck, ValidationReport, validate_duckdb, validate_parquet
 from omopsim.vocab import CompiledAthenaSummary, Vocab, compile_athena
 
@@ -83,6 +89,7 @@ __all__ = [
     "CustomTcoPathway",
     "DrugUtilizationConfig",
     "EtlQuirks",
+    "InpatientConfig",
     "MarginalEffectReport",
     "MisclassificationProfile",
     "NetworkRun",
