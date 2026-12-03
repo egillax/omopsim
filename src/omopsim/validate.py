@@ -338,17 +338,23 @@ def validate_duckdb(
             WHERE t.visit_detail_id IS NOT NULL AND vd.visit_detail_id IS NULL
             """,
         )
-    out_of_vdet_drugs = _scalar_int(
-        con,
-        f"""
-        SELECT COUNT(*) FROM {s}.drug_exposure d
-        JOIN {s}.visit_detail vd
-          ON vd.visit_detail_id = d.visit_detail_id
-         AND vd.person_id = d.person_id
-        WHERE d.drug_exposure_start_date < vd.visit_detail_start_date
-           OR d.drug_exposure_start_date > vd.visit_detail_end_date
-        """,
-    )
+    out_of_vdet_events = 0
+    for tbl, dcol in (
+        ("drug_exposure", "drug_exposure_start_date"),
+        ("condition_occurrence", "condition_start_date"),
+        ("measurement", "measurement_date"),
+    ):
+        out_of_vdet_events += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            JOIN {s}.visit_detail vd
+              ON vd.visit_detail_id = t.visit_detail_id
+             AND vd.person_id = t.person_id
+            WHERE t.{dcol} < vd.visit_detail_start_date
+               OR t.{dcol} > vd.visit_detail_end_date
+            """,
+        )
     dangling_prov_cs = 0
     for tbl in (
         "person",
@@ -393,20 +399,20 @@ def validate_duckdb(
                 dangling_visits == 0
                 and dangling_vdet == 0
                 and dangling_event_vdet == 0
-                and out_of_vdet_drugs == 0
+                and out_of_vdet_events == 0
                 and dangling_prov_cs == 0
             ),
             violations=(
                 dangling_visits
                 + dangling_vdet
                 + dangling_event_vdet
-                + out_of_vdet_drugs
+                + out_of_vdet_events
                 + dangling_prov_cs
             ),
             detail=(
                 f"dangling_visits={dangling_visits}, bad_vdet_dates={dangling_vdet}, "
                 f"dangling_event_vdet={dangling_event_vdet}, "
-                f"out_of_vdet_drugs={out_of_vdet_drugs}, dangling_prov_cs={dangling_prov_cs}"
+                f"out_of_vdet_events={out_of_vdet_events}, dangling_prov_cs={dangling_prov_cs}"
             ),
         )
     )
@@ -598,6 +604,7 @@ def validate_duckdb(
         ("condition_occurrence", "condition_concept_id"),
         ("condition_occurrence", "condition_source_concept_id"),
         ("condition_occurrence", "condition_type_concept_id"),
+        ("condition_occurrence", "condition_status_concept_id"),
         ("condition_era", "condition_concept_id"),
         ("drug_exposure", "drug_concept_id"),
         ("drug_exposure", "drug_source_concept_id"),
@@ -612,6 +619,7 @@ def validate_duckdb(
         ("procedure_occurrence", "procedure_concept_id"),
         ("procedure_occurrence", "procedure_type_concept_id"),
         ("provider", "specialty_concept_id"),
+        ("care_site", "place_of_service_concept_id"),
         ("concept_ancestor", "ancestor_concept_id"),
         ("concept_ancestor", "descendant_concept_id"),
         ("concept_relationship", "concept_id_1"),
@@ -665,7 +673,7 @@ def validate_duckdb(
             JOIN {s}.concept c ON c.concept_id = t.{col}
             WHERE t.{col} IS NOT NULL
               AND t.{col} <> 0
-              AND COALESCE(c.standard_concept, '') <> 'S'
+              AND (COALESCE(c.standard_concept, '') <> 'S' OR c.invalid_reason IS NOT NULL)
             """,
         )
     checks.append(
@@ -673,6 +681,40 @@ def validate_duckdb(
             name="standard_concepts_valid",
             passed=(non_standard_concepts == 0),
             violations=non_standard_concepts,
+        )
+    )
+
+    # 6c. Domain conformance (OHDSI DQD conformsToDomain) on target clinical concept columns
+    domain_mismatches = 0
+    for tbl, col, expected_domain in (
+        ("condition_occurrence", "condition_concept_id", "Condition"),
+        ("condition_era", "condition_concept_id", "Condition"),
+        ("drug_exposure", "drug_concept_id", "Drug"),
+        ("drug_era", "drug_concept_id", "Drug"),
+        ("measurement", "measurement_concept_id", "Measurement"),
+        ("observation", "observation_concept_id", "Observation"),
+        ("procedure_occurrence", "procedure_concept_id", "Procedure"),
+        ("visit_occurrence", "visit_concept_id", "Visit"),
+        ("visit_detail", "visit_detail_concept_id", "Visit"),
+        ("person", "gender_concept_id", "Gender"),
+        ("person", "race_concept_id", "Race"),
+        ("person", "ethnicity_concept_id", "Ethnicity"),
+    ):
+        domain_mismatches += _scalar_int(
+            con,
+            f"""
+            SELECT COUNT(*) FROM {s}.{tbl} t
+            JOIN {s}.concept c ON c.concept_id = t.{col}
+            WHERE t.{col} IS NOT NULL
+              AND t.{col} <> 0
+              AND COALESCE(c.domain_id, '') <> '{expected_domain}'
+            """,
+        )
+    checks.append(
+        ValidationCheck(
+            name="domain_conformance_valid",
+            passed=(domain_mismatches == 0),
+            violations=domain_mismatches,
         )
     )
 

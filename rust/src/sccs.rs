@@ -76,8 +76,37 @@ pub fn simulate_sccs_for_person(
     care_seeking: f64,
     rng: &mut Pcg64,
 ) -> SccsPersonOutput {
+    simulate_sccs_from_state(
+        sccs,
+        cal_start,
+        cal_end,
+        birth_day,
+        u,
+        care_seeking,
+        &[],
+        false,
+        None,
+        rng,
+    )
+}
+
+/// Forward-in-time SCCS rollout over inclusive `[cal_start, cal_end]` conditioned strictly on
+/// pre-index history (`recent_exp_days <= t0`, `init_has_prior_event`, `init_last_ev_day <= t0`).
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_sccs_from_state(
+    sccs: &SccsScenarioSpec,
+    cal_start: i32,
+    cal_end: i32,
+    birth_day: i32,
+    u: [f64; 5],
+    care_seeking: f64,
+    recent_exp_days: &[i32],
+    init_has_prior_event: bool,
+    init_last_ev_day: Option<i32>,
+    rng: &mut Pcg64,
+) -> SccsPersonOutput {
     let mut out = SccsPersonOutput::default();
-    if !sccs.enabled || cal_end <= cal_start {
+    if !sccs.enabled || cal_end < cal_start {
         return out;
     }
     let cal_end_excl = cal_end.saturating_add(1);
@@ -114,10 +143,11 @@ pub fn simulate_sccs_for_person(
     let refractory = sccs.refractory_days.max(0);
     let def_days = sccs.event_exposure_deferral_days.max(0);
 
-    let mut exp_days: Vec<i32> = Vec::with_capacity(8);
-    let mut ev_days: Vec<i32> = Vec::with_capacity(4);
-    let mut last_exp_day: Option<i32> = None;
-    let mut last_ev_day: Option<i32> = None;
+    let mut exp_days: Vec<i32> = Vec::with_capacity(8 + recent_exp_days.len());
+    exp_days.extend_from_slice(recent_exp_days);
+    let mut has_prior_ev: bool = init_has_prior_event || init_last_ev_day.is_some();
+    let mut last_exp_day: Option<i32> = recent_exp_days.iter().copied().max();
+    let mut last_ev_day: Option<i32> = init_last_ev_day;
 
     let mut t = t_start;
     // Safety bound on total thinned proposals (far above any realistic count)
@@ -144,7 +174,7 @@ pub fn simulate_sccs_for_person(
                 m *= sccs.event_exposure_deferral_rr;
             }
             // Forward-in-time post-event contraindication: any prior event reduces future exposures
-            if !ev_days.is_empty() && (sccs.post_event_contraindication_rr - 1.0).abs() > 1e-12 {
+            if has_prior_ev && (sccs.post_event_contraindication_rr - 1.0).abs() > 1e-12 {
                 m *= sccs.post_event_contraindication_rr;
             }
             (base_exp_annual * m) / DAYS_PER_YEAR
@@ -183,7 +213,7 @@ pub fn simulate_sccs_for_person(
                 true_log_hr: sccs.true_irr.ln(),
             });
         } else if u_draw < lambda_exp_daily + lambda_out_daily {
-            ev_days.push(day);
+            has_prior_ev = true;
             last_ev_day = Some(day);
             out.outcomes.push(LatentCondition {
                 pathway: Cow::Borrowed("sccs"),

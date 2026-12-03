@@ -89,15 +89,49 @@ class Vocab:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> Vocab:
         """Reconstruct a validated ``Vocab`` from a spec or config dictionary."""
-        tier = str(data.get("tier", "core"))
-        if tier == "core":
-            return cls.core()
-        if tier == "athena":
+        if not isinstance(data, dict):
+            raise SpecificationError(f"vocab must be a mapping, got {type(data).__name__}")
+        raw_tier = data.get("tier", "core")
+        if not isinstance(raw_tier, str):
+            raise SpecificationError(
+                f"Unknown Vocab tier {raw_tier!r}; expected 'core' or 'athena'"
+            )
+        if raw_tier == "core":
+            if data.get("path") is not None:
+                raise SpecificationError("vocab.tier='core' does not accept a non-null 'path'")
+            vocab = cls.core()
+        elif raw_tier == "athena":
             raw_path = data.get("path")
-            if raw_path is None or not str(raw_path).strip():
+            if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
                 raise SpecificationError("vocab.tier='athena' requires a non-empty 'path'")
-            return cls.athena(str(raw_path))
-        raise SpecificationError(f"Unknown Vocab tier {tier!r}; expected 'core' or 'athena'")
+            vocab = cls.athena(raw_path)
+        else:
+            raise SpecificationError(
+                f"Unknown Vocab tier {raw_tier!r}; expected 'core' or 'athena'"
+            )
+
+        raw_sha = data.get("content_sha256")
+        if raw_sha is not None:
+            if not isinstance(raw_sha, str) or not raw_sha.strip():
+                raise SpecificationError(
+                    f"vocab.content_sha256 must be a non-empty string, got {raw_sha!r}"
+                )
+            try:
+                actual = vocab.content_sha256()
+            except Exception as exc:
+                raise VocabularyError(
+                    f"Failed to compute vocab.content_sha256 for {vocab.tier!r}: {exc}"
+                ) from exc
+            if actual is None:
+                raise VocabularyError(
+                    f"Cannot verify vocab.content_sha256={raw_sha!r}: vocabulary directory "
+                    f"missing or unreadable at {vocab.path!r}"
+                )
+            if raw_sha != actual:
+                raise VocabularyError(
+                    f"vocab.content_sha256 mismatch: expected {raw_sha!r}, got {actual!r}"
+                )
+        return vocab
 
     def content_sha256(self) -> str | None:
         """Return a content-based SHA-256 digest of this vocabulary's Parquet indices."""

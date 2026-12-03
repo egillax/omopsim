@@ -8,7 +8,9 @@
 
 use rayon::prelude::*;
 
-use crate::biology::{DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS};
+use crate::biology::{
+    COND_AMI, COND_GIBLEED, COND_STROKE, DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS,
+};
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
@@ -34,7 +36,7 @@ use crate::hazards::{
 };
 use crate::ou_labs::{nonlinear_lab_log_hr, AdaptedOuChain, LabHazardKind};
 use crate::rng::{Pcg64, StreamDomain};
-use crate::sccs::simulate_sccs_for_person;
+use crate::sccs::simulate_sccs_from_state;
 use crate::spec::{SimulationSpec, MAX_NEGATIVE_CONTROLS};
 
 /// Bitmask flags representing patient state strictly at `t <= cohort_start_date`.
@@ -130,17 +132,19 @@ impl OracleOutcome {
             ));
         }
         if let Ok(cid) = lower.parse::<i32>() {
-            if let Some(idx) = spec
-                .clinical
-                .custom_tcos
-                .iter()
-                .position(|t| t.outcome_concept_id == cid)
-            {
-                return Ok(Self::CustomTco(idx));
-            }
-            if let Some(ref custom_ncs) = spec.clinical.negative_control_concepts {
-                if let Some(idx) = custom_ncs.iter().position(|&c| c == cid) {
-                    return Ok(Self::NegativeControl(idx));
+            if !matches!(cid, COND_GIBLEED | COND_STROKE | COND_AMI) {
+                if let Some(idx) = spec
+                    .clinical
+                    .custom_tcos
+                    .iter()
+                    .position(|t| t.outcome_concept_id == cid)
+                {
+                    return Ok(Self::CustomTco(idx));
+                }
+                if let Some(ref custom_ncs) = spec.clinical.negative_control_concepts {
+                    if let Some(idx) = custom_ncs.iter().position(|&c| c == cid) {
+                        return Ok(Self::NegativeControl(idx));
+                    }
                 }
             }
         }
@@ -301,6 +305,8 @@ pub struct OracleCohortView<'a> {
     pub afib_rec_days: Option<&'a [i32]>,
     pub oa_rec_days: Option<&'a [i32]>,
     pub last_sccs_ev_days: Option<&'a [i32]>,
+    pub sccs_recent_ev_days: Option<&'a [Vec<i32>]>,
+    pub sccs_recent_exp_days: Option<&'a [Vec<i32>]>,
     pub bp_drug_start_days: Option<&'a [i32]>,
     pub met_start_days: Option<&'a [i32]>,
     pub dm2_start_days: Option<&'a [i32]>,
@@ -378,6 +384,20 @@ impl<'a> OracleCohortView<'a> {
             if s.len() != n {
                 return Err(
                     "optional M4b cohort feature arrays must match person_ids length".to_string(),
+                );
+            }
+        }
+        if let Some(s) = self.sccs_recent_ev_days {
+            if s.len() != n {
+                return Err(
+                    "optional sccs_recent_ev_days array must match person_ids length".to_string(),
+                );
+            }
+        }
+        if let Some(s) = self.sccs_recent_exp_days {
+            if s.len() != n {
+                return Err(
+                    "optional sccs_recent_exp_days array must match person_ids length".to_string(),
                 );
             }
         }
@@ -1113,6 +1133,12 @@ fn eval_one_impl(
         _ => None,
     };
     let last_sccs_ev_day = cohort.last_sccs_ev_days.map_or(NO_DAY, |s| s[idx]);
+    let sccs_recent_evs: &[i32] = cohort
+        .sccs_recent_ev_days
+        .map_or(&[], |s| s[idx].as_slice());
+    let sccs_recent_exps: &[i32] = cohort
+        .sccs_recent_exp_days
+        .map_or(&[], |s| s[idx].as_slice());
     let init_bp_start = opt_day(cohort.bp_drug_start_days, false);
     let init_met_start = opt_day(cohort.met_start_days, false);
     let init_dm2_start = opt_day(cohort.dm2_start_days, false);
@@ -1242,16 +1268,31 @@ fn eval_one_impl(
     let sccs_mort_active = sccs_cfg.enabled
         && sccs_cfg.post_event_mortality_log_hr.abs() > 1e-12
         && sccs_cfg.post_event_mortality_days > 0;
-    if sccs_mort_active && last_sccs_ev_day != NO_DAY {
-        let exp_end = last_sccs_ev_day
-            .saturating_add(sccs_cfg.post_event_mortality_days)
-            .min(eff_cal_end_excl);
-        if exp_end > win_start {
-            base_death_mods.push(DeathModifier {
-                start_day: last_sccs_ev_day.min(win_start),
-                end_day: exp_end,
-                log_hr: sccs_cfg.post_event_mortality_log_hr,
-            });
+    if sccs_mort_active {
+        if !sccs_recent_evs.is_empty() {
+            for &ev_d in sccs_recent_evs {
+                let exp_end = ev_d
+                    .saturating_add(sccs_cfg.post_event_mortality_days)
+                    .min(eff_cal_end_excl);
+                if exp_end > win_start {
+                    base_death_mods.push(DeathModifier {
+                        start_day: ev_d.min(win_start),
+                        end_day: exp_end,
+                        log_hr: sccs_cfg.post_event_mortality_log_hr,
+                    });
+                }
+            }
+        } else if last_sccs_ev_day != NO_DAY {
+            let exp_end = last_sccs_ev_day
+                .saturating_add(sccs_cfg.post_event_mortality_days)
+                .min(eff_cal_end_excl);
+            if exp_end > win_start {
+                base_death_mods.push(DeathModifier {
+                    start_day: last_sccs_ev_day.min(win_start),
+                    end_day: exp_end,
+                    log_hr: sccs_cfg.post_event_mortality_log_hr,
+                });
+            }
         }
     }
 
@@ -1299,11 +1340,11 @@ fn eval_one_impl(
             init_ac_start.unwrap_or(t0),
         ),
     };
+    // Hold baseline PPI constant across all NSAID interventions (true Controlled Direct Effect
+    // consistent with `true_structural_hr()` and `conditional_hr()`).
     let base_ppi_win = match intervention {
         TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, eff_cal_end_excl)),
         TreatmentIntervention::Ppi(PpiArm::None) => None,
-        // Under do(no_nsaid), co-prescribed NSAID-gastroprotection PPI stops with the NSAID.
-        TreatmentIntervention::Nsaid(NsaidArm::None) if init_nsaid != NsaidArm::None => None,
         _ => {
             if init_on_ppi {
                 Some((t0, eff_cal_end_excl))
@@ -2008,6 +2049,8 @@ fn eval_one_impl(
                 |_, age| copd_annual_rate(u, age, spec),
             )
         };
+        let mut ag_cuts = Vec::with_capacity(4);
+        push_clinical_shock_cuts(spec, "aging_dementia", &mut ag_cuts);
         let malig_day = if has_malig {
             Some(t0)
         } else {
@@ -2018,8 +2061,11 @@ fn eval_one_impl(
                 cal_start,
                 birth_day,
                 18.0,
-                &[],
-                |_, age| malignancy_annual_rate(u, age, spec),
+                &ag_cuts,
+                |s, age| {
+                    malignancy_annual_rate(u, age, spec)
+                        * clinical_shock_multiplier(spec, "aging_dementia", s)
+                },
             );
             if d.is_some() {
                 changed = true;
@@ -2036,8 +2082,11 @@ fn eval_one_impl(
                 cal_start,
                 birth_day,
                 55.0,
-                &[],
-                |_, age| dementia_annual_rate(u, age, spec),
+                &ag_cuts,
+                |s, age| {
+                    dementia_annual_rate(u, age, spec)
+                        * clinical_shock_multiplier(spec, "aging_dementia", s)
+                },
             );
             if d.is_some() {
                 changed = true;
@@ -2824,15 +2873,23 @@ fn eval_one_impl(
             }
         }
 
-        // Future SCCS post-event mortality spikes (only when SCCS mortality coupling is enabled)
+        // Future SCCS post-event mortality spikes conditioned strictly on pre-index SCCS state <= t0
         if sccs_mort_active && f_start < t_end {
-            let sccs_out = simulate_sccs_for_person(
+            let init_last_ev = if last_sccs_ev_day != NO_DAY {
+                Some(last_sccs_ev_day)
+            } else {
+                None
+            };
+            let sccs_out = simulate_sccs_from_state(
                 sccs_cfg,
                 f_start,
                 t_end.saturating_sub(1),
                 birth_day,
                 u,
                 care_seeking,
+                sccs_recent_exps,
+                init_last_ev.is_some(),
+                init_last_ev,
                 &mut trng,
             );
             if !sccs_out.death_mods.is_empty() {
@@ -3008,6 +3065,11 @@ pub fn evaluate_risk_batch(
         TreatmentIntervention::parse_for_context(intervention_name, outcome, peer, spec)?;
     let n = cohort.len();
 
+    // Factual `Observed` queries censor at `calendar_end` for exact E/O calibration against
+    // simulated events; explicit counterfactual `do(A = a)` interventions integrate uncensored
+    // potential outcomes over the full `[0, horizon_days]` matching `marginal_effect()`.
+    let allow_past_cal_end = !matches!(intervention, TreatmentIntervention::Observed);
+
     type RiskRow = (CompetingRiskSummary, f64, Vec<(f64, f64)>);
     let rows: Result<Vec<RiskRow>, String> = (0..n)
         .into_par_iter()
@@ -3022,7 +3084,7 @@ pub fn evaluate_risk_batch(
                 horizon_days,
                 intervention,
                 None,
-                false,
+                allow_past_cal_end,
             )
         })
         .collect();
@@ -3411,20 +3473,30 @@ pub fn evaluate_marginal_effect(
         .collect();
     if spec.clinical.causal_scenario.enabled {
         let cp = f64::from(spec.clinical.causal_scenario.changepoint_days);
-        if cp > 0.0 && cp < horizon_days {
-            rel_grid.push(cp);
+        for cand in [cp - 1.0, cp] {
+            if cand > 0.0 && cand < horizon_days {
+                rel_grid.push(cand);
+            }
         }
     }
     if let OracleOutcome::CustomTco(idx) = outcome {
         if let Some(tco) = spec.clinical.custom_tcos.get(idx) {
             let cp = f64::from(tco.changepoint_days);
-            if cp > 0.0 && cp < horizon_days {
-                rel_grid.push(cp);
+            for cand in [cp - 1.0, cp] {
+                if cand > 0.0 && cand < horizon_days {
+                    rel_grid.push(cand);
+                }
             }
         }
     }
     rel_grid.sort_by(|a, b| a.total_cmp(b));
-    rel_grid.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let dedup_eps = (horizon_days * 1e-9).min(1e-6);
+    rel_grid.dedup_by(|a, b| (*a - *b).abs() <= dedup_eps);
+    if let Some(last) = rel_grid.last_mut() {
+        *last = horizon_days;
+    } else {
+        rel_grid.push(horizon_days);
+    }
 
     let n = cohort.len();
     type ArmCurveRow = (bool, Vec<(f64, f64)>);

@@ -256,6 +256,7 @@ def compute_true_drug_utilization(
             WITH first_episodes AS (
                 SELECT
                     t.person_id,
+                    t.pathway,
                     t.ingredient_concept_id,
                     t.index_date,
                     t.stop_date,
@@ -265,6 +266,14 @@ def compute_true_drug_utilization(
                     ) AS rn
                 FROM read_parquet({t_sql}) t
                 {where_clause}
+            ),
+            warfarin_switches AS (
+                SELECT DISTINCT
+                    person_id,
+                    index_date AS switch_date
+                FROM read_parquet({t_sql})
+                WHERE pathway = 'afib_stroke'
+                  AND ingredient_concept_id = {ING_APIXABAN}
             ),
             initiators AS (
                 SELECT
@@ -276,7 +285,13 @@ def compute_true_drug_utilization(
                             'day',
                             fe.index_date,
                             LEAST(
-                                fe.stop_date,
+                                CASE
+                                    WHEN fe.pathway = 'afib_stroke'
+                                     AND fe.ingredient_concept_id = {ING_WARFARIN}
+                                     AND ws.person_id IS NOT NULL
+                                    THEN CAST(fe.stop_date - INTERVAL '1 DAY' AS DATE)
+                                    ELSE fe.stop_date
+                                END,
                                 DATE '{cal_end_iso}',
                                 COALESCE(p.true_death_date, DATE '{cal_end_iso}')
                             )
@@ -296,6 +311,9 @@ def compute_true_drug_utilization(
                 FROM first_episodes fe
                 JOIN read_parquet({p_sql}) p
                   ON p.person_id = fe.person_id
+                LEFT JOIN warfarin_switches ws
+                  ON ws.person_id = fe.person_id
+                 AND ws.switch_date = fe.stop_date
                 WHERE fe.rn = 1
             )
             SELECT

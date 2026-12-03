@@ -18,8 +18,8 @@ in `qualifiedCdmDatabaseSchema` and `qualifiedResultsDatabaseSchema` alongside p
 Named list containing `connectionDetails` plus schema identifiers.
 }
 \description{
-Automatically handles DuckDB's catalog-qualified schemas (`<catalog>.main` and
-`<catalog>.results`, properly double-quoted when filenames contain hyphens,
-spaces, or other non-identifier characters) required by HADES packages such as
+Automatically handles DuckDB's catalog-qualified schemas (`"<catalog>".main` and
+`"<catalog>".results`, always double-quoted so filenames with hyphens, spaces,
+or SQL keywords work cleanly) required by HADES packages such as
 `CohortMethod`, `PatientLevelPrediction`, `CohortGenerator`, and `Strategus`.
 }

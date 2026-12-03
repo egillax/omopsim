@@ -51,6 +51,7 @@ fn print_usage() {
            --calendar-end <DATE>      ISO YYYY-MM-DD (default: 2024-12-31)\n\
            --age-dist <NAME>          Age pyramid preset (default: general_adult)\n\
            --person-id-offset <INT>   Additive writer-only person_id offset (default: 0)\n\
+           --allow-int64-keys         Opt into 64-bit primary keys and person_id > 2^31-1\n\
            --background-cloud <INT>   Zipf background cloud size (default: 1500)\n\
            --athena-dir <DIR>         Use compiled Tier-1 Athena Parquet directory\n\
            --threads <INT>            Rayon worker threads (default: auto)\n\
@@ -85,7 +86,12 @@ fn copy_or_link_athena_vocab(vocab_dir: &Path, cdm_dir: &Path, is_v55: bool) -> 
                 if let Some((_, bytes)) =
                     V55_EXTRA_CORE_VOCAB_FILES.iter().find(|(n, _)| *n == name)
                 {
-                    fs::write(cdm_dir.join(name), bytes)
+                    let dst = cdm_dir.join(name);
+                    if dst.symlink_metadata().is_ok() {
+                        fs::remove_file(&dst)
+                            .map_err(|e| format!("failed to replace fallback {name}: {e}"))?;
+                    }
+                    fs::write(&dst, bytes)
                         .map_err(|e| format!("failed to write fallback {name}: {e}"))?;
                     continue;
                 }
@@ -126,6 +132,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut cal_end = "2024-12-31".to_string();
     let mut age_dist = "general_adult".to_string();
     let mut person_id_offset: i64 = 0;
+    let mut allow_int64_keys = false;
     let mut bg_cloud: usize = 1_500;
     let mut athena_dir: Option<PathBuf> = None;
     let mut num_threads: Option<usize> = None;
@@ -187,6 +194,10 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 person_id_offset = next(&mut i, "--person-id-offset")?
                     .parse::<i64>()
                     .map_err(|e| format!("invalid --person-id-offset: {e}"))?;
+            }
+            "--allow-int64-keys" => {
+                spec_flags_passed.push("--allow-int64-keys");
+                allow_int64_keys = true;
             }
             "--background-cloud" => {
                 spec_flags_passed.push("--background-cloud");
@@ -250,6 +261,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             &age_dist,
             person_id_offset,
             bg_cloud,
+            allow_int64_keys,
         )?
     };
 
@@ -404,8 +416,32 @@ fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
     if is_parquet {
         let file = File::open(path)
             .map_err(|e| format!("failed to open cohort parquet {}: {e}", path.display()))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| format!("failed to read cohort parquet {}: {e}", path.display()))?
+        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+            .map_err(|e| format!("failed to read cohort parquet {}: {e}", path.display()))?;
+        let schema = builder.schema().clone();
+        let has_pid = schema
+            .fields()
+            .iter()
+            .any(|f| {
+                let n = f.name().to_ascii_lowercase();
+                n == "person_id" || n == "subject_id"
+            });
+        if !has_pid {
+            return Err("cohort parquet requires 'person_id' or 'subject_id' column".to_string());
+        }
+        let has_date = schema
+            .fields()
+            .iter()
+            .any(|f| {
+                let n = f.name().to_ascii_lowercase();
+                n == "cohort_start_date" || n == "index_date"
+            });
+        if !has_date {
+            return Err(
+                "cohort parquet requires 'cohort_start_date' or 'index_date' column".to_string(),
+            );
+        }
+        let reader = builder
             .build()
             .map_err(|e| format!("failed to build parquet reader: {e}"))?;
         let mut pids = Vec::new();

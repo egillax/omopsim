@@ -62,6 +62,10 @@ fn writer_props() -> WriterProperties {
 }
 
 fn open_writer(path: &Path, schema: SchemaRef) -> Result<ArrowWriter<File>, String> {
+    if path.symlink_metadata().is_ok() {
+        fs::remove_file(path)
+            .map_err(|e| format!("failed to replace {}: {e}", path.display()))?;
+    }
     let file = File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
     ArrowWriter::try_new(file, schema, Some(writer_props()))
         .map_err(|e| format!("failed to init Parquet writer {}: {e}", path.display()))

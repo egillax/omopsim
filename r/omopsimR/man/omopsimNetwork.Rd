@@ -38,7 +38,7 @@ matching `length(sites)` in `"independent"` mode).}
 
 \item{dgpVersion}{DGP reproducibility version (`1` or `2`).}
 
-\item{seed}{Deterministic 64-bit master seed (numeric up to `2^53`, `bit64::integer64`,
+\item{seed}{Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 or non-negative base-10 digit string up to `2^64 - 1`).}
 
 \item{calendarStart}{Study start date (`YYYY-MM-DD`).}

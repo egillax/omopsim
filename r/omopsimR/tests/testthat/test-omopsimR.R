@@ -763,7 +763,7 @@ test_that("atomic staging preserves pre-existing DB files on load failure and cl
   expect_error(omopsimLoadParquetToDuckdb(bad_pq, ddb_path, overwrite = TRUE))
   expect_true(file.exists(ddb_path))
   expect_equal(readLines(ddb_path), sentinel)
-  expect_equal(length(list.files(td, pattern = "stage_", all.files = TRUE)), 0L)
+  expect_equal(length(list.files(td, pattern = "\\.stage\\.", all.files = TRUE)), 0L)
 
   # SQLite pre-existing file survives failure untouched
   if (requireNamespace("RSQLite", quietly = TRUE)) {
@@ -772,7 +772,7 @@ test_that("atomic staging preserves pre-existing DB files on load failure and cl
     expect_error(omopsimLoadParquetToSqlite(bad_pq, sq_path, overwrite = TRUE))
     expect_true(file.exists(sq_path))
     expect_equal(readLines(sq_path), sentinel)
-    expect_equal(length(list.files(td, pattern = "stage_", all.files = TRUE)), 0L)
+    expect_equal(length(list.files(td, pattern = "\\.stage\\.", all.files = TRUE)), 0L)
   }
 })
 
@@ -838,4 +838,462 @@ test_that("omopsimCdm closes DuckDB connection on error and auto-tempdir cleans 
   )
   after_dirs <- list.files(tempdir(), pattern = "^omopsimR_", full.names = TRUE)
   expect_equal(setdiff(after_dirs, before_dirs), character(0))
+})
+
+test_that("omopsimOracleTables preserves exact person_id > 2^53 and u64::MAX seed with and without bit64", {
+  td <- tempfile("omopsimR_orc_u64_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  spec_json <- paste0(
+    '{\n',
+    '  "schema_version": 1,\n',
+    '  "dgp_version": 2,\n',
+    '  "cdm_version": "5.4",\n',
+    '  "seed": 18446744073709551615,\n',
+    '  "chunk_size": 8192,\n',
+    '  "allow_int64_keys": true,\n',
+    '  "population": {\n',
+    '    "n": 10,\n',
+    '    "calendar_start": "2016-01-01",\n',
+    '    "calendar_end": "2024-12-31",\n',
+    '    "age_dist": "general_adult",\n',
+    '    "female_fraction": 0.51,\n',
+    '    "deprivation_std": 1.0,\n',
+    '    "age_shift_years": 0.0,\n',
+    '    "latent_shift": [0.0, 0.0, 0.0, 0.0, 0.0],\n',
+    '    "person_id_offset": 9007199254740992\n',
+    '  },\n',
+    '  "clinical": {\n',
+    '    "model": "general_population",\n',
+    '    "unmeasured_confounding": 0.5,\n',
+    '    "negative_control_count": 25,\n',
+    '    "background_cloud_size": 500,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "chronic_recognition_lag_days": 0.0,\n',
+    '    "calendar_shocks": [],\n',
+    '    "overrides": []\n',
+    '  },\n',
+    '  "site": {\n',
+    '    "name": "gp",\n',
+    '    "cdm_source_name": "omopsim_orc_u64",\n',
+    '    "observation_mode": "registration",\n',
+    '    "median_obs_years": 7.5,\n',
+    '    "lab_value_completeness": 0.82,\n',
+    '    "inpatient_death_capture": 0.90,\n',
+    '    "outpatient_death_capture": 0.82,\n',
+    '    "discharge_coding_lag_days": 14.0,\n',
+    '    "ltfu_frailty_slope": 0.10,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "staggered_entry_fraction": 0.25,\n',
+    '    "icd_transition_date": null,\n',
+    '    "coding_granularity": 0.55,\n',
+    '    "calendar_shocks": [],\n',
+    '    "quirks": {\n',
+    '      "drop_unit_concept_id": false,\n',
+    '      "drop_reference_ranges": false,\n',
+    '      "drop_death_table": false,\n',
+    '      "truncate_lookback_days": null,\n',
+    '      "day0_outcome_leakage_prob": 0.0\n',
+    '    },\n',
+    '    "misclassification": {\n',
+    '      "enabled": false,\n',
+    '      "rule_out_fp_per_visit_prob": 0.0,\n',
+    '      "reverse_miscode_prob": 0.0,\n',
+    '      "ascertainment_scale": 1.0\n',
+    '    }\n',
+    '  },\n',
+    '  "vocab": { "tier": "core", "path": null, "content_sha256": null }\n',
+    '}\n'
+  )
+  cfg_path <- file.path(td, "u64_study.json")
+  writeLines(spec_json, cfg_path, useBytes = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "u64_ds"),
+    configPath = cfg_path,
+    format = "duckdb"
+  )
+  expected_pids <- c(
+    "9007199254740993", "9007199254740994", "9007199254740995",
+    "9007199254740996", "9007199254740997", "9007199254740998",
+    "9007199254740999", "9007199254741000", "9007199254741001",
+    "9007199254741002"
+  )
+
+  # Parquet reader preserves exact unique person_id > 2^53 and u64::MAX seed as character
+  orc_pq <- omopsimOracleTables(ds)
+  expect_type(orc_pq$oracle_metadata$seed, "character")
+  expect_equal(orc_pq$oracle_metadata$seed[1], "18446744073709551615")
+  expect_equal(length(unique(as.character(orc_pq$oracle_person$person_id))), 10L)
+  expect_equal(sort(as.character(orc_pq$oracle_person$person_id)), expected_pids)
+
+  # DuckDB reader preserves exact unique person_id > 2^53 and u64::MAX seed as character
+  orc_db <- omopsimOracleTables(ds$db_path)
+  expect_type(orc_db$oracle_metadata$seed, "character")
+  expect_equal(orc_db$oracle_metadata$seed[1], "18446744073709551615")
+  expect_equal(length(unique(as.character(orc_db$oracle_person$person_id))), 10L)
+  expect_equal(sort(as.character(orc_db$oracle_person$person_id)), expected_pids)
+
+  # Direct round-trip of omopsimOracleTables() person_id into omopsimEvaluateOracleRisk()
+  cohort_rt <- data.frame(
+    person_id = head(orc_pq$oracle_person$person_id, 4L),
+    cohort_start_date = as.Date("2018-06-01"),
+    stringsAsFactors = FALSE
+  )
+  res_rt <- omopsimEvaluateOracleRisk(ds, cohort_rt, outcome = "gi_bleed", horizonDays = 365)
+  expect_equal(as.character(res_rt$person_id), as.character(cohort_rt$person_id))
+  expect_equal(length(unique(as.character(res_rt$person_id))), 4L)
+  expect_true(all(is.finite(res_rt$true_risk)))
+
+  # Fallback path without bit64 casts out-of-double-range BIGINT columns to VARCHAR losslessly
+  orc_pq_nob64 <- omopsimR:::.read_oracle_parquet_dir(
+    file.path(ds$parquet_dir, "oracle"),
+    has_bit64 = FALSE
+  )
+  expect_type(orc_pq_nob64$oracle_metadata$seed, "character")
+  expect_equal(orc_pq_nob64$oracle_metadata$seed[1], "18446744073709551615")
+  expect_type(orc_pq_nob64$oracle_person$person_id, "character")
+  expect_equal(sort(orc_pq_nob64$oracle_person$person_id), expected_pids)
+
+  cohort_nob64 <- data.frame(
+    person_id = head(orc_pq_nob64$oracle_person$person_id, 4L),
+    cohort_start_date = as.Date("2018-06-01"),
+    stringsAsFactors = FALSE
+  )
+  res_nob64 <- omopsimEvaluateOracleRisk(ds, cohort_nob64, outcome = "gi_bleed", horizonDays = 365)
+  expect_type(res_nob64$person_id, "character")
+  expect_equal(res_nob64$person_id, as.character(cohort_rt$person_id))
+  expect_lt(max(abs(res_nob64$true_risk - res_rt$true_risk)), 1e-12)
+
+  # DuckDB fallback path without bit64
+  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE, bigint = "numeric")
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  db_op_nob64 <- omopsimR:::.read_oracle_duckdb_table(
+    dcon,
+    omopsimR:::.quote_schema_table(dcon, "oracle", "oracle_person"),
+    "oracle_person",
+    has_bit64 = FALSE
+  )
+  db_md_nob64 <- omopsimR:::.read_oracle_duckdb_table(
+    dcon,
+    omopsimR:::.quote_schema_table(dcon, "oracle", "oracle_metadata"),
+    "oracle_metadata",
+    has_bit64 = FALSE
+  )
+  DBI::dbDisconnect(dcon, shutdown = TRUE)
+  expect_type(db_op_nob64$person_id, "character")
+  expect_equal(sort(db_op_nob64$person_id), expected_pids)
+  expect_type(db_md_nob64$seed, "character")
+  expect_equal(db_md_nob64$seed[1], "18446744073709551615")
+
+  # SQLite oracle reader also returns oracle_metadata.seed as character and preserves > 2^53 person_id
+  if (requireNamespace("RSQLite", quietly = TRUE)) {
+    orc_sq <- file.path(td, "oracle_u64.sqlite")
+    scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = orc_sq)
+    DBI::dbExecute(scon, "CREATE TABLE oracle_metadata (spec_sha256 TEXT, seed TEXT)")
+    DBI::dbExecute(scon, "INSERT INTO oracle_metadata VALUES ('abc', '18446744073709551615')")
+    DBI::dbExecute(scon, "CREATE TABLE oracle_person (person_id INTEGER)")
+    DBI::dbExecute(scon, "INSERT INTO oracle_person VALUES (9007199254740993), (9007199254740994)")
+    DBI::dbDisconnect(scon)
+
+    sq_loaded <- omopsimOracleTables(orc_sq)
+    expect_type(sq_loaded$oracle_metadata$seed, "character")
+    expect_equal(sq_loaded$oracle_metadata$seed[1], "18446744073709551615")
+    expect_equal(as.character(sq_loaded$oracle_person$person_id), c("9007199254740993", "9007199254740994"))
+
+    scon_ro <- DBI::dbConnect(RSQLite::SQLite(), dbname = orc_sq, flags = RSQLite::SQLITE_RO, bigint = "numeric")
+    on.exit(if (DBI::dbIsValid(scon_ro)) DBI::dbDisconnect(scon_ro), add = TRUE)
+    sq_op_nob64 <- omopsimR:::.read_oracle_sqlite_table(scon_ro, "oracle_person", has_bit64 = FALSE)
+    DBI::dbDisconnect(scon_ro)
+    expect_type(sq_op_nob64$person_id, "character")
+    expect_equal(sq_op_nob64$person_id, c("9007199254740993", "9007199254740994"))
+  }
+})
+
+test_that("omopsimLoadParquetToSqlite preserves 64-bit integers with and without bit64", {
+  skip_if_not_installed("RSQLite")
+  td <- tempfile("omopsimR_sqlite_i64_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  spec_json <- paste0(
+    '{\n',
+    '  "schema_version": 1,\n',
+    '  "dgp_version": 2,\n',
+    '  "cdm_version": "5.4",\n',
+    '  "seed": 42,\n',
+    '  "chunk_size": 8192,\n',
+    '  "allow_int64_keys": true,\n',
+    '  "population": {\n',
+    '    "n": 8,\n',
+    '    "calendar_start": "2016-01-01",\n',
+    '    "calendar_end": "2024-12-31",\n',
+    '    "age_dist": "general_adult",\n',
+    '    "female_fraction": 0.51,\n',
+    '    "deprivation_std": 1.0,\n',
+    '    "age_shift_years": 0.0,\n',
+    '    "latent_shift": [0.0, 0.0, 0.0, 0.0, 0.0],\n',
+    '    "person_id_offset": 9007199254740992\n',
+    '  },\n',
+    '  "clinical": {\n',
+    '    "model": "general_population",\n',
+    '    "unmeasured_confounding": 0.5,\n',
+    '    "negative_control_count": 25,\n',
+    '    "background_cloud_size": 500,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "chronic_recognition_lag_days": 0.0,\n',
+    '    "calendar_shocks": [],\n',
+    '    "overrides": []\n',
+    '  },\n',
+    '  "site": {\n',
+    '    "name": "gp",\n',
+    '    "cdm_source_name": "omopsim_sq_i64",\n',
+    '    "observation_mode": "registration",\n',
+    '    "median_obs_years": 7.5,\n',
+    '    "lab_value_completeness": 0.82,\n',
+    '    "inpatient_death_capture": 0.90,\n',
+    '    "outpatient_death_capture": 0.82,\n',
+    '    "discharge_coding_lag_days": 14.0,\n',
+    '    "ltfu_frailty_slope": 0.10,\n',
+    '    "baseline_hazard_multiplier": 1.0,\n',
+    '    "staggered_entry_fraction": 0.25,\n',
+    '    "icd_transition_date": null,\n',
+    '    "coding_granularity": 0.55,\n',
+    '    "calendar_shocks": [],\n',
+    '    "quirks": {\n',
+    '      "drop_unit_concept_id": false,\n',
+    '      "drop_reference_ranges": false,\n',
+    '      "drop_death_table": false,\n',
+    '      "truncate_lookback_days": null,\n',
+    '      "day0_outcome_leakage_prob": 0.0\n',
+    '    },\n',
+    '    "misclassification": {\n',
+    '      "enabled": false,\n',
+    '      "rule_out_fp_per_visit_prob": 0.0,\n',
+    '      "reverse_miscode_prob": 0.0,\n',
+    '      "ascertainment_scale": 1.0\n',
+    '    }\n',
+    '  },\n',
+    '  "vocab": { "tier": "core", "path": null, "content_sha256": null }\n',
+    '}\n'
+  )
+  cfg_path <- file.path(td, "sq_i64.json")
+  writeLines(spec_json, cfg_path, useBytes = TRUE)
+
+  ds <- omopsimGenerate(outDir = file.path(td, "pq"), configPath = cfg_path, format = "parquet")
+  sq_path <- omopsimLoadParquetToSqlite(ds$parquet_dir, file.path(td, "i64.sqlite"))
+
+  # 1. End-to-end SQLite load (with bit64 if installed, or fallback without)
+  scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq_path, flags = RSQLite::SQLITE_RO)
+  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+  res <- DBI::dbGetQuery(
+    scon,
+    "SELECT CAST(person_id AS TEXT) AS pid_txt, typeof(person_id) AS ty FROM person ORDER BY person_id"
+  )
+  DBI::dbDisconnect(scon)
+  expect_true(all(res$ty == "integer"))
+  expect_true("9007199254740993" %in% res$pid_txt)
+  expect_equal(length(unique(res$pid_txt)), nrow(res))
+
+  # 2. Direct verification of has_bit64 = FALSE select expressions & SQLite INTEGER/DATE affinity
+  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = "numeric")
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+
+  expr_bigint <- omopsimR:::.duckdb_select_expr_for_sqlite(dcon, "person_id", "BIGINT", has_bit64 = FALSE)
+  expr_date <- omopsimR:::.duckdb_select_expr_for_sqlite(
+    dcon, "observation_period_start_date", "DATE", has_bit64 = FALSE
+  )
+  expr_huge <- omopsimR:::.duckdb_select_expr_for_sqlite(dcon, "big_val", "HUGEINT", has_bit64 = FALSE)
+  expr_ubig <- omopsimR:::.duckdb_select_expr_for_sqlite(dcon, "seed", "UBIGINT", has_bit64 = FALSE)
+
+  q_pid <- as.character(DBI::dbQuoteIdentifier(dcon, "person_id"))
+  q_dt <- as.character(DBI::dbQuoteIdentifier(dcon, "observation_period_start_date"))
+  q_huge <- as.character(DBI::dbQuoteIdentifier(dcon, "big_val"))
+  q_seed <- as.character(DBI::dbQuoteIdentifier(dcon, "seed"))
+  expect_equal(expr_bigint, sprintf("CAST(%s AS VARCHAR) AS %s", q_pid, q_pid))
+  expect_equal(
+    expr_date,
+    sprintf("CAST(CAST(EPOCH(%s) AS BIGINT) AS VARCHAR) AS %s", q_dt, q_dt)
+  )
+  expect_equal(expr_huge, sprintf("CAST(%s AS VARCHAR) AS %s", q_huge, q_huge))
+  expect_equal(expr_ubig, sprintf("CAST(%s AS VARCHAR) AS %s", q_seed, q_seed))
+
+  # Stream observation_period.parquet using has_bit64 = FALSE into SQLite and check lossless storage
+  op_pq <- file.path(ds$parquet_dir, "cdm", "observation_period.parquet")
+  q_path <- omopsimR:::.sql_quote_path(op_pq)
+  desc <- DBI::dbGetQuery(dcon, sprintf("DESCRIBE SELECT * FROM read_parquet(%s)", q_path))
+  col_names <- as.character(desc$column_name)
+  col_types <- as.character(desc$column_type)
+  sel_nob64 <- vapply(
+    seq_along(col_names),
+    function(i) omopsimR:::.duckdb_select_expr_for_sqlite(dcon, col_names[[i]], col_types[[i]], has_bit64 = FALSE),
+    character(1)
+  )
+  chunk <- DBI::dbGetQuery(
+    dcon,
+    sprintf("SELECT %s FROM read_parquet(%s)", paste(sel_nob64, collapse = ", "), q_path)
+  )
+  expect_type(chunk$person_id, "character")
+  expect_type(chunk$observation_period_start_date, "character")
+
+  scon_mem <- DBI::dbConnect(RSQLite::SQLite(), dbname = ":memory:")
+  on.exit(if (DBI::dbIsValid(scon_mem)) DBI::dbDisconnect(scon_mem), add = TRUE)
+  col_defs <- vapply(
+    seq_along(col_names),
+    function(i) {
+      paste(
+        as.character(DBI::dbQuoteIdentifier(scon_mem, col_names[[i]])),
+        omopsimR:::.duckdb_type_to_sqlite(col_types[[i]])
+      )
+    },
+    character(1)
+  )
+  DBI::dbExecute(scon_mem, sprintf("CREATE TABLE observation_period (%s)", paste(col_defs, collapse = ", ")))
+  DBI::dbAppendTable(scon_mem, "observation_period", chunk)
+
+  chk_sq <- DBI::dbGetQuery(
+    scon_mem,
+    "SELECT CAST(person_id AS TEXT) AS pid_txt, typeof(person_id) AS pid_ty, typeof(observation_period_start_date) AS dt_ty FROM observation_period"
+  )
+  expect_true(all(chk_sq$pid_ty == "integer"))
+  expect_true(all(chk_sq$dt_ty == "integer"))
+  expect_true("9007199254740993" %in% chk_sq$pid_txt)
+})
+
+test_that("omopsimConnectionDetails handles reserved SQL keyword DuckDB filenames", {
+  expect_equal(omopsimR:::.quote_duckdb_catalog("select"), '"select"')
+  expect_equal(omopsimR:::.quote_duckdb_catalog('a"b'), '"a""b"')
+
+  skip_if_not_installed("DatabaseConnector")
+  td <- tempfile("omopsimR_kw_ddb_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "pq"),
+    n = 40L,
+    site = "gp",
+    seed = 29L,
+    format = "duckdb",
+    dbPath = file.path(td, "select.duckdb")
+  )
+  hades <- omopsimConnectionDetails(ds)
+  expect_equal(hades$qualifiedCdmDatabaseSchema, '"select".main')
+  expect_equal(hades$qualifiedResultsDatabaseSchema, '"select".results')
+
+  con <- DatabaseConnector::connect(hades$connectionDetails)
+  on.exit(DatabaseConnector::disconnect(con), add = TRUE)
+  cnt <- DatabaseConnector::querySql(
+    con,
+    sprintf("SELECT COUNT(*) AS N FROM %s.person", hades$qualifiedCdmDatabaseSchema)
+  )
+  expect_equal(as.integer(cnt$N[1]), 40L)
+  ach <- DatabaseConnector::querySql(
+    con,
+    sprintf("SELECT COUNT(*) AS N FROM %s.achilles_results", hades$qualifiedResultsDatabaseSchema)
+  )
+  expect_equal(as.integer(ach$N[1]), 0L)
+})
+
+test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path preserves RNG, and > 2^53 - 1 numeric is rejected", {
+  td <- tempfile("omopsimR_polish_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # 1. Explicit nonexistent / directory / non-executable path fails fast (no silent fallback)
+  expect_error(
+    omopsimCliPath(path = "/nonexistent/omopsim-cli"),
+    "does not exist"
+  )
+  expect_error(
+    omopsimCliPath(path = td),
+    "does not exist or is a directory"
+  )
+  if (.Platform$OS.type != "windows") {
+    non_exec <- file.path(td, "not_exec_cli")
+    writeLines("#!/bin/sh", non_exec)
+    Sys.chmod(non_exec, mode = "0644")
+    expect_error(
+      omopsimCliPath(path = non_exec),
+      "not executable"
+    )
+  }
+
+  # 2. .make_stage_path() never mutates R's global .Random.seed
+  set.seed(12345L)
+  seed_before <- .Random.seed
+  stage_p <- omopsimR:::.make_stage_path(file.path(td, "study.duckdb"))
+  expect_identical(.Random.seed, seed_before)
+  expect_equal(dirname(stage_p), td)
+  expect_true(grepl("^\\.study\\.duckdb\\.stage\\.", basename(stage_p)))
+
+  # 3. IEEE-754 double threshold is 2^53 - 1 (9007199254740991); 9007199254740993 is rejected
+  expect_equal(omopsimR:::.format_uint64(9007199254740991, "seed"), "9007199254740991")
+  expect_error(
+    omopsimR:::.format_uint64(9007199254740992, "seed"),
+    "exceeds exact IEEE-754 double precision"
+  )
+  expect_error(
+    omopsimR:::.format_uint64(9007199254740993, "seed"),
+    "exceeds exact IEEE-754 double precision"
+  )
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_seed"), n = 10L, seed = 9007199254740993, format = "parquet"),
+    "exceeds exact IEEE-754 double precision"
+  )
+  expect_error(
+    omopsimR:::.format_cohort_for_cli(data.frame(
+      person_id = 9007199254740993,
+      cohort_start_date = as.Date("2018-06-01")
+    )),
+    "exceed exact IEEE-754 double precision"
+  )
+  expect_error(
+    omopsimR:::.format_cohort_for_cli(data.frame(
+      person_id = -9007199254740993,
+      cohort_start_date = as.Date("2018-06-01")
+    )),
+    "exceed exact IEEE-754 double precision"
+  )
+  expect_type(omopsimR:::.unwrap_json_uint(omopsimR:::.json_uint("9007199254740992", "seed")), "character")
+  expect_type(omopsimR:::.unwrap_json_uint(omopsimR:::.json_uint("9007199254740991", "seed")), "double")
+
+  # 4. allowInt64Keys argument validation fails fast on non-logical / NA / vector inputs
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_flag1"), n = 10L, allowInt64Keys = NA, format = "parquet"),
+    "allowInt64Keys"
+  )
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_flag2"), n = 10L, allowInt64Keys = "TRUE", format = "parquet"),
+    "allowInt64Keys"
+  )
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_flag3"), n = 10L, allowInt64Keys = c(TRUE, FALSE), format = "parquet"),
+    "allowInt64Keys"
+  )
+})
+
+test_that("omopsimGenerate supports allowInt64Keys for personIdOffset > 2^31 - 1", {
+  td <- tempfile("omopsimR_allow_i64_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "i64_cli"),
+    n = 20L,
+    site = "gp",
+    seed = 42L,
+    personIdOffset = 3000000000,
+    allowInt64Keys = TRUE,
+    format = "parquet"
+  )
+  expect_s3_class(ds, "omopsim_dataset")
+  expect_equal(ds$persons, 20L)
+
+  orc <- omopsimOracleTables(ds)
+  pids <- sort(as.numeric(orc$oracle_person$person_id))
+  expect_equal(length(pids), 20L)
+  expect_equal(pids[1L], 3000000001)
+  expect_equal(pids[20L], 3000000020)
 })

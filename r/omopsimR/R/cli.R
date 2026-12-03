@@ -43,7 +43,7 @@
 .format_uint64 <- function(val, name, max_str = "18446744073709551615", allow_zero = TRUE) {
   if (is.logical(val) || length(val) != 1L) {
     stop(
-      sprintf("`%s` must be a single non-negative 64-bit integer (numeric <= 2^53, integer64, or digit string).", name),
+      sprintf("`%s` must be a single non-negative 64-bit integer (numeric <= 2^53 - 1, integer64, or digit string).", name),
       call. = FALSE
     )
   }
@@ -70,10 +70,10 @@
     if (!is.finite(val) || val < 0 || val != floor(val)) {
       stop(sprintf("`%s` must be a non-negative integer.", name), call. = FALSE)
     }
-    if (val > 9007199254740992) {
+    if (val > 9007199254740991) {
       stop(
         sprintf(
-          "`%s` exceeds exact IEEE-754 double precision (2^53); pass a character string or bit64::integer64 instead.",
+          "`%s` exceeds exact IEEE-754 double precision (2^53 - 1); pass a character string or bit64::integer64 instead.",
           name
         ),
         call. = FALSE
@@ -90,7 +90,7 @@
     }
   } else {
     stop(
-      sprintf("`%s` must be a non-negative 64-bit integer (numeric <= 2^53, integer64, or digit string).", name),
+      sprintf("`%s` must be a non-negative 64-bit integer (numeric <= 2^53 - 1, integer64, or digit string).", name),
       call. = FALSE
     )
   }
@@ -142,19 +142,28 @@
 
 #' Locate the standalone `omopsim-cli` native Rust binary
 #'
-#' Searches (in order): explicit `path`, `OMOPSIM_CLI` environment variable,
-#' `PATH`, and a local source-tree build (`rust/target/release/omopsim-cli`,
-#' with `.exe` suffix on Windows).
+#' If an explicit `path` is provided, validates that it exists and is executable
+#' (failing fast instead of silently falling back). Otherwise searches (in order):
+#' `OMOPSIM_CLI` environment variable, `PATH`, and a local source-tree build
+#' (`rust/target/release/omopsim-cli`, with `.exe` suffix on Windows).
 #'
 #' @param path Optional explicit path to the `omopsim-cli` executable.
 #' @return Normalized path to the `omopsim-cli` executable.
 #' @export
 omopsimCliPath <- function(path = NULL) {
   exe <- if (.Platform$OS.type == "windows") "omopsim-cli.exe" else "omopsim-cli"
-  candidates <- character(0)
   if (!is.null(path)) {
-    candidates <- c(candidates, .validate_path_scalar(path, "path"))
+    p <- .validate_path_scalar(path, "path")
+    if (!file.exists(p) || dir.exists(p)) {
+      stop("Explicit `path` to `omopsim-cli` does not exist or is a directory: ", p, call. = FALSE)
+    }
+    if (.Platform$OS.type != "windows" && file.access(p, 1L) != 0L) {
+      stop("Explicit `path` to `omopsim-cli` is not executable: ", p, call. = FALSE)
+    }
+    return(normalizePath(p, mustWork = TRUE))
   }
+
+  candidates <- character(0)
   env_path <- Sys.getenv("OMOPSIM_CLI", unset = "")
   if (nzchar(env_path)) {
     candidates <- c(candidates, env_path)
@@ -172,7 +181,8 @@ omopsimCliPath <- function(path = NULL) {
   candidates <- c(candidates, wd_cand, up_cand)
 
   for (cand in candidates) {
-    if (file.exists(cand) && !dir.exists(cand)) {
+    if (file.exists(cand) && !dir.exists(cand) &&
+        (.Platform$OS.type == "windows" || file.access(cand, 1L) == 0L)) {
       return(normalizePath(cand, mustWork = TRUE))
     }
   }

@@ -106,6 +106,7 @@ mod pybindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (cdm_dir, is_v55=false))]
     fn write_core_vocab_parquet(cdm_dir: &str, is_v55: bool) -> PyResult<()> {
         write_embedded_core_vocab(Path::new(cdm_dir), is_v55).map_err(PyValueError::new_err)
     }
@@ -243,13 +244,16 @@ mod pybindings {
             || spec.clinical.causal_scenario.enabled
             || !spec.clinical.custom_tcos.is_empty()
             || spec.clinical.chronic_recognition_lag_days > 0.0
+            || (spec.clinical.drug_utilization.enabled
+                && spec.clinical.drug_utilization.warfarin_to_doac_switch_prob > 0.0)
             || (spec.clinical.sccs.enabled
                 && spec.clinical.sccs.post_event_mortality_log_hr.abs() > 1e-12)
         {
             return Err(PyValueError::new_err(
-                "legacy oracle_evaluate_risk does not accept M4b extended arrays \
+                "legacy oracle_evaluate_risk does not accept M4b/M4a extended arrays \
                  (nonlinear_hazards, causal_scenario, custom_tcos, chronic_recognition_lag_days, \
-                 or SCCS mortality coupling); use oracle_evaluate_from_parquet instead",
+                 warfarin_to_doac_switch_prob, or SCCS mortality coupling); \
+                 use oracle_evaluate_from_parquet instead",
             ));
         }
         let view = OracleCohortView {
@@ -289,6 +293,8 @@ mod pybindings {
             afib_rec_days: None,
             oa_rec_days: None,
             last_sccs_ev_days: None,
+            sccs_recent_ev_days: None,
+            sccs_recent_exp_days: None,
             bp_drug_start_days: None,
             met_start_days: None,
             dm2_start_days: None,

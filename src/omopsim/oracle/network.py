@@ -386,7 +386,7 @@ def _der_simonian_laird_tau2(effects: list[float], ses: list[float]) -> float | 
     k = len(effects)
     if k < 2:
         return None
-    if any(not math.isfinite(se) or se <= 0.0 for se in ses):
+    if any(not math.isfinite(se) or se <= 1e-150 for se in ses):
         return None
 
     inv_vars = [1.0 / (se * se) for se in ses]
@@ -802,7 +802,9 @@ class NetworkOracleHandle:
         elif effective_weighting == "equal":
             raw_weights = [1.0 for _ in raw_records]
         else:  # inverse_variance
-            if all(rec[1] >= 2 and math.isfinite(rec[3]) and rec[3] > 0.0 for rec in raw_records):
+            if all(
+                rec[1] >= 2 and math.isfinite(rec[3]) and rec[3] > 1e-150 for rec in raw_records
+            ):
                 raw_weights = [1.0 / (rec[3] * rec[3]) for rec in raw_records]
             else:
                 raw_weights = [float(rec[1]) for rec in raw_records]

@@ -8,7 +8,7 @@ import re
 import warnings
 from dataclasses import dataclass, replace
 from datetime import date
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from omopsim import _rust
 from omopsim._errors import SpecificationError
@@ -38,6 +38,33 @@ def _require_float(val: Any, label: str) -> float:  # noqa: ANN401
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise SpecificationError(f"{label} must be a number, got {val!r}")
     return float(val)
+
+
+def _require_str(val: Any, label: str) -> str:  # noqa: ANN401
+    if not isinstance(val, str):
+        raise SpecificationError(f"{label} must be a string, got {val!r}")
+    return val
+
+
+def _require_mapping(val: Any, label: str) -> dict[str, Any]:  # noqa: ANN401
+    if not isinstance(val, dict):
+        raise SpecificationError(f"{label} must be a mapping, got {type(val).__name__}")
+    return val
+
+
+def _require_optional_mapping(data: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    raw = data.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SpecificationError(f"{label} must be a mapping, got {type(raw).__name__}")
+    return raw
+
+
+def _require_key(data: dict[str, Any], key: str, ctx: str) -> Any:  # noqa: ANN401
+    if key not in data:
+        raise SpecificationError(f"{ctx} requires {key!r}")
+    return data[key]
 
 
 SitePresetName = Literal["gp", "claims", "ehr", "linked"]
@@ -86,6 +113,7 @@ class EtlQuirks:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> EtlQuirks:
         """Reconstruct a validated ``EtlQuirks`` from a spec or config dictionary."""
+        data = _require_mapping(data, "site.quirks")
         return cls(
             drop_unit_concept_id=_require_bool(
                 data.get("drop_unit_concept_id", False), "site.quirks.drop_unit_concept_id"
@@ -194,6 +222,7 @@ class MisclassificationProfile:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> MisclassificationProfile:
         """Reconstruct a validated ``MisclassificationProfile`` from a spec or config dict."""
+        data = _require_mapping(data, "site.misclassification")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "site.misclassification.enabled"),
             rule_out_fp_per_visit_prob=_require_float(
@@ -257,11 +286,24 @@ class SiteCalendarShock:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> SiteCalendarShock:
         """Reconstruct a validated ``SiteCalendarShock`` from a dictionary."""
+        mapping = _require_mapping(data, "SiteCalendarShock config")
         return cls(
-            start_date=str(data["start_date"]),
-            end_date=str(data["end_date"]),
-            visit_rate_multiplier=float(data.get("visit_rate_multiplier", 1.0)),
-            ascertainment_multiplier=float(data.get("ascertainment_multiplier", 1.0)),
+            start_date=_require_str(
+                _require_key(mapping, "start_date", "SiteCalendarShock config"),
+                "site_calendar_shock.start_date",
+            ),
+            end_date=_require_str(
+                _require_key(mapping, "end_date", "SiteCalendarShock config"),
+                "site_calendar_shock.end_date",
+            ),
+            visit_rate_multiplier=_require_float(
+                mapping.get("visit_rate_multiplier", 1.0),
+                "site_calendar_shock.visit_rate_multiplier",
+            ),
+            ascertainment_multiplier=_require_float(
+                mapping.get("ascertainment_multiplier", 1.0),
+                "site_calendar_shock.ascertainment_multiplier",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
@@ -321,6 +363,7 @@ class InpatientConfig:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> InpatientConfig:
         """Reconstruct a validated ``InpatientConfig`` from a dictionary."""
+        data = _require_mapping(data, "site.inpatient")
         return cls(
             enabled=_require_bool(data.get("enabled", False), "site.inpatient.enabled"),
             inpatient_mar_enabled=_require_bool(
@@ -480,15 +523,21 @@ class SiteProfile:
     @classmethod
     def from_spec_dict(cls, data: dict[str, Any]) -> SiteProfile:
         """Reconstruct a validated ``SiteProfile`` from a spec or config dictionary."""
-        if "preset" in data and "observation_mode" not in data:
+        mapping = _require_mapping(data, "site")
+        if "preset" in mapping and "observation_mode" not in mapping:
+            raw_preset = _require_str(mapping["preset"], "site.preset")
+            raw_cdm_src = mapping.get("cdm_source_name")
+            if raw_cdm_src is not None:
+                _require_str(raw_cdm_src, "site.cdm_source_name")
             base = cls.preset(
-                data["preset"],
-                cdm_source_name=data.get("cdm_source_name"),
+                cast(SitePresetName, raw_preset),
+                cdm_source_name=raw_cdm_src,
             )
             overrides: dict[str, Any] = {}
+            for key in ("name", "cdm_source_name", "icd_transition_date"):
+                if key in mapping and mapping[key] is not None:
+                    overrides[key] = _require_str(mapping[key], f"site.{key}")
             for key in (
-                "name",
-                "cdm_source_name",
                 "median_obs_years",
                 "lab_value_completeness",
                 "inpatient_death_capture",
@@ -497,55 +546,84 @@ class SiteProfile:
                 "ltfu_frailty_slope",
                 "baseline_hazard_multiplier",
                 "staggered_entry_fraction",
-                "icd_transition_date",
                 "coding_granularity",
             ):
-                if key in data and data[key] is not None:
-                    overrides[key] = data[key]
-            if "calendar_shocks" in data and data["calendar_shocks"] is not None:
-                raw_shocks = data["calendar_shocks"]
+                if key in mapping and mapping[key] is not None:
+                    overrides[key] = _require_float(mapping[key], f"site.{key}")
+            if "calendar_shocks" in mapping and mapping["calendar_shocks"] is not None:
+                raw_shocks = mapping["calendar_shocks"]
                 if not isinstance(raw_shocks, (list, tuple)):
                     raise SpecificationError("site.calendar_shocks must be a list")
                 overrides["calendar_shocks"] = tuple(
                     SiteCalendarShock.from_spec_dict(sh) for sh in raw_shocks
                 )
-            if "quirks" in data and data["quirks"] is not None:
-                overrides["quirks"] = EtlQuirks.from_spec_dict(data["quirks"])
-            if "misclassification" in data and data["misclassification"] is not None:
-                overrides["misclassification"] = MisclassificationProfile.from_spec_dict(
-                    data["misclassification"]
-                )
-            if "inpatient" in data and data["inpatient"] is not None:
-                overrides["inpatient"] = InpatientConfig.from_spec_dict(data["inpatient"])
+            if "quirks" in mapping and mapping["quirks"] is not None:
+                raw_q = _require_mapping(mapping["quirks"], "site.quirks")
+                overrides["quirks"] = EtlQuirks.from_spec_dict(raw_q)
+            if "misclassification" in mapping and mapping["misclassification"] is not None:
+                raw_m = _require_mapping(mapping["misclassification"], "site.misclassification")
+                overrides["misclassification"] = MisclassificationProfile.from_spec_dict(raw_m)
+            if "inpatient" in mapping and mapping["inpatient"] is not None:
+                raw_i = _require_mapping(mapping["inpatient"], "site.inpatient")
+                overrides["inpatient"] = InpatientConfig.from_spec_dict(raw_i)
             return replace(base, **overrides)
 
-        raw_quirks = data.get("quirks") or {}
-        if not isinstance(raw_quirks, dict):
-            raise SpecificationError("site.quirks must be a mapping")
-        raw_mc = data.get("misclassification") or {}
-        if not isinstance(raw_mc, dict):
-            raise SpecificationError("site.misclassification must be a mapping")
-        raw_ip = data.get("inpatient") or {}
-        if not isinstance(raw_ip, dict):
-            raise SpecificationError("site.inpatient must be a mapping")
-        raw_shocks = data.get("calendar_shocks") or ()
+        raw_quirks = _require_optional_mapping(mapping, "quirks", "site.quirks")
+        raw_mc = _require_optional_mapping(mapping, "misclassification", "site.misclassification")
+        raw_ip = _require_optional_mapping(mapping, "inpatient", "site.inpatient")
+        raw_shocks = mapping.get("calendar_shocks")
+        if raw_shocks is None:
+            raw_shocks = ()
         if not isinstance(raw_shocks, (list, tuple)):
             raise SpecificationError("site.calendar_shocks must be a list")
-        raw_icd = data.get("icd_transition_date")
+        raw_icd = mapping.get("icd_transition_date")
+        if raw_icd is not None:
+            _require_str(raw_icd, "site.icd_transition_date")
         return cls(
-            name=str(data["name"]),
-            cdm_source_name=str(data["cdm_source_name"]),
-            observation_mode=data["observation_mode"],
-            median_obs_years=float(data["median_obs_years"]),
-            lab_value_completeness=float(data["lab_value_completeness"]),
-            inpatient_death_capture=float(data["inpatient_death_capture"]),
-            outpatient_death_capture=float(data["outpatient_death_capture"]),
-            discharge_coding_lag_days=float(data.get("discharge_coding_lag_days", 0.0)),
-            ltfu_frailty_slope=float(data.get("ltfu_frailty_slope", 0.15)),
-            baseline_hazard_multiplier=float(data.get("baseline_hazard_multiplier", 1.0)),
-            staggered_entry_fraction=float(data.get("staggered_entry_fraction", 0.0)),
-            icd_transition_date=None if raw_icd is None else str(raw_icd),
-            coding_granularity=float(data.get("coding_granularity", 1.0)),
+            name=_require_str(_require_key(mapping, "name", "SiteProfile config"), "site.name"),
+            cdm_source_name=_require_str(
+                _require_key(mapping, "cdm_source_name", "SiteProfile config"),
+                "site.cdm_source_name",
+            ),
+            observation_mode=cast(
+                ObservationMode,
+                _require_str(
+                    _require_key(mapping, "observation_mode", "SiteProfile config"),
+                    "site.observation_mode",
+                ),
+            ),
+            median_obs_years=_require_float(
+                _require_key(mapping, "median_obs_years", "SiteProfile config"),
+                "site.median_obs_years",
+            ),
+            lab_value_completeness=_require_float(
+                _require_key(mapping, "lab_value_completeness", "SiteProfile config"),
+                "site.lab_value_completeness",
+            ),
+            inpatient_death_capture=_require_float(
+                _require_key(mapping, "inpatient_death_capture", "SiteProfile config"),
+                "site.inpatient_death_capture",
+            ),
+            outpatient_death_capture=_require_float(
+                _require_key(mapping, "outpatient_death_capture", "SiteProfile config"),
+                "site.outpatient_death_capture",
+            ),
+            discharge_coding_lag_days=_require_float(
+                mapping.get("discharge_coding_lag_days", 0.0), "site.discharge_coding_lag_days"
+            ),
+            ltfu_frailty_slope=_require_float(
+                mapping.get("ltfu_frailty_slope", 0.15), "site.ltfu_frailty_slope"
+            ),
+            baseline_hazard_multiplier=_require_float(
+                mapping.get("baseline_hazard_multiplier", 1.0), "site.baseline_hazard_multiplier"
+            ),
+            staggered_entry_fraction=_require_float(
+                mapping.get("staggered_entry_fraction", 0.0), "site.staggered_entry_fraction"
+            ),
+            icd_transition_date=raw_icd,
+            coding_granularity=_require_float(
+                mapping.get("coding_granularity", 1.0), "site.coding_granularity"
+            ),
             calendar_shocks=tuple(SiteCalendarShock.from_spec_dict(sh) for sh in raw_shocks),
             quirks=EtlQuirks.from_spec_dict(raw_quirks),
             misclassification=MisclassificationProfile.from_spec_dict(raw_mc),

@@ -101,8 +101,7 @@
 }
 
 .make_stage_path <- function(dbPath) {
-  token <- sprintf("%d_%08x", Sys.getpid(), sample.int(.Machine$integer.max, 1L))
-  file.path(dirname(dbPath), paste0(".", basename(dbPath), ".stage_", token))
+  tempfile(pattern = paste0(".", basename(dbPath), ".stage."), tmpdir = dirname(dbPath))
 }
 
 .duckdb_type_to_sqlite <- function(duckdb_type) {
@@ -132,11 +131,18 @@
   stop(sprintf("Unsupported DuckDB column type for SQLite DDL: %s", duckdb_type), call. = FALSE)
 }
 
-.duckdb_select_expr_for_sqlite <- function(dcon, col_name, duckdb_type) {
+.duckdb_select_expr_for_sqlite <- function(
+    dcon,
+    col_name,
+    duckdb_type,
+    has_bit64 = requireNamespace("bit64", quietly = TRUE)) {
   q_col <- as.character(DBI::dbQuoteIdentifier(dcon, col_name))
   t_up <- toupper(trimws(as.character(duckdb_type)))
   if (t_up == "DATE") {
-    return(sprintf("CAST(EPOCH(%s) AS BIGINT) AS %s", q_col, q_col))
+    if (isTRUE(has_bit64)) {
+      return(sprintf("CAST(EPOCH(%s) AS BIGINT) AS %s", q_col, q_col))
+    }
+    return(sprintf("CAST(CAST(EPOCH(%s) AS BIGINT) AS VARCHAR) AS %s", q_col, q_col))
   }
   if (t_up %in% c("TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS",
                   "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")) {
@@ -145,7 +151,10 @@
   if (t_up %in% c("BOOLEAN", "BOOL")) {
     return(sprintf("CAST(%s AS INTEGER) AS %s", q_col, q_col))
   }
-  if (t_up %in% c("UBIGINT", "UHUGEINT")) {
+  if (t_up %in% c("UBIGINT", "UHUGEINT", "HUGEINT")) {
+    return(sprintf("CAST(%s AS VARCHAR) AS %s", q_col, q_col))
+  }
+  if (!isTRUE(has_bit64) && t_up %in% c("BIGINT", "INT8")) {
     return(sprintf("CAST(%s AS VARCHAR) AS %s", q_col, q_col))
   }
   q_col
@@ -401,7 +410,8 @@ omopsimLoadParquetToSqlite <- function(
     }
   }, add = TRUE)
 
-  bigint_mode <- if (requireNamespace("bit64", quietly = TRUE)) "integer64" else "numeric"
+  has_bit64 <- requireNamespace("bit64", quietly = TRUE)
+  bigint_mode <- if (has_bit64) "integer64" else "numeric"
   dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = bigint_mode)
   d_closed <- FALSE
   scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = stagePath)
@@ -442,7 +452,7 @@ omopsimLoadParquetToSqlite <- function(
 
     sel_exprs <- vapply(
       seq_along(col_names),
-      function(i) .duckdb_select_expr_for_sqlite(dcon, col_names[[i]], col_types[[i]]),
+      function(i) .duckdb_select_expr_for_sqlite(dcon, col_names[[i]], col_types[[i]], has_bit64 = has_bit64),
       character(1)
     )
     select_sql <- sprintf("SELECT %s FROM read_parquet(%s)", paste(sel_exprs, collapse = ", "), q_path)
@@ -527,13 +537,16 @@ omopsimLoadParquetToSqlite <- function(
 #' @param site Built-in site preset: `"gp"`, `"claims"`, `"ehr"`, or `"linked"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
 #' @param dgpVersion DGP reproducibility version (`1` or `2`).
-#' @param seed Deterministic 64-bit master seed (numeric up to `2^53`, `bit64::integer64`,
+#' @param seed Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 #'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
 #' @param calendarEnd Study end date (`YYYY-MM-DD`).
 #' @param ageDist Age pyramid preset (`"general_adult"`, `"us_adult"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).
 #' @param personIdOffset Non-negative writer-only additive offset on emitted `person_id`s
-#'   (numeric up to `2^53`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).
+#'   (numeric up to `2^53 - 1`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).
+#' @param allowInt64Keys Logical flag; when `TRUE`, passes `--allow-int64-keys` to
+#'   `omopsim-cli generate` so emitted `person_id` and event primary keys may exceed
+#'   signed 32-bit `INT32_MAX` (`2147483647`). Default `FALSE`.
 #' @param backgroundCloud Zipf background concept cloud size.
 #' @param athenaDir Optional compiled Tier-1 Athena Parquet directory.
 #' @param oracle Whether to generate the isolated `oracle/` sidecar.
@@ -556,6 +569,7 @@ omopsimGenerate <- function(
     calendarEnd = "2024-12-31",
     ageDist = "general_adult",
     personIdOffset = 0L,
+    allowInt64Keys = FALSE,
     backgroundCloud = 1500L,
     athenaDir = NULL,
     oracle = TRUE,
@@ -568,6 +582,7 @@ omopsimGenerate <- function(
   site <- match.arg(site)
   cdmVersion <- match.arg(cdmVersion)
   format <- match.arg(format)
+  allowInt64Keys <- .validate_scalar_flag(allowInt64Keys, "allowInt64Keys")
   oracle <- .validate_scalar_flag(oracle, "oracle")
   initAchillesTables <- .validate_scalar_flag(initAchillesTables, "initAchillesTables")
   if (!is.null(dbPath)) {
@@ -611,6 +626,9 @@ omopsimGenerate <- function(
   }
   if (!isTRUE(oracle)) {
     cli_args_extra <- c(cli_args_extra, "--no-oracle")
+  }
+  if (isTRUE(allowInt64Keys)) {
+    cli_args_extra <- c(cli_args_extra, "--allow-int64-keys")
   }
   if (!is.null(threads)) {
     threads_str <- .format_uint64(threads, "threads", max_str = "2147483647", allow_zero = FALSE)

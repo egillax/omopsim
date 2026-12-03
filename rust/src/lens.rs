@@ -2562,8 +2562,33 @@ pub fn project_to_omop(
     } else {
         earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN])
     };
-    let met_start_opt = earliest_tx_any(&[DRUG_METFORMIN.1]);
-    let dm2_start_opt = earliest_tx_any(&[DRUG_EMPAGLIFLOZIN.1, DRUG_GLIPIZIDE.1]);
+    let met_start_opt = if latent.ou_chain.is_some() {
+        latent
+            .treatments
+            .iter()
+            .filter(|t| {
+                t.pathway.as_ref() == "cardiometabolic_renal"
+                    && t.ingredient_concept_id == DRUG_METFORMIN.1
+            })
+            .map(|t| t.start_day)
+            .min()
+    } else {
+        earliest_tx_any(&[DRUG_METFORMIN.1])
+    };
+    let dm2_start_opt = if latent.ou_chain.is_some() {
+        latent
+            .treatments
+            .iter()
+            .filter(|t| {
+                t.pathway.as_ref() == "cardiometabolic_renal"
+                    && (t.ingredient_concept_id == DRUG_EMPAGLIFLOZIN.1
+                        || t.ingredient_concept_id == DRUG_GLIPIZIDE.1)
+            })
+            .map(|t| t.start_day)
+            .min()
+    } else {
+        earliest_tx_any(&[DRUG_EMPAGLIFLOZIN.1, DRUG_GLIPIZIDE.1])
+    };
     let statin_start_opt = earliest_tx_any(&[DRUG_ATORVASTATIN.1]);
 
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
