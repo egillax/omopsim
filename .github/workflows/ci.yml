@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "design/**"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "design/**"
 
 permissions:
   contents: read
@@ -13,28 +19,63 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  checks:
-    name: Lint, types, layers, Rust clippy & tests, wheel check
+  lint:
+    name: Lint, types, and layer contracts
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --no-install-project --python 3.11
+      - run: uv run --no-sync ruff check
+      - run: uv run --no-sync ruff format --check
+      - run: uv run --no-sync ty check --error-on-warning
+      - run: PYTHONPATH="$PWD/src" uv run --no-sync lint-imports
+
+  rust-checks:
+    name: Rust clippy & unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: astral-sh/setup-uv@v7
-      - run: uv sync --python 3.11
-      - run: uv run --no-sync ruff check
-      - run: uv run --no-sync ruff format --check
-      - run: uv run --no-sync ty check --error-on-warning
-      - run: uv run --no-sync lint-imports
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          key: rust-checks
       - run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path rust/Cargo.toml --lib
+
+  build:
+    name: Build abi3 wheel & CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+          key: build-${{ matrix.os }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --no-install-project --python 3.11
+      - name: Build abi3-py311 wheel
+        run: uv run --no-sync maturin build --release --out dist
       - name: Verify wheel includes bundled Tier-0 vocabulary
         run: |
-          uv run --no-sync maturin build --release --out dist_ci
           uv run --no-sync python -c '
           import glob, zipfile
-          wheels = glob.glob("dist_ci/*.whl")
+          wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
@@ -56,20 +97,101 @@ jobs:
                   assert f"omopsim/vocab/_core/{tbl}.parquet" in names, f"missing {tbl}"
           print("Wheel vocab packaging verified:", wheels[0])
           '
-          rm -rf dist_ci
+      - name: Build standalone omopsim-cli
+        run: cargo build --release --manifest-path rust/Cargo.toml --bin omopsim-cli
+      - name: Stage omopsim-cli into dist/
+        shell: bash
+        run: |
+          if [ -f rust/target/release/omopsim-cli.exe ]; then
+            cp rust/target/release/omopsim-cli.exe dist/
+          else
+            cp rust/target/release/omopsim-cli dist/
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/*
+          retention-days: 1
 
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [build]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: ubuntu-latest
+            python: "3.14"
+          - os: macos-latest
+            python: "3.11"
+          - os: macos-latest
+            python: "3.14"
+          - os: windows-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
-      - run: uv sync --python ${{ matrix.python }}
-      - run: cargo build --release --manifest-path rust/Cargo.toml --bin omopsim-cli
-      - run: uv run --no-sync pytest
+        with:
+          enable-cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist
+      - name: Prepare environment, wheel, and omopsim-cli
+        shell: bash
+        run: |
+          if [ -f dist/omopsim-cli ]; then chmod +x dist/omopsim-cli; fi
+          uv sync --no-install-project --python ${{ matrix.python }}
+          uv run --no-sync python -c '
+          import glob, os, pathlib, subprocess
+          whls = glob.glob("dist/*.whl")
+          assert len(whls) == 1, whls
+          subprocess.check_call(["uv", "pip", "install", "--no-deps", "--python", ".venv", whls[0]])
+          exe = "omopsim-cli.exe" if os.name == "nt" else "omopsim-cli"
+          cli_path = (pathlib.Path("dist") / exe).resolve()
+          assert cli_path.is_file(), f"missing {cli_path}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"OMOPSIM_CLI={cli_path}\n")
+          print("Installed wheel:", whls[0], "| CLI:", cli_path)
+          '
+      - name: Run pytest against installed wheel
+        run: uv run --no-sync pytest tests
+      - name: Run doctests against installed wheel
+        run: uv run --no-sync pytest --pyargs omopsim --doctest-modules -n 0
+
+  r-tests:
+    name: R omopsimR tests (ubuntu-latest)
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-ubuntu-latest
+          path: dist
+      - name: Mark omopsim-cli executable
+        run: chmod +x dist/omopsim-cli
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install omopsimR dependencies
+        shell: Rscript {0}
+        run: |
+          install.packages(c("DBI", "duckdb", "jsonlite", "testthat", "RSQLite", "bit64", "dplyr"))
+      - name: Install and test omopsimR
+        env:
+          OMOPSIM_CLI: ${{ github.workspace }}/dist/omopsim-cli
+        run: |
+          R CMD INSTALL --no-multiarch r/omopsimR
+          Rscript -e 'testthat::test_package("omopsimR", stop_on_failure = TRUE)'

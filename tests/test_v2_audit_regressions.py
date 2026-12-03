@@ -55,6 +55,11 @@ _CLI_BIN = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" /
 
 
 def _require_cli() -> Path:
+    env = os.environ.get("OMOPSIM_CLI")
+    if env:
+        env_path = Path(env)
+        if env_path.is_file():
+            return env_path
     if not _CLI_BIN.is_file():
         pytest.skip(f"standalone CLI binary not built at {_CLI_BIN}")
     return _CLI_BIN
