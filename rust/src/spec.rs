@@ -421,6 +421,36 @@ pub struct SiteCalendarShockSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InpatientSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub inpatient_mar_enabled: bool,
+    #[serde(default = "default_true")]
+    pub daily_ip_labs_enabled: bool,
+    #[serde(default = "default_true")]
+    pub readmission_30d_enabled: bool,
+    #[serde(default = "default_one")]
+    pub readmission_30d_rate_multiplier: f64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for InpatientSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inpatient_mar_enabled: true,
+            daily_ip_labs_enabled: true,
+            readmission_30d_enabled: true,
+            readmission_30d_rate_multiplier: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SiteProfileSpec {
     pub name: String,
     pub cdm_source_name: String,
@@ -444,6 +474,8 @@ pub struct SiteProfileSpec {
     pub quirks: EtlQuirksSpec,
     #[serde(default)]
     pub misclassification: MisclassificationSpec,
+    #[serde(default)]
+    pub inpatient: InpatientSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1053,6 +1085,15 @@ impl SimulationSpec {
                 ));
             }
         }
+        let ip = &self.site.inpatient;
+        if !ip.readmission_30d_rate_multiplier.is_finite()
+            || !(0.0..=5.0).contains(&ip.readmission_30d_rate_multiplier)
+        {
+            return Err(format!(
+                "site.inpatient.readmission_30d_rate_multiplier must be finite and in [0.0, 5.0], got {}",
+                ip.readmission_30d_rate_multiplier
+            ));
+        }
         match self.vocab.tier.as_str() {
             "core" => {}
             "athena" => {
@@ -1133,6 +1174,7 @@ mod tests {
                     day0_outcome_leakage_prob: 0.0,
                 },
                 misclassification: MisclassificationSpec::default(),
+                inpatient: InpatientSpec::default(),
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

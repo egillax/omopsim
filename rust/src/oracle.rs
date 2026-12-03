@@ -3188,8 +3188,8 @@ mod tests {
     use super::*;
     use crate::spec::{
         CausalScenarioSpec, ClinicalSpec, CustomTcoSpec, DrugUtilizationSpec, EtlQuirksSpec,
-        MisclassificationSpec, NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec,
-        SiteProfileSpec, VocabSpec, SPEC_SCHEMA_VERSION,
+        InpatientSpec, MisclassificationSpec, NonlinearHazardSpec, PopulationSpec,
+        SccsScenarioSpec, SiteProfileSpec, VocabSpec, SPEC_SCHEMA_VERSION,
     };
 
     fn test_spec() -> SimulationSpec {
@@ -3251,6 +3251,7 @@ mod tests {
                     day0_outcome_leakage_prob: 0.0,
                 },
                 misclassification: MisclassificationSpec::default(),
+                inpatient: InpatientSpec::default(),
             },
             vocab: VocabSpec {
                 tier: "core".to_string(),

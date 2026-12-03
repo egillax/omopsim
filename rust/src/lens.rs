@@ -14,8 +14,9 @@ use crate::biology::{
     COND_DIAB_NEPHRO, COND_DIAB_NEURO, COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID,
     COND_INFLUENZA, COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_NAUSEA, COND_OA,
     COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM,
-    DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_ATORVASTATIN, DRUG_EMPAGLIFLOZIN, DRUG_GLIPIZIDE,
-    DRUG_LISINOPRIL, DRUG_METFORMIN, GENDER_FEMALE,
+    DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_AMOXICILLIN, DRUG_ASPIRIN, DRUG_ATORVASTATIN,
+    DRUG_EMPAGLIFLOZIN, DRUG_FUROSEMIDE, DRUG_GLIPIZIDE, DRUG_LISINOPRIL, DRUG_METFORMIN,
+    DRUG_METOPROLOL, DRUG_OMEPRAZOLE, GENDER_FEMALE,
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::sigmoid;
@@ -33,6 +34,7 @@ pub const VISIT_ICU: i32 = 32037;
 pub const TYPE_CLAIM: i32 = 32810;
 pub const TYPE_DEATH_CERT: i32 = 32815;
 pub const TYPE_EHR: i32 = 32817;
+pub const TYPE_INPATIENT_MAR: i32 = 32818;
 pub const TYPE_EHR_ENCOUNTER: i32 = 32827;
 pub const TYPE_EHR_RX: i32 = 32838;
 pub const TYPE_LAB: i32 = 32856;
@@ -228,6 +230,7 @@ pub struct DrugRec {
     pub days_supply: i32,
     pub provider_id: i64,
     pub visit_local_idx: Option<usize>,
+    pub visit_detail_local_idx: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -1592,6 +1595,7 @@ pub fn project_to_omop(
                 days_supply: supply,
                 provider_id: latent.provider_id,
                 visit_local_idx: v_opt,
+                visit_detail_local_idx: None,
             });
             fills += 1;
 
@@ -1973,6 +1977,287 @@ pub fn project_to_omop(
     }
 
     // -----------------------------------------------------------------------
+    // 3d. Opt-in Lean InpatientModule (`FeatureTag::SiteInpatient`)
+    //
+    // Builds directly on existing inpatient/ICU `visit_detail` stays:
+    // - Inpatient Medication Administration Records (`drug_type_concept_id = 32818`, `days_supply = 1`)
+    //   linked to both `visit_occurrence_id` and `visit_detail_id`.
+    // - Lean daily inpatient labs (Creatinine, Hemoglobin, plus acute CRP / Troponin).
+    // - Strictly forward-causal 30-day hospital readmission hazard (NEVER peeking at `true_death_day`!).
+    // -----------------------------------------------------------------------
+    let ip_cfg = &spec.site.inpatient;
+    if ip_cfg.enabled && !visit_details.is_empty() {
+        let mut ip_rng = mk_site(FeatureTag::SiteInpatient);
+        // Snapshot primary inpatient stays before any readmission appends
+        let mut primary_stays: Vec<(usize, usize, i32, i32, i32, bool, i32)> = Vec::new();
+        for (vd_idx, vd) in visit_details.iter().enumerate() {
+            let v_idx = vd.visit_local_idx;
+            let v = &visits[v_idx];
+            if v.visit_concept_id != VISIT_IP {
+                continue;
+            }
+            let is_icu = vd.visit_detail_concept_id == VISIT_ICU;
+            let anchor_cid = conditions
+                .iter()
+                .find(|c| c.visit_local_idx == v_idx && c.status_concept_id == STATUS_PRIMARY)
+                .map_or(COND_CHF, |c| c.target_anchor_concept_id);
+            primary_stays.push((
+                v_idx,
+                vd_idx,
+                vd.start_day,
+                vd.end_day,
+                v.end_day,
+                is_icu,
+                anchor_cid,
+            ));
+        }
+        primary_stays.sort_by_key(|&(_, _, s, e, _, _, _)| (e, s));
+
+        #[allow(clippy::too_many_arguments)]
+        fn enrich_ip_stay(
+            v_idx: usize,
+            vd_idx: usize,
+            v_start: i32,
+            v_end: i32,
+            is_icu: bool,
+            anchor_cid: i32,
+            ip_mar: bool,
+            ip_labs: bool,
+            provider_id: i64,
+            vocab: &VocabIndex,
+            ip_rng: &mut Pcg64,
+            drugs: &mut Vec<DrugRec>,
+            pending_labs: &mut Vec<PendingLab>,
+        ) {
+            let capped_end = v_end.min(v_start.saturating_add(9));
+            if ip_mar {
+                let mar_drugs: &[(i32, i32)] = match anchor_cid {
+                    COND_AMI => &[DRUG_ASPIRIN, DRUG_METOPROLOL],
+                    COND_STROKE => &[DRUG_ASPIRIN],
+                    COND_GIBLEED => &[DRUG_OMEPRAZOLE],
+                    COND_PNEUMONIA | COND_SEPSIS => &[DRUG_AMOXICILLIN],
+                    _ => &[DRUG_FUROSEMIDE],
+                };
+                for &(d_cid, ing_cid) in mar_drugs {
+                    let emitted_cid = if vocab.is_external() {
+                        vocab.scatter_drug(ing_cid, ip_rng).unwrap_or(d_cid)
+                    } else {
+                        d_cid
+                    };
+                    for day in v_start..=capped_end {
+                        drugs.push(DrugRec {
+                            concept_id: emitted_cid,
+                            ingredient_concept_id: ing_cid,
+                            start_day: day,
+                            end_day: day,
+                            type_concept_id: TYPE_INPATIENT_MAR,
+                            refills: 0,
+                            quantity: 1.0,
+                            days_supply: 1,
+                            provider_id,
+                            visit_local_idx: Some(v_idx),
+                            visit_detail_local_idx: Some(vd_idx),
+                        });
+                    }
+                }
+            }
+            if ip_labs {
+                for day in v_start..=capped_end {
+                    let t_sec = 19_800 + (ip_rng.next_u64() % 7_200) as i32; // 05:30-07:30 inpatient labs
+                    let has_lab = |cid: i32, pl: &[PendingLab]| {
+                        pl.iter()
+                            .any(|x| x.visit_local_idx == v_idx && x.day == day && x.lab.concept_id == cid)
+                    };
+                    if !has_lab(LAB_CREAT.concept_id, pending_labs) {
+                        pending_labs.push(PendingLab {
+                            lab: LAB_CREAT,
+                            day,
+                            time_of_day_sec: t_sec,
+                            visit_local_idx: v_idx,
+                        });
+                    }
+                    if !has_lab(LAB_HGB.concept_id, pending_labs) {
+                        pending_labs.push(PendingLab {
+                            lab: LAB_HGB,
+                            day,
+                            time_of_day_sec: t_sec,
+                            visit_local_idx: v_idx,
+                        });
+                    }
+                    if (is_icu || matches!(anchor_cid, COND_PNEUMONIA | COND_SEPSIS))
+                        && day > v_start
+                        && !has_lab(LAB_CRP.concept_id, pending_labs)
+                    {
+                        pending_labs.push(PendingLab {
+                            lab: LAB_CRP,
+                            day,
+                            time_of_day_sec: t_sec,
+                            visit_local_idx: v_idx,
+                        });
+                    }
+                    if anchor_cid == COND_AMI
+                        && day == v_start + 1
+                        && !has_lab(LAB_TROPONIN.concept_id, pending_labs)
+                    {
+                        pending_labs.push(PendingLab {
+                            lab: LAB_TROPONIN,
+                            day,
+                            time_of_day_sec: t_sec,
+                            visit_local_idx: v_idx,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Enrich all primary inpatient stays (using exact visit_detail bounds `[vd_start, vd_end]`)
+        for &(v_idx, vd_idx, vd_start, vd_end, _, is_icu, anchor_cid) in &primary_stays {
+            enrich_ip_stay(
+                v_idx,
+                vd_idx,
+                vd_start,
+                vd_end,
+                is_icu,
+                anchor_cid,
+                ip_cfg.inpatient_mar_enabled,
+                ip_cfg.daily_ip_labs_enabled,
+                latent.provider_id,
+                vocab,
+                &mut ip_rng,
+                &mut drugs,
+                &mut pending_labs,
+            );
+        }
+
+        // Strictly forward-causal 30-day hospital readmission hazard
+        if ip_cfg.readmission_30d_enabled && ip_cfg.readmission_30d_rate_multiplier > 0.0 {
+            let mut seen_v_idx: Vec<usize> = Vec::with_capacity(primary_stays.len());
+            for &(v_idx, _, _, _, v_end, is_icu, anchor_cid) in &primary_stays {
+                if seen_v_idx.contains(&v_idx) {
+                    continue;
+                }
+                seen_v_idx.push(v_idx);
+                let age_dis =
+                    ((i64::from(v_end) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR - 60.0)
+                        / 15.0;
+                let has_chf_now = has_cond_by(COND_CHF, v_end);
+                let has_ckd_now = has_cond_by(COND_CKD, v_end);
+                let has_copd_now = has_cond_by(COND_COPD, v_end);
+                let base_p = sigmoid(
+                    -2.05
+                        + 0.45 * latent.u[4]
+                        + 0.35 * age_dis
+                        + if has_chf_now { 0.55 } else { 0.0 }
+                        + if has_ckd_now { 0.40 } else { 0.0 }
+                        + if has_copd_now { 0.35 } else { 0.0 }
+                        + if is_icu { 0.45 } else { 0.0 },
+                );
+                let p_readmit = (base_p * ip_cfg.readmission_30d_rate_multiplier).clamp(0.0, 0.90);
+                let will_readmit = ip_rng.next_bernoulli(p_readmit);
+                // Sample lag unconditionally (zero future-death leakage!)
+                let lag = (1 + (ip_rng.next_exponential() * 11.0) as i32).clamp(1, 30);
+                if !will_readmit {
+                    continue;
+                }
+                let r_start = v_end.saturating_add(lag);
+                let Some((_, p_end)) = containing_period(&obs_periods, r_start) else {
+                    continue;
+                };
+                let r_dur = 2 + (ip_rng.next_u64() % 4) as i32;
+                let r_planned_end = (r_start + r_dur).min(p_end).max(r_start);
+                // Avoid overlapping an already-scheduled IP admission
+                let overlaps_ip = visits.iter().any(|v| {
+                    v.visit_concept_id == VISIT_IP
+                        && r_start <= v.end_day + 1
+                        && r_planned_end >= v.start_day - 1
+                });
+                if overlaps_ip {
+                    continue;
+                }
+                let (rv_idx, rv_end) = push_visit(
+                    &mut visits,
+                    VISIT_IP,
+                    r_start,
+                    r_dur,
+                    p_end,
+                    visit_type,
+                    latent.provider_id,
+                    latent.care_site_id,
+                );
+                let r_icu = is_icu && ip_rng.next_bernoulli(0.25);
+                let rvd_idx = visit_details.len();
+                visit_details.push(VisitDetailRec {
+                    visit_local_idx: rv_idx,
+                    visit_detail_concept_id: if r_icu { VISIT_ICU } else { VISIT_IP },
+                    start_day: r_start,
+                    end_day: rv_end,
+                    start_sec: 0,
+                    end_sec: 86_399,
+                    visit_detail_type_concept_id: visit_type,
+                    provider_id: latent.provider_id,
+                    care_site_id: latent.care_site_id,
+                });
+                let readmit_anchor = if has_chf_now { COND_CHF } else { anchor_cid };
+                let (rcid, rsid, rsval): (i32, i32, Cow<'static, str>) =
+                    if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
+                        readmit_anchor,
+                        r_start,
+                        icd_switch_day,
+                        coding_gran,
+                        &mut ip_rng,
+                    ) {
+                        if leaf_src_id != 0 {
+                            (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
+                        } else if vocab.is_external() {
+                            (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
+                        } else {
+                            let (sid, sval) =
+                                condition_source_mapping(readmit_anchor, r_start, icd_switch_day);
+                            (leaf_cid, sid, Cow::Borrowed(sval))
+                        }
+                    } else if vocab.is_external() {
+                        (readmit_anchor, 0, Cow::Borrowed("UNMAPPED"))
+                    } else {
+                        let (sid, sval) =
+                            condition_source_mapping(readmit_anchor, r_start, icd_switch_day);
+                        (readmit_anchor, sid, Cow::Borrowed(sval))
+                    };
+                conditions.push(ConditionRec {
+                    concept_id: rcid,
+                    start_day: r_start,
+                    end_day: rv_end,
+                    type_concept_id: cond_type,
+                    status_concept_id: STATUS_PRIMARY,
+                    provider_id: latent.provider_id,
+                    visit_local_idx: rv_idx,
+                    visit_detail_local_idx: Some(rvd_idx),
+                    source_concept_id: rsid,
+                    source_value: rsval,
+                    target_anchor_concept_id: readmit_anchor,
+                    is_tp: true,
+                    matched_onset_day: Some(r_start),
+                    source_kind: "readmission_30d",
+                });
+                enrich_ip_stay(
+                    rv_idx,
+                    rvd_idx,
+                    r_start,
+                    rv_end,
+                    r_icu,
+                    readmit_anchor,
+                    ip_cfg.inpatient_mar_enabled,
+                    ip_cfg.daily_ip_labs_enabled,
+                    latent.provider_id,
+                    vocab,
+                    &mut ip_rng,
+                    &mut drugs,
+                    &mut pending_labs,
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 4. Chronological sort of visits, visit_details, and lab draws!
     //    Guarantees ZERO backward `preceding_visit_occurrence_id` / `preceding_visit_detail_id`
     //    AND strict chronological Ornstein-Uhlenbeck biomarker evaluation.
@@ -2014,6 +2299,7 @@ pub fn project_to_omop(
 
     for dr in &mut drugs {
         dr.visit_local_idx = dr.visit_local_idx.map(|i| old_to_new_v[i]);
+        dr.visit_detail_local_idx = dr.visit_detail_local_idx.map(|i| old_to_new_vd[i]);
     }
     drugs.sort_by_key(|d| (d.start_day, d.concept_id));
 
