@@ -12,7 +12,7 @@
 #   S1_keep_all                 : Binary LASSO LR, requireTimeAtRisk = FALSE
 #   S2_exclude_all_ltfu         : Binary LASSO LR, requireTimeAtRisk = TRUE, includeAllOutcomes = FALSE
 #   S3_exclude_non_outcome_ltfu : Binary LASSO LR, requireTimeAtRisk = TRUE, includeAllOutcomes = TRUE
-#   S4_cox_plp_raw              : Survival LASSO Cox (PLP 6.7.1 predictPlp as-shipped)
+#   S4_cox_plp_raw              : Survival LASSO Cox (PLP predictPlp as-shipped)
 #   S4_cox_breslow_fixed        : Survival LASSO Cox (same Cyclops beta + exact Breslow H0(H))
 #   Oracle                      : Exact analytical omopsimR::omopsimEvaluateOracleRisk()
 
@@ -551,6 +551,11 @@ main <- function() {
   dir.create(andromeda_tmp, recursive = TRUE, showWarnings = FALSE)
   options(andromedaTempFolder = andromeda_tmp)
 
+  pkg_remote_sha <- function(pkg) {
+    sha <- packageDescription(pkg)$RemoteSha
+    if (is.null(sha) || !nzchar(sha)) NA_character_ else as.character(sha)
+  }
+
   t_all <- proc.time()[["elapsed"]]
   out <- list(
     paper = "Reps et al. (2021) BMC Medical Informatics and Decision Making 21:43",
@@ -559,6 +564,8 @@ main <- function() {
     PatientLevelPrediction_version = as.character(packageVersion("PatientLevelPrediction")),
     FeatureExtraction_version = as.character(packageVersion("FeatureExtraction")),
     Cyclops_version = as.character(packageVersion("Cyclops")),
+    PatientLevelPrediction_remote_sha = pkg_remote_sha("PatientLevelPrediction"),
+    Cyclops_remote_sha = pkg_remote_sha("Cyclops"),
     regimes = list()
   )
 
