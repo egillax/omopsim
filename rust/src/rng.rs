@@ -55,6 +55,7 @@ pub enum FeatureTag {
     BioLabs = 0x1008_524E_475F_4C42,
     BioRecognition = 0x1009_524E_475F_5243,
     BioSccs = 0x100A_524E_475F_5343,
+    BioDus = 0x100C_524E_475F_4455,
     SiteObsPeriods = 0x2001_524E_475F_4F50,
     SiteDeath = 0x2002_524E_475F_4454,
     SiteConditions = 0x2003_524E_475F_434E,
@@ -68,6 +69,7 @@ pub enum FeatureTag {
     SiteMisclassification = 0x200B_524E_475F_4D43,
     SiteDus = 0x200C_524E_475F_4455,
     SiteInpatient = 0x200D_524E_475F_4950,
+    SiteSccs = 0x200E_524E_475F_5343,
 }
 
 /// SplitMix64 mixing generator used solely for deterministic key expansion.

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +17,12 @@ from numpy.typing import NDArray
 
 from omopsim._errors import SpecificationError
 from omopsim._rust import native as _native_mod
+from omopsim.oracle.dus import (
+    DrugUtilizationTruthReport,
+    IngredientPersistenceTruth,
+    SwitchTruthSummary,
+    compute_true_drug_utilization,
+)
 from omopsim.oracle.epi import (
     CONDITION_ALIASES,
     ResolvedCondition,
@@ -39,13 +46,17 @@ from omopsim.oracle.phenotype import (
     PhenotypeMode,
     evaluate_phenotype,
 )
+from omopsim.oracle.sccs import SccsTruthReport, compute_true_irr
 
 _EPOCH = date(1970, 1, 1)
 _NO_DAY = -(2**31)
+_PRIMARY_OUTCOME_CIDS: frozenset[int] = frozenset({192671, 443454, 312327})
 
 __all__ = [
     "CONDITION_ALIASES",
     "ConfidenceInterval",
+    "DrugUtilizationTruthReport",
+    "IngredientPersistenceTruth",
     "LagSummary",
     "NetworkEffectReport",
     "NetworkOracleHandle",
@@ -54,7 +65,11 @@ __all__ = [
     "PhenotypeMetrics",
     "PhenotypeMode",
     "ResolvedCondition",
+    "SccsTruthReport",
     "SiteEffectSummary",
+    "SwitchTruthSummary",
+    "compute_true_drug_utilization",
+    "compute_true_irr",
     "resolve_condition",
 ]
 
@@ -63,22 +78,29 @@ def _sql_path(path: Path) -> str:
     return "'" + str(path.resolve()).replace("'", "''") + "'"
 
 
-def _resolve_target_nc_concept_id(outcome: str) -> int:
+def _resolve_target_nc_concept_id(
+    outcome: int | str,
+    nc_concepts: Sequence[int] = _NEGATIVE_CONTROL_IDS,
+) -> int:
     """Return the standard concept_id if `outcome` targets a negative control, else -1."""
+    if isinstance(outcome, bool):
+        return -1
+    if isinstance(outcome, int):
+        return outcome if outcome in nc_concepts else -1
     low = outcome.strip().lower()
     if low.startswith("negative_control:"):
         try:
             idx = int(low.split(":", 1)[1])
         except ValueError:
             return -1
-        if 0 <= idx < len(_NEGATIVE_CONTROL_IDS):
-            return _NEGATIVE_CONTROL_IDS[idx]
+        if 0 <= idx < len(nc_concepts):
+            return int(nc_concepts[idx])
         return -1
     try:
         cid = int(low)
     except ValueError:
         return -1
-    return cid if cid in _NEGATIVE_CONTROL_IDS else -1
+    return cid if cid in nc_concepts else -1
 
 
 def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
@@ -159,6 +181,9 @@ class OracleHandle:
 
     path: Path
     spec_sha256: str
+    _nc_concepts_cache: tuple[int, ...] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
 
     @classmethod
     def open(cls, path: str | Path) -> OracleHandle:
@@ -214,6 +239,68 @@ class OracleHandle:
             return None
         return str(meta.column("vocab_content_sha256").to_pylist()[0])
 
+    def negative_control_concepts(self) -> tuple[int, ...]:
+        """Return the resolved negative-control ``concept_id`` tuple for this simulation.
+
+        Reads and caches ``negative_control_concepts_json`` from
+        ``oracle_metadata.parquet``. Falls back gracefully to the 25 legacy
+        :data:`~omopsim.oracle.epi.NEGATIVE_CONTROL_IDS` when the column is absent in
+        pre-M4a outputs.
+        """
+        if self._nc_concepts_cache is not None:
+            return self._nc_concepts_cache
+        meta = pq.read_table(self.path / "oracle_metadata.parquet")
+        result: tuple[int, ...]
+        if meta.num_rows > 0 and "negative_control_concepts_json" in meta.column_names:
+            raw = meta.column("negative_control_concepts_json").to_pylist()[0]
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                except Exception as exc:
+                    raise SpecificationError(
+                        f"Invalid negative_control_concepts_json in {self.path}: {exc}"
+                    ) from exc
+                if not isinstance(parsed, list):
+                    raise SpecificationError(
+                        f"negative_control_concepts_json in {self.path} must be a JSON list"
+                    )
+                result = tuple(int(x) for x in parsed)
+            else:
+                result = tuple(_NEGATIVE_CONTROL_IDS)
+        else:
+            result = tuple(_NEGATIVE_CONTROL_IDS)
+        object.__setattr__(self, "_nc_concepts_cache", result)
+        return result
+
+    def _normalize_native_outcome(self, outcome: int | str) -> str:
+        """Map any dynamic negative-control concept ID to ``negative_control:<idx>``."""
+        if isinstance(outcome, bool):
+            raise SpecificationError(f"outcome must be a str or int concept_id, got {outcome!r}")
+        if isinstance(outcome, int):
+            if outcome not in _PRIMARY_OUTCOME_CIDS:
+                nc_pool = self.negative_control_concepts()
+                try:
+                    idx = nc_pool.index(outcome)
+                    return f"negative_control:{idx}"
+                except ValueError:
+                    pass
+            return str(outcome)
+        if not isinstance(outcome, str):
+            raise SpecificationError(
+                f"outcome must be a str or int concept_id, got {type(outcome).__name__}"
+            )
+        low = outcome.strip().lower()
+        if low.isascii() and low.isdigit():
+            cid = int(low)
+            if cid not in _PRIMARY_OUTCOME_CIDS:
+                nc_pool = self.negative_control_concepts()
+                try:
+                    idx = nc_pool.index(cid)
+                    return f"negative_control:{idx}"
+                except ValueError:
+                    pass
+        return outcome
+
     def person_table(self) -> pa.Table:
         """Read ``oracle_person.parquet`` as a PyArrow table."""
         return pq.read_table(self.path / "oracle_person.parquet")
@@ -236,11 +323,11 @@ class OracleHandle:
     def _prepare_cohort_features(
         self,
         cohort: pa.Table | dict[str, Any],
-        outcome: str,
+        outcome: int | str,
     ) -> tuple[pa.Table, dict[str, NDArray[Any]]]:
         """Join cohort entries strictly against `<= cohort_start_date` oracle state."""
         norm = _normalize_cohort_table(cohort)
-        target_nc_cid = _resolve_target_nc_concept_id(outcome)
+        target_nc_cid = _resolve_target_nc_concept_id(outcome, self.negative_control_concepts())
 
         con = duckdb.connect(":memory:")
         try:
@@ -546,7 +633,7 @@ class OracleHandle:
     def predict_risk(
         self,
         cohort: pa.Table | dict[str, Any],
-        outcome: str,
+        outcome: int | str,
         *,
         horizon_days: float = 365.0,
         intervention: str = "observed",
@@ -562,7 +649,7 @@ class OracleHandle:
         Args:
             cohort: Table or dict with ``(person_id | subject_id, cohort_start_date | index_date)``.
             outcome: Target outcome (``"gi_bleed"``, ``"stroke"``, ``"ami"``, ``"death"``,
-                ``"negative_control:<0..24>"``, or a standard concept ID string).
+                ``"negative_control:<idx>"``, or a standard concept ID int/string).
             horizon_days: Prediction horizon in days (default ``365.0``), covering the
                 forward window
                 ``(cohort_start_date, min(cohort_start_date + horizon_days, cal_end)]``.
@@ -576,11 +663,12 @@ class OracleHandle:
             ``true_risk_se``, ``true_survival``, ``true_competing_death_risk``,
             and ``true_annual_hazard``.
         """
-        joined, arr = self._prepare_cohort_features(cohort, outcome)
+        native_outcome = self._normalize_native_outcome(outcome)
+        joined, arr = self._prepare_cohort_features(cohort, native_outcome)
         spec_json = self.spec_json()
         try:
             risk, risk_se, surv, death_risk, rate = self._call_native_risk(
-                spec_json, outcome, horizon_days, intervention, arr
+                spec_json, native_outcome, horizon_days, intervention, arr
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
@@ -600,16 +688,17 @@ class OracleHandle:
     def counterfactuals(
         self,
         cohort: pa.Table | dict[str, Any],
-        outcome: str,
+        outcome: int | str,
         treat_1: str,
         treat_0: str,
         *,
         horizon_days: float = 365.0,
     ) -> pa.Table:
         """Evaluate exact per-patient potential outcomes ``do(A=treat_1)`` vs ``do(A=treat_0)``."""
-        joined, arr = self._prepare_cohort_features(cohort, outcome)
+        native_outcome = self._normalize_native_outcome(outcome)
+        joined, arr = self._prepare_cohort_features(cohort, native_outcome)
         spec_json = self.spec_json()
-        is_death = outcome.strip().lower() in {"death", "all_cause_death", "mortality"}
+        is_death = native_outcome.strip().lower() in {"death", "all_cause_death", "mortality"}
         try:
             # Validate contrast class compatibility up front (even for death!)
             if is_death:
@@ -617,10 +706,12 @@ class OracleHandle:
                 _native_mod().oracle_structural_hr(spec_json, "gi_bleed", treat_1, treat_0)
                 hr = float("nan")
             else:
-                hr = float(_native_mod().oracle_structural_hr(spec_json, outcome, treat_1, treat_0))
+                hr = float(
+                    _native_mod().oracle_structural_hr(spec_json, native_outcome, treat_1, treat_0)
+                )
             r1, _, s1, _, _ = self._call_native_risk(
                 spec_json,
-                outcome,
+                native_outcome,
                 horizon_days,
                 treat_1,
                 arr,
@@ -628,7 +719,7 @@ class OracleHandle:
             )
             r0, _, s0, _, _ = self._call_native_risk(
                 spec_json,
-                outcome,
+                native_outcome,
                 horizon_days,
                 treat_0,
                 arr,
@@ -651,11 +742,14 @@ class OracleHandle:
             }
         )
 
-    def true_hr(self, outcome: str, treat_1: str, treat_0: str) -> float:
+    def true_hr(self, outcome: int | str, treat_1: str, treat_0: str) -> float:
         """Return the exact structural hazard ratio ``HR(treat_1 vs treat_0)`` for ``outcome``."""
+        native_outcome = self._normalize_native_outcome(outcome)
         try:
             return float(
-                _native_mod().oracle_structural_hr(self.spec_json(), outcome, treat_1, treat_0)
+                _native_mod().oracle_structural_hr(
+                    self.spec_json(), native_outcome, treat_1, treat_0
+                )
             )
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
@@ -715,6 +809,7 @@ class OracleHandle:
             max_age=max_age,
             washout_days=washout_days,
             first_ever=first_ever,
+            nc_concepts=self.negative_control_concepts(),
         )
 
     def true_prevalence(
@@ -755,6 +850,7 @@ class OracleHandle:
             stratify_by=stratify_by,
             min_age=min_age,
             max_age=max_age,
+            nc_concepts=self.negative_control_concepts(),
         )
 
     def evaluate_phenotype(
@@ -810,11 +906,23 @@ class OracleHandle:
             A :class:`PhenotypeEvaluationReport` containing overall and per-stratum
             metrics, lag distributions, and unobserved true case counts.
         """
-        return evaluate_phenotype(
+        nc_pool = self.negative_control_concepts()
+        resolved = resolve_condition(true_condition, nc_concepts=nc_pool)
+        eval_condition: int | str = (
+            resolved.concept_id
+            if (
+                not resolved.is_death
+                and resolved.concept_id is not None
+                and isinstance(true_condition, str)
+                and true_condition.strip().lower().startswith("negative_control:")
+            )
+            else true_condition
+        )
+        report = evaluate_phenotype(
             self.path,
             self.spec_json(),
             cohort,
-            true_condition,
+            eval_condition,
             mode=mode,
             population=population,
             calendar=calendar,
@@ -822,4 +930,55 @@ class OracleHandle:
             stratify_by=stratify_by,
             bootstrap_samples=bootstrap_samples,
             seed=seed,
+        )
+        if not resolved.is_death and resolved.concept_id is not None:
+            if resolved.label.startswith("negative_control:"):
+                if report.condition_name != resolved.label:
+                    report = replace(report, condition_name=resolved.label)
+            elif resolved.concept_id in nc_pool and report.condition_name == str(
+                resolved.concept_id
+            ):
+                nc_idx = nc_pool.index(resolved.concept_id)
+                report = replace(report, condition_name=f"negative_control:{nc_idx}")
+        return report
+
+    def true_drug_utilization(
+        self,
+        *,
+        ingredient_concept_ids: Sequence[int] | None = None,
+    ) -> DrugUtilizationTruthReport:
+        """Compute exact Layer-1 drug persistence, switching, and titration ground truth.
+
+        Args:
+            ingredient_concept_ids: Optional sequence of standard RxNorm ingredient
+                ``concept_id``s to include in ``by_ingredient``. Defaults to all
+                ingredients observed in ``oracle_treatment.parquet``.
+
+        Returns:
+            A :class:`DrugUtilizationTruthReport` derived strictly from Layer-1 oracle
+            Parquet tables.
+        """
+        return compute_true_drug_utilization(
+            self.path,
+            ingredient_concept_ids=ingredient_concept_ids,
+        )
+
+    def true_irr(
+        self,
+        *,
+        risk_window_days: tuple[int, int] | None = None,
+    ) -> SccsTruthReport:
+        """Compute exact Layer-1 forward-causal SCCS ground-truth IRR and diagnostics.
+
+        Args:
+            risk_window_days: Optional inclusive ``(start_day, end_day)`` relative to
+                each exposure start date. Defaults to the configured SCCS risk window.
+
+        Returns:
+            An :class:`SccsTruthReport` containing exact structural ``true_irr``,
+            active assumption violations, and Layer-1 biological case/exposure counts.
+        """
+        return compute_true_irr(
+            self.path,
+            risk_window_days=risk_window_days,
         )

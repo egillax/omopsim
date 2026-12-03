@@ -696,7 +696,8 @@ pub fn negative_control_annual_rate(
         (None, None) => spec.clinical.unmeasured_confounding,
     };
     let age_std = (age_years - 50.0) / 18.0;
-    let base_rate = 0.018 / ((nc_idx as f64) + 1.5).powf(0.65);
+    let base_rate =
+        (0.018 / ((nc_idx as f64) + 1.5).powf(0.65)) * spec.clinical.negative_control_rate_scale;
     base_rate
         * (0.20 * age_std + 0.25 * care_seeking + 0.15 * u5 + 0.45 * gamma_u * u_unobs).exp()
 }

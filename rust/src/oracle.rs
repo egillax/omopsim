@@ -30,7 +30,7 @@ use crate::hazards::{
     OA_NSAID_INIT_ANNUAL_RATE,
 };
 use crate::rng::{Pcg64, StreamDomain};
-use crate::spec::SimulationSpec;
+use crate::spec::{SimulationSpec, MAX_NEGATIVE_CONTROLS};
 
 /// Bitmask flags representing patient state strictly at `t <= cohort_start_date`.
 pub const FLAG_FEMALE: u32 = 1 << 0;
@@ -82,10 +82,9 @@ impl OracleOutcome {
                     let idx: usize = rest
                         .parse()
                         .map_err(|_| format!("invalid negative_control index in '{name}'"))?;
-                    if idx >= NEGATIVE_CONTROL_CONDITIONS.len() {
+                    if idx >= MAX_NEGATIVE_CONTROLS {
                         return Err(format!(
-                            "negative_control index {idx} out of range 0..{}",
-                            NEGATIVE_CONTROL_CONDITIONS.len()
+                            "negative_control index {idx} out of range 0..{MAX_NEGATIVE_CONTROLS}"
                         ));
                     }
                     return Ok(Self::NegativeControl(idx));
@@ -97,7 +96,8 @@ impl OracleOutcome {
                 }
                 Err(format!(
                     "unsupported oracle outcome '{name}'; expected 'gi_bleed', 'stroke', 'ami', 'death', \
-                     'negative_control:<0..24>', or a negative-control concept_id"
+                     'negative_control:<0..{}>', or a negative-control concept_id",
+                    MAX_NEGATIVE_CONTROLS - 1
                 ))
             }
         }
@@ -105,7 +105,7 @@ impl OracleOutcome {
 
     pub fn nc_concept_id(self) -> Option<i32> {
         match self {
-            Self::NegativeControl(idx) => Some(NEGATIVE_CONTROL_CONDITIONS[idx]),
+            Self::NegativeControl(idx) => NEGATIVE_CONTROL_CONDITIONS.get(idx).copied(),
             _ => None,
         }
     }
@@ -1809,8 +1809,8 @@ pub fn true_structural_hr(
 mod tests {
     use super::*;
     use crate::spec::{
-        ClinicalSpec, EtlQuirksSpec, MisclassificationSpec, PopulationSpec, SiteProfileSpec,
-        VocabSpec, SPEC_SCHEMA_VERSION,
+        ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, MisclassificationSpec, PopulationSpec,
+        SccsScenarioSpec, SiteProfileSpec, VocabSpec, SPEC_SCHEMA_VERSION,
     };
 
     fn test_spec() -> SimulationSpec {
@@ -1836,10 +1836,14 @@ mod tests {
                 model: "general_population".to_string(),
                 unmeasured_confounding: 0.5,
                 negative_control_count: 25,
+                negative_control_concepts: None,
+                negative_control_rate_scale: 1.0,
                 background_cloud_size: 1200,
                 baseline_hazard_multiplier: 1.0,
                 chronic_recognition_lag_days: 0.0,
                 calendar_shocks: vec![],
+                drug_utilization: DrugUtilizationSpec::default(),
+                sccs: SccsScenarioSpec::default(),
                 overrides: vec![],
             },
             site: SiteProfileSpec {

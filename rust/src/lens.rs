@@ -1062,6 +1062,7 @@ pub fn project_to_omop(
     let mut site_nc_rng = mk_site(FeatureTag::SiteNegativeControlConditions);
     let mut site_bg_rng = mk_site(FeatureTag::SiteBackgroundConditions);
     let mut site_mc_rng = mk_site(FeatureTag::SiteMisclassification);
+    let mut site_sccs_rng = mk_site(FeatureTag::SiteSccs);
     let mut active_chronic_observed: Vec<(i32, i32, i32, i32, i32, Cow<'static, str>)> = Vec::new();
     for c in &latent.conditions {
         let crng: &mut Pcg64 = if !v2 {
@@ -1070,6 +1071,8 @@ pub fn project_to_omop(
             &mut site_bg_rng
         } else if c.pathway == "negative_control" {
             &mut site_nc_rng
+        } else if c.pathway == "sccs" {
+            &mut site_sccs_rng
         } else {
             &mut site_cond_rng
         };
@@ -1284,7 +1287,15 @@ pub fn project_to_omop(
                 } else {
                     (BG_COND_BASE_ID + 1190 + moff as i32, 0, Cow::Borrowed("MIMIC_CODE"))
                 }
-            } else if c.concept_id >= BG_COND_BASE_ID {
+            } else if c.is_negative_control && vocab.is_external() {
+                if let Some((nc_sid, nc_scode)) =
+                    vocab.resolve_nc_source(c.concept_id, cond_day, icd_switch_day)
+                {
+                    (c.concept_id, nc_sid, Cow::Owned(nc_scode.to_string()))
+                } else {
+                    (c.concept_id, 0, Cow::Borrowed("UNMAPPED"))
+                }
+            } else if c.concept_id >= BG_COND_BASE_ID && !c.is_negative_control {
                 let slot = (c.concept_id - BG_COND_BASE_ID) as usize;
                 if let Some((bg_cid, bg_src_id, bg_src_code)) =
                     vocab.resolve_background_at(slot, cond_day, icd_switch_day)
@@ -1440,11 +1451,16 @@ pub fn project_to_omop(
     // -----------------------------------------------------------------------
     let mut site_tx_rng = mk_site(FeatureTag::SiteTreatments);
     let mut site_bg_tx_rng = mk_site(FeatureTag::SiteBackgroundTreatments);
+    let mut site_dus_rng = mk_site(FeatureTag::SiteDus);
+    let dus = &spec.clinical.drug_utilization;
     for t in &latent.treatments {
+        let is_sccs_tx = t.pathway == "sccs";
         let trng: &mut Pcg64 = if !v2 {
             rng
         } else if t.pathway == "background" {
             &mut site_bg_tx_rng
+        } else if is_sccs_tx {
+            &mut site_sccs_rng
         } else {
             &mut site_tx_rng
         };
@@ -1458,13 +1474,43 @@ pub fn project_to_omop(
             true_log_hr: t.true_log_hr,
         });
 
-        // Use realistic 30-day or 60-day maintenance fills (10d for acute antibiotics).
+        // Use realistic DQD-safe nominal fills (`<= 60` days: 10/14/30/60d).
         // Nominal fills <= 60d never trigger DQD's >60d post-death plausibility alert while
         // NEVER peeking at or truncating to future `true_death_day` (zero future-death leakage!).
-        let supply = if t.days_supply >= 30 && trng.next_bernoulli(0.40) {
+        let supply = if is_sccs_tx {
+            t.days_supply.clamp(1, 60)
+        } else if dus.enabled && t.days_supply >= 30 {
+            let r = site_dus_rng.next_uniform_open01();
+            if r < 0.12 {
+                14
+            } else if r < 0.65 {
+                30
+            } else {
+                60
+            }
+        } else if t.days_supply >= 30 && trng.next_bernoulli(0.40) {
             60
         } else {
             t.days_supply.max(1)
+        };
+
+        // Optional DUS longitudinal dose titration (doubles daily tablet quantity post-titration)
+        let titrate_day: Option<i32> = if dus.enabled && !is_sccs_tx {
+            let p_tit = if t.ingredient_concept_id == DRUG_METFORMIN.1 {
+                dus.metformin_titration_prob
+            } else if t.ingredient_concept_id == DRUG_ATORVASTATIN.1 {
+                dus.statin_titration_prob
+            } else {
+                0.0
+            };
+            if p_tit > 0.0 && site_dus_rng.next_bernoulli(p_tit) {
+                let lag = (60.0 + site_dus_rng.next_exponential() * 90.0).clamp(45.0, 540.0) as i32;
+                Some(t.start_day.saturating_add(lag))
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let mut cur_day = t.start_day;
@@ -1483,7 +1529,7 @@ pub fn project_to_omop(
             t.drug_concept_id
         };
 
-        // Emit full-duration refill series with nominal dispensed `days_supply` (10/30/60)
+        // Emit full-duration refill series with nominal dispensed `days_supply` (<= 60)
         // NEVER truncated at future `true_death_day` or `p_end` (zero pre-death future-death leak!).
         let mut fills = 0_usize;
         while cur_day <= t.stop_day {
@@ -1497,13 +1543,15 @@ pub fn project_to_omop(
             let exp_end = cur_day.saturating_add(supply - 1);
 
             // Initial Rx links ONLY to an existing visit containing `cur_day` (0-day tolerance);
-            // subsequent pharmacy refills have `visit_occurrence_id = NULL` (standard OMOP!).
+            // subsequent pharmacy refills (and discrete SCCS pharmacy bursts) leave visit NULL if none.
             let v_opt = if fills == 0 {
                 if let Some(existing_idx) = visits
                     .iter()
                     .position(|v| cur_day >= v.start_day && cur_day <= v.end_day)
                 {
                     Some(existing_idx)
+                } else if is_sccs_tx {
+                    None
                 } else {
                     let (vi, _) = push_visit(
                         &mut visits,
@@ -1521,6 +1569,12 @@ pub fn project_to_omop(
                 None
             };
 
+            let dose_mult = if titrate_day.is_some_and(|td| cur_day >= td) {
+                2.0
+            } else {
+                1.0
+            };
+
             drugs.push(DrugRec {
                 concept_id: emitted_drug_cid,
                 ingredient_concept_id: t.ingredient_concept_id,
@@ -1528,18 +1582,32 @@ pub fn project_to_omop(
                 end_day: exp_end,
                 type_concept_id: drug_type,
                 refills: if fills == 0 && supply >= 30 { 3 } else { 0 },
-                quantity: f64::from(supply),
+                quantity: f64::from(supply) * dose_mult,
                 days_supply: supply,
                 provider_id: latent.provider_id,
                 visit_local_idx: v_opt,
             });
             fills += 1;
 
-            // Refill spacing governed by adherence_pdc (creating realistic persistence & era gaps)
-            let gap = if trng.next_bernoulli(latent.adherence_pdc) {
+            if is_sccs_tx {
+                break;
+            }
+
+            // Refill spacing governed by adherence_pdc (+ optional DUS stockpiling & gap noise)
+            let gap = if dus.enabled
+                && dus.stockpiling_prob > 0.0
+                && site_dus_rng.next_bernoulli(dus.stockpiling_prob)
+            {
+                -(5 + (site_dus_rng.next_u64() % 8) as i32)
+            } else if trng.next_bernoulli(latent.adherence_pdc) {
                 (trng.next_u64() % 8) as i32 - 2
             } else {
-                10 + (trng.next_u64() % 38) as i32
+                let raw_gap = 10 + (trng.next_u64() % 38) as i32;
+                if dus.enabled {
+                    (f64::from(raw_gap) * dus.gap_noise_scale).round().clamp(1.0, 120.0) as i32
+                } else {
+                    raw_gap
+                }
             };
             cur_day = cur_day.saturating_add((supply + gap).max(7));
         }

@@ -10,6 +10,7 @@ pub const SPEC_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_DGP_VERSION: u32 = 2;
 pub const MAX_POPULATION_N: usize = 100_000_000;
 pub const MAX_CHUNK_SIZE: usize = 10_000_000;
+pub const MAX_NEGATIVE_CONTROLS: usize = 60;
 
 fn default_dgp_version_legacy() -> u32 {
     1
@@ -73,10 +74,154 @@ pub struct PathwayOverrideSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrugUtilizationSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub acei_to_arb_switch_prob: f64,
+    #[serde(default)]
+    pub warfarin_to_doac_switch_prob: f64,
+    #[serde(default)]
+    pub metformin_titration_prob: f64,
+    #[serde(default)]
+    pub statin_titration_prob: f64,
+    #[serde(default)]
+    pub stockpiling_prob: f64,
+    #[serde(default = "default_one")]
+    pub gap_noise_scale: f64,
+}
+
+impl Default for DrugUtilizationSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            acei_to_arb_switch_prob: 0.0,
+            warfarin_to_doac_switch_prob: 0.0,
+            metformin_titration_prob: 0.0,
+            statin_titration_prob: 0.0,
+            stockpiling_prob: 0.0,
+            gap_noise_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SccsScenarioSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_one")]
+    pub true_irr: f64,
+    #[serde(default = "default_sccs_exp_rate")]
+    pub exposure_annual_rate: f64,
+    #[serde(default = "default_sccs_out_rate")]
+    pub baseline_outcome_annual_rate: f64,
+    #[serde(default = "default_sccs_exp_dur")]
+    pub exposure_duration_days: i32,
+    #[serde(default = "default_sccs_exp_gap")]
+    pub exposure_min_gap_days: i32,
+    #[serde(default = "default_sccs_rw_start")]
+    pub risk_window_start_days: i32,
+    #[serde(default = "default_sccs_rw_end")]
+    pub risk_window_end_days: i32,
+    #[serde(default = "default_sccs_refractory")]
+    pub refractory_days: i32,
+    #[serde(default)]
+    pub seasonality_amp_exposure: f64,
+    #[serde(default)]
+    pub seasonality_amp_outcome: f64,
+    #[serde(default = "default_sccs_peak")]
+    pub seasonality_peak_day: f64,
+    #[serde(default)]
+    pub event_exposure_deferral_days: i32,
+    #[serde(default = "default_one")]
+    pub event_exposure_deferral_rr: f64,
+    #[serde(default = "default_one")]
+    pub post_event_contraindication_rr: f64,
+    #[serde(default)]
+    pub post_event_mortality_log_hr: f64,
+    #[serde(default = "default_sccs_mort_days")]
+    pub post_event_mortality_days: i32,
+    #[serde(default = "default_sccs_exp_drug")]
+    pub exposure_drug_concept_id: i32,
+    #[serde(default = "default_sccs_exp_ingr")]
+    pub exposure_ingredient_concept_id: i32,
+    #[serde(default = "default_sccs_out_cid")]
+    pub outcome_concept_id: i32,
+}
+
+fn default_sccs_exp_rate() -> f64 {
+    0.30
+}
+fn default_sccs_out_rate() -> f64 {
+    0.0025
+}
+fn default_sccs_exp_dur() -> i32 {
+    14
+}
+fn default_sccs_exp_gap() -> i32 {
+    30
+}
+fn default_sccs_rw_start() -> i32 {
+    1
+}
+fn default_sccs_rw_end() -> i32 {
+    28
+}
+fn default_sccs_refractory() -> i32 {
+    7
+}
+fn default_sccs_peak() -> f64 {
+    15.0
+}
+fn default_sccs_mort_days() -> i32 {
+    30
+}
+fn default_sccs_exp_drug() -> i32 {
+    1_551_170
+}
+fn default_sccs_exp_ingr() -> i32 {
+    1_551_099
+}
+fn default_sccs_out_cid() -> i32 {
+    4_245_975
+}
+
+impl Default for SccsScenarioSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            true_irr: 1.0,
+            exposure_annual_rate: default_sccs_exp_rate(),
+            baseline_outcome_annual_rate: default_sccs_out_rate(),
+            exposure_duration_days: default_sccs_exp_dur(),
+            exposure_min_gap_days: default_sccs_exp_gap(),
+            risk_window_start_days: default_sccs_rw_start(),
+            risk_window_end_days: default_sccs_rw_end(),
+            refractory_days: default_sccs_refractory(),
+            seasonality_amp_exposure: 0.0,
+            seasonality_amp_outcome: 0.0,
+            seasonality_peak_day: default_sccs_peak(),
+            event_exposure_deferral_days: 0,
+            event_exposure_deferral_rr: 1.0,
+            post_event_contraindication_rr: 1.0,
+            post_event_mortality_log_hr: 0.0,
+            post_event_mortality_days: default_sccs_mort_days(),
+            exposure_drug_concept_id: default_sccs_exp_drug(),
+            exposure_ingredient_concept_id: default_sccs_exp_ingr(),
+            outcome_concept_id: default_sccs_out_cid(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClinicalSpec {
     pub model: String,
     pub unmeasured_confounding: f64,
     pub negative_control_count: usize,
+    #[serde(default)]
+    pub negative_control_concepts: Option<Vec<i32>>,
+    #[serde(default = "default_one")]
+    pub negative_control_rate_scale: f64,
     pub background_cloud_size: usize,
     #[serde(default = "default_one")]
     pub baseline_hazard_multiplier: f64,
@@ -84,6 +229,10 @@ pub struct ClinicalSpec {
     pub chronic_recognition_lag_days: f64,
     #[serde(default)]
     pub calendar_shocks: Vec<ClinicalCalendarShockSpec>,
+    #[serde(default)]
+    pub drug_utilization: DrugUtilizationSpec,
+    #[serde(default)]
+    pub sccs: SccsScenarioSpec,
     pub overrides: Vec<PathwayOverrideSpec>,
 }
 
@@ -288,11 +437,134 @@ impl SimulationSpec {
                 self.clinical.model
             ));
         }
-        if self.clinical.negative_control_count > 25 {
+        if self.clinical.negative_control_count > MAX_NEGATIVE_CONTROLS {
             return Err(format!(
-                "clinical.negative_control_count must be in 0..=25, got {}",
+                "clinical.negative_control_count must be in 0..={MAX_NEGATIVE_CONTROLS}, got {}",
                 self.clinical.negative_control_count
             ));
+        }
+        if let Some(ref nc_ids) = self.clinical.negative_control_concepts {
+            if nc_ids.len() > MAX_NEGATIVE_CONTROLS {
+                return Err(format!(
+                    "clinical.negative_control_concepts length {} exceeds max {MAX_NEGATIVE_CONTROLS}",
+                    nc_ids.len()
+                ));
+            }
+            let mut seen_nc: HashSet<i32> = HashSet::new();
+            for &cid in nc_ids {
+                if cid <= 0 {
+                    return Err(format!(
+                        "clinical.negative_control_concepts must contain positive concept IDs, got {cid}"
+                    ));
+                }
+                if !seen_nc.insert(cid) {
+                    return Err(format!(
+                        "duplicate concept_id {cid} in clinical.negative_control_concepts"
+                    ));
+                }
+            }
+        }
+        if !self.clinical.negative_control_rate_scale.is_finite()
+            || !(0.1..=10.0).contains(&self.clinical.negative_control_rate_scale)
+        {
+            return Err(
+                "clinical.negative_control_rate_scale must be finite and in [0.1, 10.0]".to_string(),
+            );
+        }
+        let dus = &self.clinical.drug_utilization;
+        for (lbl, p) in [
+            ("acei_to_arb_switch_prob", dus.acei_to_arb_switch_prob),
+            ("warfarin_to_doac_switch_prob", dus.warfarin_to_doac_switch_prob),
+            ("metformin_titration_prob", dus.metformin_titration_prob),
+            ("statin_titration_prob", dus.statin_titration_prob),
+            ("stockpiling_prob", dus.stockpiling_prob),
+        ] {
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(format!(
+                    "clinical.drug_utilization.{lbl} must be finite and in [0.0, 1.0], got {p}"
+                ));
+            }
+        }
+        if !dus.gap_noise_scale.is_finite() || !(0.1..=5.0).contains(&dus.gap_noise_scale) {
+            return Err(
+                "clinical.drug_utilization.gap_noise_scale must be finite and in [0.1, 5.0]"
+                    .to_string(),
+            );
+        }
+        let sc = &self.clinical.sccs;
+        if !sc.true_irr.is_finite() || !(0.05..=50.0).contains(&sc.true_irr) {
+            return Err("clinical.sccs.true_irr must be finite and in [0.05, 50.0]".to_string());
+        }
+        if !sc.exposure_annual_rate.is_finite() || !(0.0..=10.0).contains(&sc.exposure_annual_rate) {
+            return Err(
+                "clinical.sccs.exposure_annual_rate must be finite and in [0.0, 10.0]".to_string(),
+            );
+        }
+        if !sc.baseline_outcome_annual_rate.is_finite()
+            || !(0.0..=2.0).contains(&sc.baseline_outcome_annual_rate)
+        {
+            return Err(
+                "clinical.sccs.baseline_outcome_annual_rate must be finite and in [0.0, 2.0]"
+                    .to_string(),
+            );
+        }
+        if !(1..=60).contains(&sc.exposure_duration_days) {
+            return Err(
+                "clinical.sccs.exposure_duration_days must be in 1..=60 (DQD safe)".to_string(),
+            );
+        }
+        if !(0..=365).contains(&sc.exposure_min_gap_days) {
+            return Err("clinical.sccs.exposure_min_gap_days must be in 0..=365".to_string());
+        }
+        if sc.risk_window_start_days < 0 || sc.risk_window_end_days < sc.risk_window_start_days
+            || sc.risk_window_end_days > 365
+        {
+            return Err(
+                "clinical.sccs risk_window_start_days..=risk_window_end_days must satisfy 0 <= start <= end <= 365"
+                    .to_string(),
+            );
+        }
+        if !(0..=90).contains(&sc.refractory_days) {
+            return Err("clinical.sccs.refractory_days must be in 0..=90".to_string());
+        }
+        if !sc.seasonality_amp_exposure.is_finite()
+            || !(-2.5..=2.5).contains(&sc.seasonality_amp_exposure)
+            || !sc.seasonality_amp_outcome.is_finite()
+            || !(-2.5..=2.5).contains(&sc.seasonality_amp_outcome)
+        {
+            return Err(
+                "clinical.sccs seasonality amplitudes must be finite and in [-2.5, 2.5]".to_string(),
+            );
+        }
+        if !(0..=180).contains(&sc.event_exposure_deferral_days) {
+            return Err(
+                "clinical.sccs.event_exposure_deferral_days must be in 0..=180".to_string(),
+            );
+        }
+        if !sc.event_exposure_deferral_rr.is_finite()
+            || !(0.0..=5.0).contains(&sc.event_exposure_deferral_rr)
+            || !sc.post_event_contraindication_rr.is_finite()
+            || !(0.0..=5.0).contains(&sc.post_event_contraindication_rr)
+        {
+            return Err(
+                "clinical.sccs deferral/contraindication RRs must be finite and in [0.0, 5.0]"
+                    .to_string(),
+            );
+        }
+        if !sc.post_event_mortality_log_hr.is_finite()
+            || !(-5.0..=8.0).contains(&sc.post_event_mortality_log_hr)
+            || !(0..=365).contains(&sc.post_event_mortality_days)
+        {
+            return Err(
+                "clinical.sccs post_event_mortality_log_hr in [-5, 8] and days in 0..=365"
+                    .to_string(),
+            );
+        }
+        if sc.exposure_drug_concept_id <= 0
+            || sc.exposure_ingredient_concept_id <= 0
+            || sc.outcome_concept_id <= 0
+        {
+            return Err("clinical.sccs concept IDs must be positive integers".to_string());
         }
         if !self.clinical.unmeasured_confounding.is_finite()
             || !(0.0..=15.0).contains(&self.clinical.unmeasured_confounding)
@@ -588,10 +860,14 @@ mod tests {
                 model: "general_population".to_string(),
                 unmeasured_confounding: 0.5,
                 negative_control_count: 25,
+                negative_control_concepts: None,
+                negative_control_rate_scale: 1.0,
                 background_cloud_size: 1500,
                 baseline_hazard_multiplier: 1.0,
                 chronic_recognition_lag_days: 0.0,
                 calendar_shocks: vec![],
+                drug_utilization: DrugUtilizationSpec::default(),
+                sccs: SccsScenarioSpec::default(),
                 overrides: vec![],
             },
             site: SiteProfileSpec {

@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, Any
 
 from omopsim import _native, cohorts
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
-from omopsim.clinical import KNOWN_PATHWAYS, ClinicalCalendarShock, ClinicalModel, PathwayOverride
+from omopsim.clinical import (
+    KNOWN_PATHWAYS,
+    ClinicalCalendarShock,
+    ClinicalModel,
+    DrugUtilizationConfig,
+    PathwayOverride,
+    SccsScenarioConfig,
+)
 from omopsim.cohorts import (
     CohortDefinitionMeta,
     cohort_manifest,
@@ -69,6 +76,7 @@ __all__ = [
     "ClinicalModel",
     "CohortDefinitionMeta",
     "CompiledAthenaSummary",
+    "DrugUtilizationConfig",
     "EtlQuirks",
     "MisclassificationProfile",
     "NetworkRun",
@@ -78,6 +86,7 @@ __all__ = [
     "OracleHandle",
     "PathwayOverride",
     "Population",
+    "SccsScenarioConfig",
     "ShapleyDecomposition",
     "Simulation",
     "SimulationRun",

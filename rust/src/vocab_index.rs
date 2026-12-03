@@ -12,8 +12,10 @@ use arrow_array::{Array, Float64Array, Int32Array, StringArray};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rustc_hash::FxHashMap;
 
+use crate::biology::{BG_COND_BASE_ID, NEGATIVE_CONTROL_CONDITIONS};
 use crate::calendar::ymd_to_days;
 use crate::rng::Pcg64;
+use crate::spec::SimulationSpec;
 
 const LEAF_INDEX_FILE: &str = "_omopsim_leaf_index.parquet";
 const BG_CLOUD_FILE: &str = "_omopsim_background_cloud.parquet";
@@ -371,6 +373,79 @@ impl VocabIndex {
         } else {
             requested.min(core_max)
         }
+    }
+
+    /// Resolve the data-driven Negative Control concept catalogue (up to 60 concepts).
+    ///
+    /// - If `spec.clinical.negative_control_concepts` is explicitly provided, uses those IDs.
+    /// - Otherwise starts with the 25 canonical `NEGATIVE_CONTROL_CONDITIONS` (preserving 100%
+    ///   v0.1/M0-M3 backwards compatibility) and fills `25..n` deterministically from real
+    ///   Athena non-mimic background concepts (Tier-1) or dedicated Tier-0 `omopsim_bg` slots
+    ///   `BG_COND_BASE_ID + 1100..1135` (strictly disjoint from mimic slots `1190..1193`).
+    pub fn resolve_negative_control_pool(&self, spec: &SimulationSpec) -> Vec<i32> {
+        if let Some(ref custom) = spec.clinical.negative_control_concepts {
+            return custom.clone();
+        }
+        let target_n = spec.clinical.negative_control_count;
+        if target_n == 0 {
+            return Vec::new();
+        }
+        let mut pool = Vec::with_capacity(target_n);
+        for &cid in NEGATIVE_CONTROL_CONDITIONS.iter().take(target_n) {
+            pool.push(cid);
+        }
+        if pool.len() < target_n {
+            if self.is_external_vocab {
+                let usable_len = self.background_cloud.len().saturating_sub(16);
+                for bg in self.background_cloud[..usable_len].iter().rev() {
+                    if pool.len() >= target_n {
+                        break;
+                    }
+                    if !pool.contains(&bg.concept_id) {
+                        pool.push(bg.concept_id);
+                    }
+                }
+            } else {
+                let mut offset = 0_i32;
+                while pool.len() < target_n && offset < 60 {
+                    let cid = BG_COND_BASE_ID + 1100 + offset;
+                    offset += 1;
+                    if !pool.contains(&cid) {
+                        pool.push(cid);
+                    }
+                }
+            }
+        }
+        pool
+    }
+
+    /// Resolve an ICD-9/ICD-10 source mapping for a Tier-1 extended negative control concept.
+    #[inline]
+    pub fn resolve_nc_source(&self, concept_id: i32, day: i32, icd_switch_day: i32) -> Option<(i32, &str)> {
+        if !self.is_external_vocab {
+            return None;
+        }
+        let target = self.background_cloud.iter().find(|t| t.concept_id == concept_id)?;
+        if day < icd_switch_day && target.icd9_id != 0 {
+            let code = if target.icd9_code.is_empty() {
+                "ATHENA_NC"
+            } else {
+                target.icd9_code.as_str()
+            };
+            return Some((target.icd9_id, code));
+        }
+        if target.icd10_id != 0 {
+            let code = if target.icd10_code.is_empty() {
+                "ATHENA_NC"
+            } else {
+                target.icd10_code.as_str()
+            };
+            return Some((target.icd10_id, code));
+        }
+        if target.icd9_id != 0 {
+            return Some((target.icd9_id, target.icd9_code.as_str()));
+        }
+        Some((0, "ATHENA_NC"))
     }
 
     /// Resolve a Zipf background slot into a real Athena SNOMED concept + date-appropriate ICD mapping.

@@ -753,7 +753,7 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
     with pytest.raises(osim.SpecificationError):
         osim.EtlQuirks(truncate_lookback_days=30.5)  # type: ignore[arg-type]
     with pytest.raises(osim.SpecificationError):
-        osim.ClinicalModel.general_population(negative_control_count=26)
+        osim.ClinicalModel.general_population(negative_control_count=61)
     with pytest.raises(osim.SpecificationError):
         dataclasses.replace(osim.SiteProfile.preset("gp"), median_obs_years=1e6)
 
