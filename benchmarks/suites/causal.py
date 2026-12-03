@@ -1,16 +1,25 @@
 """Active-comparator causal inference benchmark suite with positive & negative controls.
 
-Evaluates crude vs propensity-score IPTW Poisson incidence-rate-ratio estimators built
-strictly from OMOP CDM tables on:
+Evaluates OHDSI ``CohortMethod``-aligned active-comparator estimators built strictly from
+OMOP CDM tables on:
 
 1. ``oa_nsaid_gibleed``: Celecoxib vs Non-Selective NSAIDs for GI hemorrhage
    (``unmeasured_confounding=0.0``),
 2. ``pc_2x``: Declarative ``CustomTcoPathway`` positive control (``true_hr=2.0``), and
 3. 15 exact-null negative controls (``true_hr=1.0``) characterizing empirical null
-   distribution drift and dispersion.
+   distribution drift, dispersion, and ``EmpiricalCalibration::fitNull`` calibration.
 
-All estimates are benchmarked against exact ``OracleHandle.true_hr()`` and
-``OracleHandle.marginal_effect()`` ground truth.
+Estimators compared against exact ``OracleHandle.true_hr()`` and
+``OracleHandle.marginal_effect()`` ground truth:
+
+- Crude Poisson IRR & unstratified Crude Cox PH,
+- Stabilized PS-IPTW Poisson IRR,
+- 1:1 standardized-logit caliper PS matching + Cox PH
+  (``CohortMethod::matchOnPs(maxRatio=1)`` + ``fitOutcomeModel(stratified=FALSE)``),
+- 10-stratum PS stratification + stratified Cox PH
+  (``CohortMethod::stratifyByPs(numberOfStrata=10)`` + ``fitOutcomeModel(stratified=TRUE)``), and
+- Empirically calibrated estimates via marginal normal null MLE over the 15 negative
+  controls (``EmpiricalCalibration::fitNull``).
 """
 
 from __future__ import annotations
@@ -28,12 +37,23 @@ from numpy.typing import NDArray
 import omopsim as osim
 from benchmarks._common import (
     PINNED_DGP_VERSION,
+    CalibratedEffectResult,
+    EmpiricalNullResult,
     PoissonIrrResult,
     SeedMetric,
+    StratifiedCoxResult,
     SuiteSummary,
+    auroc,
+    calibrate_log_effect,
+    covariate_balance_smd,
+    fit_empirical_null,
     fit_iptw_poisson_log_rr,
     fit_ridge_logistic,
+    fit_stratified_cox_log_hr,
+    match_propensity_scores,
     normalize_seeds,
+    preference_score_equipoise,
+    stratify_propensity_scores,
     summarize_seed_metrics,
 )
 
@@ -54,27 +74,73 @@ _PC_OUTCOME_CID: int = 374_022
 __all__ = ["run_causal_bench"]
 
 
-def _stabilized_iptw(
+def _fit_propensity_scores(
     x: NDArray[np.float64],
     treated: NDArray[np.float64],
     *,
     l2: float,
+) -> NDArray[np.float64]:
+    """Fit ridge logistic propensity scores ``P(A = 1 | X)``."""
+    model = fit_ridge_logistic(x, treated, l2=l2)
+    return model.predict_proba(x)
+
+
+def _stabilized_iptw_from_ps(
+    ps: NDArray[np.float64],
+    treated: NDArray[np.float64],
+    *,
     ps_clip: tuple[float, float] = (0.05, 0.95),
 ) -> NDArray[np.float64]:
-    """Fit ridge propensity scores and return clipped stabilized IPTW weights."""
-    model = fit_ridge_logistic(x, treated, l2=l2)
-    ps = np.clip(model.predict_proba(x), ps_clip[0], ps_clip[1])
+    """Return clipped stabilized IPTW weights from estimated propensity scores."""
+    ps_c = np.clip(ps, ps_clip[0], ps_clip[1])
     p_bar = float(np.mean(treated))
-    return np.where(treated > 0.5, p_bar / ps, (1.0 - p_bar) / (1.0 - ps))
+    return np.where(treated > 0.5, p_bar / ps_c, (1.0 - p_bar) / (1.0 - ps_c))
+
+
+def _coverage_from_bounds(
+    log_est: float,
+    se_log_est: float,
+    ci_95_low: float,
+    ci_95_high: float,
+    true_log_hr: float,
+) -> float:
+    """Return 1.0 if ``true_log_hr`` lies inside the 95% CI, 0.0 if outside, else NaN."""
+    if not (math.isfinite(log_est) and math.isfinite(se_log_est)):
+        return float("nan")
+    lo = math.log(ci_95_low) if ci_95_low > 0.0 else float("-inf")
+    hi = math.log(ci_95_high) if ci_95_high > 0.0 else float("inf")
+    return 1.0 if lo <= true_log_hr <= hi else 0.0
 
 
 def _coverage_indicator(est: PoissonIrrResult, true_log_hr: float) -> float:
     """Return 1.0 if ``true_log_hr`` lies inside the 95% CI, 0.0 if outside, else NaN."""
-    if not (math.isfinite(est.log_rr) and math.isfinite(est.se_log_rr)):
-        return float("nan")
-    lo = math.log(est.ci_95_low) if est.ci_95_low > 0.0 else float("-inf")
-    hi = math.log(est.ci_95_high) if est.ci_95_high > 0.0 else float("inf")
-    return 1.0 if lo <= true_log_hr <= hi else 0.0
+    return _coverage_from_bounds(
+        est.log_rr, est.se_log_rr, est.ci_95_low, est.ci_95_high, true_log_hr
+    )
+
+
+def _cox_coverage_indicator(est: StratifiedCoxResult, true_log_hr: float) -> float:
+    """Return 1.0 if ``true_log_hr`` lies inside the Cox 95% CI, 0.0 if outside, else NaN."""
+    return _coverage_from_bounds(
+        est.log_hr, est.se_log_hr, est.ci_95_low, est.ci_95_high, true_log_hr
+    )
+
+
+def _cal_coverage_indicator(est: CalibratedEffectResult, true_log_hr: float) -> float:
+    """Return 1.0 if ``true_log_hr`` lies inside the calibrated 95% CI, 0.0 if outside."""
+    return _coverage_from_bounds(
+        est.log_effect, est.se_log_effect, est.ci_95_low, est.ci_95_high, true_log_hr
+    )
+
+
+def _max_abs_smd(
+    x: NDArray[np.float64],
+    treated: NDArray[np.float64],
+    weights: NDArray[np.float64] | None = None,
+) -> float:
+    smds = covariate_balance_smd(x, treated, weights=weights)
+    finite = np.abs(smds[np.isfinite(smds)])
+    return float(np.max(finite)) if finite.size > 0 else float("nan")
 
 
 def _extract_tco_table(
@@ -300,12 +366,30 @@ def _record_tco_metrics(
     prefix: str,
     crude: PoissonIrrResult,
     iptw: PoissonIrrResult,
+    crude_cox: StratifiedCoxResult,
+    ps_match_cox: StratifiedCoxResult,
+    ps_strat_cox: StratifiedCoxResult,
+    ps_auc_val: float,
+    ps_equipoise_val: float,
+    crude_max_smd: float,
+    iptw_max_smd: float,
+    ps_match_max_smd: float,
+    ps_match_fraction: float,
     true_log_hr: float,
     marginal_log_hr: float,
 ) -> None:
     metrics[f"{prefix}_true_log_hr"] = true_log_hr
     metrics[f"{prefix}_marginal_log_hr"] = marginal_log_hr
 
+    # Propensity-score and balance diagnostics
+    metrics[f"{prefix}_ps_auc"] = ps_auc_val
+    metrics[f"{prefix}_ps_equipoise"] = ps_equipoise_val
+    metrics[f"{prefix}_crude_max_smd"] = crude_max_smd
+    metrics[f"{prefix}_iptw_max_smd"] = iptw_max_smd
+    metrics[f"{prefix}_ps_match_max_smd"] = ps_match_max_smd
+    metrics[f"{prefix}_ps_match_fraction"] = ps_match_fraction
+
+    # Crude & Stabilized IPTW Poisson IRR
     metrics[f"{prefix}_crude_log_rr"] = crude.log_rr
     metrics[f"{prefix}_crude_log_hr_bias"] = crude.log_rr - true_log_hr
     metrics[f"{prefix}_crude_abs_error"] = abs(crude.log_rr - true_log_hr)
@@ -317,8 +401,152 @@ def _record_tco_metrics(
     metrics[f"{prefix}_iptw_ci_95_coverage"] = _coverage_indicator(iptw, true_log_hr)
     metrics[f"{prefix}_iptw_marginal_bias"] = iptw.log_rr - marginal_log_hr
 
+    # Crude Cox, PS-matched stratified Cox (CohortMethod matchOnPs), and PS-stratified Cox
+    metrics[f"{prefix}_crude_cox_log_hr"] = crude_cox.log_hr
+    metrics[f"{prefix}_crude_cox_log_hr_bias"] = crude_cox.log_hr - true_log_hr
+    metrics[f"{prefix}_crude_cox_ci_95_coverage"] = _cox_coverage_indicator(crude_cox, true_log_hr)
+
+    metrics[f"{prefix}_ps_match_log_hr"] = ps_match_cox.log_hr
+    metrics[f"{prefix}_ps_match_log_hr_bias"] = ps_match_cox.log_hr - true_log_hr
+    metrics[f"{prefix}_ps_match_abs_error"] = abs(ps_match_cox.log_hr - true_log_hr)
+    metrics[f"{prefix}_ps_match_ci_95_coverage"] = _cox_coverage_indicator(
+        ps_match_cox, true_log_hr
+    )
+
+    metrics[f"{prefix}_ps_strat_log_hr"] = ps_strat_cox.log_hr
+    metrics[f"{prefix}_ps_strat_log_hr_bias"] = ps_strat_cox.log_hr - true_log_hr
+    metrics[f"{prefix}_ps_strat_abs_error"] = abs(ps_strat_cox.log_hr - true_log_hr)
+    metrics[f"{prefix}_ps_strat_ci_95_coverage"] = _cox_coverage_indicator(
+        ps_strat_cox, true_log_hr
+    )
+
     meta[f"{prefix}_events_treated"] = round(crude.events_treated)
     meta[f"{prefix}_events_comparator"] = round(crude.events_comparator)
+    meta[f"{prefix}_ps_match_n_pairs"] = ps_match_cox.n_treated
+    meta[f"{prefix}_ps_match_informative_strata"] = ps_match_cox.n_informative_strata
+
+
+def _fit_cohortmethod_estimators(
+    x: NDArray[np.float64],
+    a: NDArray[np.float64],
+    ev: NDArray[np.float64],
+    py: NDArray[np.float64],
+    *,
+    l2: float,
+    caliper: float,
+    n_strata: int,
+    match_seed: int,
+) -> tuple[
+    NDArray[np.float64],
+    PoissonIrrResult,
+    PoissonIrrResult,
+    StratifiedCoxResult,
+    StratifiedCoxResult,
+    StratifiedCoxResult,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+]:
+    """Fit PS model and evaluate Crude/IPTW Poisson plus Crude/Matched/Stratified Cox."""
+    ps = _fit_propensity_scores(x, a, l2=l2)
+    w = _stabilized_iptw_from_ps(ps, a)
+
+    crude = fit_iptw_poisson_log_rr(a, ev, py, weights=None)
+    iptw = fit_iptw_poisson_log_rr(a, ev, py, weights=w)
+    crude_cox = fit_stratified_cox_log_hr(a, py, ev, strata=None)
+
+    matched_idx, _matched_strata = match_propensity_scores(
+        ps, a, caliper=caliper, seed=match_seed
+    )
+    if matched_idx.size >= 4:
+        # CohortMethod 1:1 PS matching uses unstratified Cox (`stratified = FALSE`), preserving
+        # all matched-cohort events rather than discarding events after partner censoring.
+        ps_match_cox = fit_stratified_cox_log_hr(
+            a[matched_idx], py[matched_idx], ev[matched_idx], strata=None
+        )
+        ps_match_max_smd = _max_abs_smd(x[matched_idx], a[matched_idx])
+    else:
+        ps_match_cox = fit_stratified_cox_log_hr(
+            np.empty(0), np.empty(0), np.empty(0), strata=np.empty(0, dtype=np.int64)
+        )
+        ps_match_max_smd = float("nan")
+
+    n_target = int(np.sum(a > 0.5))
+    ps_match_fraction = (
+        float(matched_idx.size // 2) / float(n_target) if n_target > 0 else float("nan")
+    )
+
+    ps_strata = stratify_propensity_scores(ps, n_strata=n_strata)
+    ps_strat_cox = fit_stratified_cox_log_hr(a, py, ev, strata=ps_strata)
+
+    ps_auc_val = auroc(a, ps)
+    ps_eq_val = preference_score_equipoise(ps, a)
+    crude_smd = _max_abs_smd(x, a)
+    iptw_smd = _max_abs_smd(x, a, weights=w)
+
+    return (
+        ps,
+        crude,
+        iptw,
+        crude_cox,
+        ps_match_cox,
+        ps_strat_cox,
+        ps_auc_val,
+        ps_eq_val,
+        crude_smd,
+        iptw_smd,
+        ps_match_max_smd,
+        ps_match_fraction,
+    )
+
+
+def _record_nc_and_calibration(
+    metrics: dict[str, float],
+    *,
+    est_tag: str,
+    nc_logs: list[float],
+    nc_ses: list[float],
+    nc_covs: list[float],
+    target_log_est: float,
+    target_se_est: float,
+    true_log_hr: float,
+    is_legacy_iptw: bool = False,
+) -> EmpiricalNullResult:
+    """Record negative-control dispersion, empirical null MLE, and calibrated target metrics."""
+    null = fit_empirical_null(nc_logs, nc_ses)
+    cal = calibrate_log_effect(target_log_est, target_se_est, null)
+
+    mean_val = float(np.mean(nc_logs)) if nc_logs else float("nan")
+    if len(nc_logs) >= 2:
+        sd_val = float(np.std(nc_logs, ddof=1))
+    elif nc_logs:
+        sd_val = 0.0
+    else:
+        sd_val = float("nan")
+    cov_val = float(np.nanmean(nc_covs)) if nc_covs else float("nan")
+
+    if is_legacy_iptw:
+        metrics["nc_mean_log_rr"] = mean_val
+        metrics["nc_sd_log_rr"] = sd_val
+        metrics["nc_ci_95_coverage"] = cov_val
+        metrics["nc_n_evaluated"] = float(len(nc_logs))
+    else:
+        metrics[f"nc_{est_tag}_mean_log_hr"] = mean_val
+        metrics[f"nc_{est_tag}_sd_log_hr"] = sd_val
+        metrics[f"nc_{est_tag}_ci_95_coverage"] = cov_val
+        metrics[f"nc_{est_tag}_n_evaluated"] = float(len(nc_logs))
+
+    metrics[f"nc_{est_tag}_null_mean"] = null.mean
+    metrics[f"nc_{est_tag}_null_sd"] = null.sd
+    metrics[f"nsaid_gibleed_{est_tag}_cal_log_hr"] = cal.log_effect
+    metrics[f"nsaid_gibleed_{est_tag}_cal_log_hr_bias"] = cal.log_effect - true_log_hr
+    metrics[f"nsaid_gibleed_{est_tag}_cal_ci_95_coverage"] = _cal_coverage_indicator(
+        cal, true_log_hr
+    )
+    return null
 
 
 def _run_single_seed(
@@ -327,6 +555,8 @@ def _run_single_seed(
     *,
     l2: float,
     n_negative_controls: int,
+    ps_caliper: float,
+    ps_strata: int,
 ) -> SeedMetric:
     pc_tco = osim.CustomTcoPathway.positive_control(
         _PC_NAME,
@@ -374,12 +604,32 @@ def _run_single_seed(
             nsaid_a = np.asarray(nsaid_tbl["treated"].to_numpy(), dtype=np.float64)
             nsaid_ev = np.asarray(nsaid_tbl["events"].to_numpy(), dtype=np.float64)
             nsaid_py = np.asarray(nsaid_tbl["py"].to_numpy(), dtype=np.float64)
-            nsaid_w = _stabilized_iptw(nsaid_x, nsaid_a, l2=l2)
-
-            nsaid_crude = fit_iptw_poisson_log_rr(nsaid_a, nsaid_ev, nsaid_py, weights=None)
-            nsaid_iptw = fit_iptw_poisson_log_rr(nsaid_a, nsaid_ev, nsaid_py, weights=nsaid_w)
+            (
+                _nsaid_ps,
+                nsaid_crude,
+                nsaid_iptw,
+                nsaid_crude_cox,
+                nsaid_ps_match,
+                nsaid_ps_strat,
+                nsaid_ps_auc,
+                nsaid_ps_eq,
+                nsaid_crude_smd,
+                nsaid_iptw_smd,
+                nsaid_match_smd,
+                nsaid_match_frac,
+            ) = _fit_cohortmethod_estimators(
+                nsaid_x,
+                nsaid_a,
+                nsaid_ev,
+                nsaid_py,
+                l2=l2,
+                caliper=ps_caliper,
+                n_strata=ps_strata,
+                match_seed=seed * 101 + 17,
+            )
 
             nsaid_true_hr = run.oracle.true_hr("gi_bleed", "celecoxib", "non_selective_nsaid")
+            nsaid_true_log_hr = math.log(nsaid_true_hr)
             nsaid_coh = pa.table(
                 {
                     "person_id": nsaid_tbl["person_id"],
@@ -399,7 +649,16 @@ def _run_single_seed(
                 prefix="nsaid_gibleed",
                 crude=nsaid_crude,
                 iptw=nsaid_iptw,
-                true_log_hr=math.log(nsaid_true_hr),
+                crude_cox=nsaid_crude_cox,
+                ps_match_cox=nsaid_ps_match,
+                ps_strat_cox=nsaid_ps_strat,
+                ps_auc_val=nsaid_ps_auc,
+                ps_equipoise_val=nsaid_ps_eq,
+                crude_max_smd=nsaid_crude_smd,
+                iptw_max_smd=nsaid_iptw_smd,
+                ps_match_max_smd=nsaid_match_smd,
+                ps_match_fraction=nsaid_match_frac,
+                true_log_hr=nsaid_true_log_hr,
                 marginal_log_hr=nsaid_me.pseudo_true_marginal_log_hr,
             )
 
@@ -415,10 +674,29 @@ def _run_single_seed(
             pc_a = np.asarray(pc_tbl["treated"].to_numpy(), dtype=np.float64)
             pc_ev = np.asarray(pc_tbl["events"].to_numpy(), dtype=np.float64)
             pc_py = np.asarray(pc_tbl["py"].to_numpy(), dtype=np.float64)
-            pc_w = _stabilized_iptw(pc_x, pc_a, l2=l2)
-
-            pc_crude = fit_iptw_poisson_log_rr(pc_a, pc_ev, pc_py, weights=None)
-            pc_iptw = fit_iptw_poisson_log_rr(pc_a, pc_ev, pc_py, weights=pc_w)
+            (
+                _pc_ps,
+                pc_crude,
+                pc_iptw,
+                pc_crude_cox,
+                pc_ps_match,
+                pc_ps_strat,
+                pc_ps_auc,
+                pc_ps_eq,
+                pc_crude_smd,
+                pc_iptw_smd,
+                pc_match_smd,
+                pc_match_frac,
+            ) = _fit_cohortmethod_estimators(
+                pc_x,
+                pc_a,
+                pc_ev,
+                pc_py,
+                l2=l2,
+                caliper=ps_caliper,
+                n_strata=ps_strata,
+                match_seed=seed * 101 + 31,
+            )
 
             pc_key = f"custom_tco:{_PC_NAME}"
             pc_true_hr = run.oracle.true_hr(pc_key, "target", "comparator")
@@ -441,13 +719,21 @@ def _run_single_seed(
                 prefix="pc_2x",
                 crude=pc_crude,
                 iptw=pc_iptw,
+                crude_cox=pc_crude_cox,
+                ps_match_cox=pc_ps_match,
+                ps_strat_cox=pc_ps_strat,
+                ps_auc_val=pc_ps_auc,
+                ps_equipoise_val=pc_ps_eq,
+                crude_max_smd=pc_crude_smd,
+                iptw_max_smd=pc_iptw_smd,
+                ps_match_max_smd=pc_match_smd,
+                ps_match_fraction=pc_match_frac,
                 true_log_hr=math.log(pc_true_hr),
                 marginal_log_hr=pc_me.pseudo_true_marginal_log_hr,
             )
 
-            # 3. Empirical negative-control null distribution on the NSAID new-user cohort
-            #    using the exact same on-treatment TAR (`follow_end`) and refitted IPTW weights
-            #    on each NC's eligible risk set (`prior_nc IS NULL`).
+            # 3. Empirical negative-control null distribution & calibration on the NSAID
+            #    new-user cohort across IPTW, 1:1 PS-matched Cox, and PS-stratified Cox.
             nc_ids = run.oracle.negative_control_concepts()
             nc_cohort_tbl = pa.table(
                 {
@@ -460,9 +746,19 @@ def _run_single_seed(
             )
             con.register("_nc_coh", nc_cohort_tbl)
             try:
-                nc_log_rrs: list[float] = []
-                nc_coverages: list[float] = []
-                for nc_cid in nc_ids:
+                nc_iptw_logs: list[float] = []
+                nc_iptw_ses: list[float] = []
+                nc_iptw_covs: list[float] = []
+
+                nc_match_logs: list[float] = []
+                nc_match_ses: list[float] = []
+                nc_match_covs: list[float] = []
+
+                nc_strat_logs: list[float] = []
+                nc_strat_ses: list[float] = []
+                nc_strat_covs: list[float] = []
+
+                for nc_idx, nc_cid in enumerate(nc_ids):
                     nc_rows = con.sql(
                         f"""
                         WITH first_nc AS (
@@ -499,33 +795,71 @@ def _run_single_seed(
                     ).to_arrow_table()
                     elig_idx = np.asarray(nc_rows["row_idx"].to_numpy(), dtype=np.int64)
                     nc_a = np.asarray(nc_rows["treated"].to_numpy(), dtype=np.float64)
+                    nc_ev = np.asarray(nc_rows["ev"].to_numpy(), dtype=np.float64)
+                    nc_py = np.asarray(nc_rows["py"].to_numpy(), dtype=np.float64)
                     if elig_idx.size < 4 or np.all(nc_a > 0.5) or np.all(nc_a <= 0.5):
                         continue
-                    nc_w = _stabilized_iptw(nsaid_x[elig_idx], nc_a, l2=l2)
-                    nc_est = fit_iptw_poisson_log_rr(
-                        nc_a,
-                        nc_rows["ev"].to_numpy(),
-                        nc_rows["py"].to_numpy(),
-                        weights=nc_w,
+
+                    nc_ps = _fit_propensity_scores(nsaid_x[elig_idx], nc_a, l2=l2)
+                    nc_w = _stabilized_iptw_from_ps(nc_ps, nc_a)
+                    nc_iptw = fit_iptw_poisson_log_rr(nc_a, nc_ev, nc_py, weights=nc_w)
+                    if math.isfinite(nc_iptw.log_rr) and math.isfinite(nc_iptw.se_log_rr):
+                        nc_iptw_logs.append(nc_iptw.log_rr)
+                        nc_iptw_ses.append(nc_iptw.se_log_rr)
+                        nc_iptw_covs.append(_coverage_indicator(nc_iptw, 0.0))
+
+                    nc_m_idx, _nc_m_str = match_propensity_scores(
+                        nc_ps, nc_a, caliper=ps_caliper, seed=seed * 1009 + nc_idx + 1
                     )
-                    if math.isfinite(nc_est.log_rr):
-                        nc_log_rrs.append(nc_est.log_rr)
-                        nc_coverages.append(_coverage_indicator(nc_est, 0.0))
+                    if nc_m_idx.size >= 4:
+                        nc_match = fit_stratified_cox_log_hr(
+                            nc_a[nc_m_idx], nc_py[nc_m_idx], nc_ev[nc_m_idx], strata=None
+                        )
+                        if math.isfinite(nc_match.log_hr) and math.isfinite(nc_match.se_log_hr):
+                            nc_match_logs.append(nc_match.log_hr)
+                            nc_match_ses.append(nc_match.se_log_hr)
+                            nc_match_covs.append(_cox_coverage_indicator(nc_match, 0.0))
+
+                    nc_s_str = stratify_propensity_scores(nc_ps, n_strata=ps_strata)
+                    nc_strat = fit_stratified_cox_log_hr(nc_a, nc_py, nc_ev, strata=nc_s_str)
+                    if math.isfinite(nc_strat.log_hr) and math.isfinite(nc_strat.se_log_hr):
+                        nc_strat_logs.append(nc_strat.log_hr)
+                        nc_strat_ses.append(nc_strat.se_log_hr)
+                        nc_strat_covs.append(_cox_coverage_indicator(nc_strat, 0.0))
             finally:
                 con.unregister("_nc_coh")
 
-            if nc_log_rrs:
-                nc_arr = np.asarray(nc_log_rrs, dtype=np.float64)
-                metrics["nc_mean_log_rr"] = float(np.mean(nc_arr))
-                metrics["nc_sd_log_rr"] = (
-                    float(np.std(nc_arr, ddof=1)) if len(nc_log_rrs) >= 2 else 0.0
-                )
-                metrics["nc_ci_95_coverage"] = float(np.nanmean(nc_coverages))
-            else:
-                metrics["nc_mean_log_rr"] = float("nan")
-                metrics["nc_sd_log_rr"] = float("nan")
-                metrics["nc_ci_95_coverage"] = float("nan")
-            metrics["nc_n_evaluated"] = float(len(nc_log_rrs))
+            _record_nc_and_calibration(
+                metrics,
+                est_tag="iptw",
+                nc_logs=nc_iptw_logs,
+                nc_ses=nc_iptw_ses,
+                nc_covs=nc_iptw_covs,
+                target_log_est=nsaid_iptw.log_rr,
+                target_se_est=nsaid_iptw.se_log_rr,
+                true_log_hr=nsaid_true_log_hr,
+                is_legacy_iptw=True,
+            )
+            _record_nc_and_calibration(
+                metrics,
+                est_tag="ps_match",
+                nc_logs=nc_match_logs,
+                nc_ses=nc_match_ses,
+                nc_covs=nc_match_covs,
+                target_log_est=nsaid_ps_match.log_hr,
+                target_se_est=nsaid_ps_match.se_log_hr,
+                true_log_hr=nsaid_true_log_hr,
+            )
+            _record_nc_and_calibration(
+                metrics,
+                est_tag="ps_strat",
+                nc_logs=nc_strat_logs,
+                nc_ses=nc_strat_ses,
+                nc_covs=nc_strat_covs,
+                target_log_est=nsaid_ps_strat.log_hr,
+                target_se_est=nsaid_ps_strat.se_log_hr,
+                true_log_hr=nsaid_true_log_hr,
+            )
             meta["n_negative_controls_configured"] = len(nc_ids)
         finally:
             con.close()
@@ -546,6 +880,8 @@ def run_causal_bench(
     *,
     l2: float = 1.0,
     n_negative_controls: int = 15,
+    ps_caliper: float = 0.2,
+    ps_strata: int = 10,
 ) -> SuiteSummary:
     """Run the active-comparator causal inference benchmark suite across repeated seeds.
 
@@ -554,6 +890,9 @@ def run_causal_bench(
         n: Synthetic GP population size per seed.
         l2: L2 ridge penalty for the propensity-score logistic regression (default ``1.0``).
         n_negative_controls: Number of negative-control outcomes (default ``15``).
+        ps_caliper: Standardized logit-PS caliper for 1:1 ``matchOnPs`` matching
+            (default ``0.2``).
+        ps_strata: Number of PS quantile strata for ``stratifyByPs`` Cox PH (default ``10``).
 
     Returns:
         Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
@@ -561,15 +900,24 @@ def run_causal_bench(
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()
     per_seed = tuple(
-        _run_single_seed(s, n, l2=l2, n_negative_controls=n_negative_controls) for s in norm_seeds
+        _run_single_seed(
+            s,
+            n,
+            l2=l2,
+            n_negative_controls=n_negative_controls,
+            ps_caliper=ps_caliper,
+            ps_strata=ps_strata,
+        )
+        for s in norm_seeds
     )
     elapsed = time.perf_counter() - t0
     return SuiteSummary(
         suite="causal",
         description=(
             "Active-comparator causal inference (GP site, unmeasured_confounding=0.0): "
-            "crude vs PS-IPTW IRR on OA/NSAID GI bleed, positive control pc_2x (HR=2.0), "
-            "and 15 negative controls against exact Oracle true_hr and marginal_effect."
+            "Crude/IPTW Poisson IRR, Crude Cox, 1:1 PS-matched Cox (CohortMethod matchOnPs), "
+            "and PS-stratified Cox (stratifyByPs) with EmpiricalCalibration on OA/NSAID GI "
+            "bleed, pc_2x (HR=2.0), and 15 negative controls."
         ),
         dgp_version=PINNED_DGP_VERSION,
         n=n,
@@ -583,5 +931,7 @@ def run_causal_bench(
             "positive_control": {"name": _PC_NAME, "true_hr": _PC_TRUE_HR},
             "n_negative_controls": n_negative_controls,
             "l2": l2,
+            "ps_caliper": ps_caliper,
+            "ps_strata": ps_strata,
         },
     )
