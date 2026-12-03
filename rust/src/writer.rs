@@ -1155,6 +1155,11 @@ pub fn generate_to_parquet(
     let mut w_payer = open_writer(&cdm_dir.join("payer_plan_period.parquet"), s_payer.clone())?;
 
     let is_v3 = spec.dgp_version >= 3;
+    let capture_race_eth = if is_v3 {
+        spec.site.capture_race_ethnicity.unwrap_or(true)
+    } else {
+        true
+    };
     let s_operson = schema_oracle_person(is_v3);
     let s_oonset = schema_oracle_disease_onset();
     let s_otreat = schema_oracle_treatment();
@@ -1247,6 +1252,7 @@ pub fn generate_to_parquet(
             flush_chunk(
                 is_v55,
                 is_v3,
+                capture_race_eth,
                 pid_offset,
                 allow_i64,
                 &chunk_persons,
@@ -1317,6 +1323,7 @@ pub fn generate_to_parquet(
 fn flush_chunk(
     is_v55: bool,
     is_v3: bool,
+    capture_race_eth: bool,
     pid_offset: i64,
     allow_int64_keys: bool,
     persons: &[ObservedPerson],
@@ -1659,8 +1666,18 @@ fn flush_chunk(
             p_mob.append_value(mob as i32);
             p_dob.append_value(dob as i32);
             p_bdt.append_value(days_to_timestamp_us(lp.birth_day, 0));
-            p_race.append_value(lp.race_concept_id);
-            p_eth.append_value(lp.ethnicity_concept_id);
+            let eff_race = if capture_race_eth {
+                lp.race_concept_id
+            } else {
+                0
+            };
+            let eff_eth = if capture_race_eth {
+                lp.ethnicity_concept_id
+            } else {
+                0
+            };
+            p_race.append_value(eff_race);
+            p_eth.append_value(eff_eth);
             p_loc.append_value(lp.location_id);
             p_prov.append_value(lp.provider_id);
             p_cs.append_value(lp.care_site_id);
@@ -1669,7 +1686,7 @@ fn flush_chunk(
             p_src.append_value(&fmt_buf);
             p_gsrc.append_value(if lp.gender_concept_id == 8532 { "F" } else { "M" });
             p_gsrc_id.append_null();
-            p_rsrc.append_value(match lp.race_concept_id {
+            p_rsrc.append_value(match eff_race {
                 8527 => "R8527",
                 8516 => "R8516",
                 8515 => "R8515",
@@ -1678,10 +1695,10 @@ fn flush_chunk(
                 _ => "R0",
             });
             p_rsrc_id.append_null();
-            p_esrc.append_value(if lp.ethnicity_concept_id == 38003563 {
-                "Hispanic"
-            } else {
-                "Not Hispanic"
+            p_esrc.append_value(match eff_eth {
+                38003563 => "Hispanic",
+                38003564 => "Not Hispanic",
+                _ => "Unknown",
             });
             p_esrc_id.append_null();
             stats.persons += 1;

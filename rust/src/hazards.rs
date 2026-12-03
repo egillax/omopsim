@@ -41,8 +41,8 @@ pub const GI_BLEED_PPI_LOG_HR: f64 = -0.40;
 pub const OA_NSAID_INIT_ANNUAL_RATE: f64 = 12.0;
 
 // Layer-1 adapted prodromal acuity process W_i(t) constants (dgp_version >= 3).
-pub const ACUITY_DURATION_DAYS: i32 = 30;
-pub const ACUITY_REFRACTORY_DAYS: i32 = 60;
+pub const ACUITY_DURATION_DAYS: i32 = 45;
+pub const ACUITY_REFRACTORY_DAYS: i32 = 75;
 pub const ACUITY_MAX_EVENTS: usize = 6;
 
 /// Acute outcome category modulated by Layer-1 prodromal acuity `W_i(t)` in `dgp_version >= 3`.
@@ -60,7 +60,8 @@ pub enum AcuityTarget {
 #[inline]
 pub fn acuity_annual_rate(u: [f64; 5], age_years: f64) -> f64 {
     let age_std = (age_years - 50.0) / 18.0;
-    0.16 * (0.35 * age_std + 0.35 * u[0] + 0.25 * u[3] + 0.30 * u[4]).exp()
+    (0.08 * (0.35 * age_std + 0.90 * u[0] + 0.30 * u[1] + 0.30 * u[3] + 0.80 * u[4]).exp())
+        .clamp(0.005, 3.0)
 }
 
 /// Forward multiplicative hazard elevation while `W_i(t) == 1` (`dgp_version >= 3`).
@@ -70,11 +71,11 @@ pub fn acuity_hazard_multiplier(target: AcuityTarget, in_acuity: bool) -> f64 {
         return 1.0;
     }
     match target {
-        AcuityTarget::Ami => 1.15_f64.exp(),
-        AcuityTarget::Chf => 1.25_f64.exp(),
-        AcuityTarget::Stroke => 0.85_f64.exp(),
-        AcuityTarget::GiBleed => 0.75_f64.exp(),
-        AcuityTarget::Pneumonia => 1.05_f64.exp(),
+        AcuityTarget::Ami => 1.35_f64.exp(),
+        AcuityTarget::Chf => 1.45_f64.exp(),
+        AcuityTarget::Stroke => 0.95_f64.exp(),
+        AcuityTarget::GiBleed => 0.85_f64.exp(),
+        AcuityTarget::Pneumonia => 1.15_f64.exp(),
     }
 }
 
