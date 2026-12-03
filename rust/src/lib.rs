@@ -8,6 +8,7 @@ pub mod lens;
 pub mod oracle;
 pub mod presets;
 pub mod rng;
+pub mod sccs;
 pub mod sha256;
 pub mod spec;
 pub mod vocab_index;

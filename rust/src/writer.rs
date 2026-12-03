@@ -924,6 +924,7 @@ fn write_oracle_metadata(
     spec_sha256: &str,
     bio_sha256: &str,
     vocab_content_sha256: &str,
+    nc_pool: &[i32],
 ) -> Result<(), String> {
     let schema = Arc::new(Schema::new(vec![
         f("spec_json", DataType::Utf8, false),
@@ -934,7 +935,9 @@ fn write_oracle_metadata(
         f("seed", DataType::UInt64, false),
         f("omopsim_version", DataType::Utf8, false),
         f("vocab_tier", DataType::Utf8, false),
+        f("negative_control_concepts_json", DataType::Utf8, false),
     ]));
+    let nc_json = serde_json::to_string(nc_pool).map_err(|e| e.to_string())?;
     let mut b_json = StringBuilder::new();
     let mut b_sha = StringBuilder::new();
     let mut b_bsha = StringBuilder::new();
@@ -943,6 +946,7 @@ fn write_oracle_metadata(
     let mut b_seed = UInt64Builder::new();
     let mut b_ver = StringBuilder::new();
     let mut b_tier = StringBuilder::new();
+    let mut b_nc = StringBuilder::new();
     b_json.append_value(spec_json);
     b_sha.append_value(spec_sha256);
     b_bsha.append_value(bio_sha256);
@@ -951,6 +955,7 @@ fn write_oracle_metadata(
     b_seed.append_value(spec.seed);
     b_ver.append_value(env!("CARGO_PKG_VERSION"));
     b_tier.append_value(&spec.vocab.tier);
+    b_nc.append_value(&nc_json);
 
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -963,6 +968,7 @@ fn write_oracle_metadata(
             Arc::new(b_seed.finish()),
             Arc::new(b_ver.finish()),
             Arc::new(b_tier.finish()),
+            Arc::new(b_nc.finish()),
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -1067,6 +1073,7 @@ pub fn generate_to_parquet(
         None => None,
     };
     let vocab = VocabIndex::load_optional(vocab_dir)?;
+    let nc_pool = vocab.resolve_negative_control_pool(spec);
     let bg_cloud_size =
         vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
     let bio_sha = bio_spec_sha256(spec, bg_cloud_size)?;
@@ -1093,7 +1100,15 @@ pub fn generate_to_parquet(
 
     write_dimension_tables(&cdm_dir, spec, &vocab, spec_sha256, cal_end)?;
     if write_oracle {
-        write_oracle_metadata(&oracle_dir, spec, spec_json, spec_sha256, &bio_sha, &vocab_sha)?;
+        write_oracle_metadata(
+            &oracle_dir,
+            spec,
+            spec_json,
+            spec_sha256,
+            &bio_sha,
+            &vocab_sha,
+            &nc_pool,
+        )?;
     }
 
     // Open streaming ArrowWriters for all populated clinical & oracle tables
@@ -1188,6 +1203,7 @@ pub fn generate_to_parquet(
                         cal_start,
                         cal_end,
                         bg_cloud_size,
+                        &nc_pool,
                         &mut bio_rng,
                     );
                     project_to_omop(

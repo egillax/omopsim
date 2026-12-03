@@ -24,6 +24,7 @@ use crate::hazards::{
     GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS, OA_NSAID_INIT_ANNUAL_RATE,
 };
 use crate::rng::{provider_iv_normal, FeatureTag, Pcg64, StreamDomain};
+use crate::sccs::simulate_sccs_for_person;
 use crate::spec::SimulationSpec;
 
 pub const BG_COND_BASE_ID: i32 = 2_000_001_000;
@@ -115,6 +116,7 @@ pub const DRUG_AMOXICILLIN: (i32, i32) = (19073187, 1713332);
 pub const DRUG_AZITHROMYCIN: (i32, i32) = (19073777, 1734104);
 pub const DRUG_DONEPEZIL: (i32, i32) = (40223778, 715997);
 pub const DRUG_MEMANTINE: (i32, i32) = (40222834, 701322);
+pub const DRUG_LOSARTAN: (i32, i32) = (40185304, 1367500);
 
 pub const BACKGROUND_DRUGS: [(i32, i32); 6] = [
     (19020053, 1125315), // acetaminophen 500 MG
@@ -316,6 +318,7 @@ pub fn simulate_latent_person(
     cal_start: i32,
     cal_end: i32,
     bg_cloud_size: usize,
+    nc_pool: &[i32],
     rng: &mut Pcg64,
 ) -> LatentPerson {
     let rebind_bio = |r: &mut Pcg64, tag: FeatureTag| {
@@ -675,22 +678,53 @@ pub fn simulate_latent_person(
     // -----------------------------------------------------------------------
     // Stage 3: Treatments (strictly after recognition, exact P(A = a_i | X_i) propensities)
     // -----------------------------------------------------------------------
+    let dus = &spec.clinical.drug_utilization;
+    let mut dus_rng = Pcg64::for_person_feature(
+        spec.seed,
+        person_id as u64,
+        StreamDomain::Biology,
+        FeatureTag::BioDus,
+    );
     rebind_bio(rng, FeatureTag::BioTreatments);
     if let Some(d) = find_rec_day(&conditions, COND_HTN) {
         let tx_start = d + 7;
         if tx_start <= cal_end {
             let is_acei = rng.next_bernoulli(0.62);
             let drug = if is_acei { DRUG_LISINOPRIL } else { DRUG_AMLODIPINE };
+            let mut htn_stop = cal_end;
+            let mut arb_switch: Option<i32> = None;
+            if is_acei && dus.enabled && dus.acei_to_arb_switch_prob > 0.0
+                && dus_rng.next_bernoulli(dus.acei_to_arb_switch_prob)
+            {
+                let switch_lag = (30.0 + dus_rng.next_exponential() * 150.0).clamp(30.0, 730.0) as i32;
+                let sw = tx_start.saturating_add(switch_lag);
+                if sw <= cal_end {
+                    htn_stop = (sw - 1).max(tx_start);
+                    arb_switch = Some(sw);
+                }
+            }
             treatments.push(LatentTreatment {
                 pathway: "cardiometabolic_renal",
                 drug_concept_id: drug.0,
                 ingredient_concept_id: drug.1,
                 start_day: tx_start,
-                stop_day: cal_end,
+                stop_day: htn_stop,
                 days_supply: 30,
                 true_propensity: Some(if is_acei { 0.62 } else { 0.38 }),
                 true_log_hr: 0.0,
             });
+            if let Some(sw) = arb_switch {
+                treatments.push(LatentTreatment {
+                    pathway: "cardiometabolic_renal",
+                    drug_concept_id: DRUG_LOSARTAN.0,
+                    ingredient_concept_id: DRUG_LOSARTAN.1,
+                    start_day: sw,
+                    stop_day: cal_end,
+                    days_supply: 30,
+                    true_propensity: None,
+                    true_log_hr: 0.0,
+                });
+            }
         }
     }
 
@@ -780,6 +814,7 @@ pub fn simulate_latent_person(
     // AFib -> Anticoagulation (immediate decision at afib_day, adherence-driven memoryless stop)
     let mut anticoag_arm = AnticoagArm::None;
     let mut anticoag_window: Option<(i32, i32)> = None;
+    let mut anticoag_switch_day: Option<i32> = None;
     if let Some(d) = find_rec_day(&conditions, COND_AFIB).filter(|&rd| rd <= cal_end) {
         let init_day = d;
         let age_init = ((i64::from(init_day) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(18.0);
@@ -821,12 +856,26 @@ pub fn simulate_latent_person(
                 AnticoagArm::Warfarin
             };
             anticoag_window = Some((init_day, stop_day_excl));
+            let mut primary_stop = stop_day;
+            if !is_doac
+                && dus.enabled
+                && dus.warfarin_to_doac_switch_prob > 0.0
+                && dus_rng.next_bernoulli(dus.warfarin_to_doac_switch_prob)
+            {
+                let switch_lag =
+                    (45.0 + dus_rng.next_exponential() * 210.0).clamp(45.0, 900.0) as i32;
+                let sw = init_day.saturating_add(switch_lag);
+                if sw < stop_day_excl && sw <= cal_end {
+                    primary_stop = (sw - 1).max(init_day);
+                    anticoag_switch_day = Some(sw);
+                }
+            }
             treatments.push(LatentTreatment {
                 pathway: "afib_stroke",
                 drug_concept_id: drug.0,
                 ingredient_concept_id: drug.1,
                 start_day: init_day,
-                stop_day,
+                stop_day: primary_stop,
                 days_supply: 30,
                 // Exact P(A = assigned arm | X) = P(treat | X) * P(arm | treat, X)
                 true_propensity: Some(if is_doac {
@@ -836,6 +885,18 @@ pub fn simulate_latent_person(
                 }),
                 true_log_hr: stroke_anticoag_log_hr(anticoag_arm, spec),
             });
+            if let Some(sw) = anticoag_switch_day {
+                treatments.push(LatentTreatment {
+                    pathway: "afib_stroke",
+                    drug_concept_id: DRUG_APIXABAN.0,
+                    ingredient_concept_id: DRUG_APIXABAN.1,
+                    start_day: sw,
+                    stop_day,
+                    days_supply: 30,
+                    true_propensity: None,
+                    true_log_hr: stroke_anticoag_log_hr(AnticoagArm::Doac, spec),
+                });
+            }
         }
     }
 
@@ -1116,6 +1177,9 @@ pub fn simulate_latent_person(
         stroke_cuts.push(s);
         stroke_cuts.push(e);
     }
+    if let Some(sw) = anticoag_switch_day {
+        stroke_cuts.push(sw);
+    }
     push_clinical_shock_cuts(spec, "afib_stroke", &mut stroke_cuts);
     let stroke_day = sample_pw(
         rng,
@@ -1127,7 +1191,13 @@ pub fn simulate_latent_person(
         &stroke_cuts,
         |s, age| {
             let ac_now = match anticoag_window {
-                Some((ac_s, ac_e)) if s >= ac_s && s < ac_e => anticoag_arm,
+                Some((ac_s, ac_e)) if s >= ac_s && s < ac_e => {
+                    if anticoag_switch_day.is_some_and(|sw| s >= sw) {
+                        AnticoagArm::Doac
+                    } else {
+                        anticoag_arm
+                    }
+                }
                 _ => AnticoagArm::None,
             };
             stroke_annual_rate(
@@ -1289,14 +1359,10 @@ pub fn simulate_latent_person(
         }
     }
 
-    // 4f. Exact-Null Negative Control Outcomes (HR == 1.00 wrt every drug, confounded by u_unobs)
+    // 4f. Data-Driven Exact-Null Negative Control Outcomes (HR == 1.00 wrt every drug)
     rebind_bio(rng, FeatureTag::BioNegativeControls);
-    let n_nc = spec
-        .clinical
-        .negative_control_count
-        .min(NEGATIVE_CONTROL_CONDITIONS.len());
     let nc_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &[]);
-    for (idx, &nc_concept) in NEGATIVE_CONTROL_CONDITIONS[..n_nc].iter().enumerate() {
+    for (idx, &nc_concept) in nc_pool.iter().enumerate() {
         let mut nc_intervals = Vec::with_capacity(nc_pts.len());
         for win in nc_pts.windows(2) {
             let s = win[0];
@@ -1336,9 +1402,13 @@ pub fn simulate_latent_person(
         }
         for ev_day in sample_piecewise_recurrent(rng, &bg_intervals, 14, 10) {
             let idx = sample_zipf_index(rng, bg_cloud_size);
-            add_cond(&mut conditions, cal_end, birth_day, 
+            let bg_cid = BG_COND_BASE_ID + idx as i32;
+            if nc_pool.len() > 25 && nc_pool.contains(&bg_cid) {
+                continue;
+            }
+            add_cond(&mut conditions, cal_end, birth_day,
                 "background_cloud",
-                BG_COND_BASE_ID + idx as i32,
+                bg_cid,
                 ev_day,
                 false,
                 EventSeverity::AcuteOutpatient,
@@ -1371,6 +1441,29 @@ pub fn simulate_latent_person(
                 true_log_hr: 0.0,
             });
         }
+    }
+
+    // 4h. Optional Strictly Forward-in-Time SCCS Module (dedicated `FeatureTag::BioSccs`)
+    let mut sccs_death_mods: Vec<DeathModifier> = Vec::new();
+    if spec.clinical.sccs.enabled {
+        let mut sccs_rng = Pcg64::for_person_feature(
+            spec.seed,
+            person_id as u64,
+            StreamDomain::Biology,
+            FeatureTag::BioSccs,
+        );
+        let sccs_out = simulate_sccs_for_person(
+            &spec.clinical.sccs,
+            cal_start,
+            cal_end,
+            birth_day,
+            u,
+            care_seeking,
+            &mut sccs_rng,
+        );
+        treatments.extend(sccs_out.exposures);
+        conditions.extend(sccs_out.outcomes);
+        sccs_death_mods = sccs_out.death_mods;
     }
 
     // -----------------------------------------------------------------------
@@ -1443,6 +1536,7 @@ pub fn simulate_latent_person(
             log_hr: DEATH_SPIKE_GIBLEED,
         });
     }
+    death_mods.extend(sccs_death_mods);
 
     let true_death_day = sample_piecewise_gompertz(
         rng,

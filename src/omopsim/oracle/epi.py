@@ -130,6 +130,9 @@ CONDITION_ALIASES: MappingProxyType[str, int] = MappingProxyType(
         "liver_disease": 4212540,
         "ra": 80809,
         "rheumatoid_arthritis": 80809,
+        # SCCS acute rare outcome (Acute Hepatic Failure)
+        "sccs_outcome": 4245975,
+        "acute_hepatic_failure": 4245975,
     }
 )
 
@@ -186,7 +189,11 @@ def _parse_spec_calendar(spec_json: str) -> tuple[date, date]:
     return start, end
 
 
-def resolve_condition(condition: int | str) -> ResolvedCondition:
+def resolve_condition(
+    condition: int | str,
+    *,
+    nc_concepts: Sequence[int] | None = None,
+) -> ResolvedCondition:
     """Resolve an OMOP ``condition_concept_id`` or canonical alias to a target condition.
 
     Args:
@@ -194,8 +201,11 @@ def resolve_condition(condition: int | str) -> ResolvedCondition:
             canonical clinical alias (e.g., ``"ami"``, ``"stroke"``, ``"gi_bleed"``,
             ``"t2dm"``, ``"afib"``, ``"htn"``, ``"ckd"``, ``"chf"``, ``"cad"``,
             ``"copd"``, ``"dementia"``, ``"pneumonia"``, ``"sepsis"``, ``"oa"``,
-            ``"depression"``, ``"malignancy"``), ``"death"``, or
-            ``"negative_control:<0..24>"``.
+            ``"depression"``, ``"malignancy"``, ``"sccs_outcome"``), ``"death"``, or
+            ``"negative_control:<idx>"``.
+        nc_concepts: Optional resolved negative-control concept ID catalogue for the
+            simulation (e.g. from ``OracleHandle.negative_control_concepts()``). Falls
+            back to the 25 legacy :data:`NEGATIVE_CONTROL_IDS` when ``None``.
 
     Returns:
         A :class:`ResolvedCondition` holding either the standard OMOP ``concept_id`` or
@@ -205,6 +215,7 @@ def resolve_condition(condition: int | str) -> ResolvedCondition:
         SpecificationError: If ``condition`` is not a recognized alias or valid positive
             32-bit integer concept ID.
     """
+    pool: Sequence[int] = NEGATIVE_CONTROL_IDS if nc_concepts is None else nc_concepts
     if isinstance(condition, bool):
         raise SpecificationError(
             f"condition must be an int concept_id or str alias, got {condition!r}"
@@ -228,19 +239,22 @@ def resolve_condition(condition: int | str) -> ResolvedCondition:
     if low in CONDITION_ALIASES:
         return ResolvedCondition(concept_id=CONDITION_ALIASES[low], is_death=False, label=low)
     if low.startswith("negative_control:"):
+        if len(pool) == 0:
+            raise SpecificationError(
+                f"No negative_control concepts are configured; cannot resolve {condition!r}"
+            )
         rest = low.split(":", 1)[1]
         if not (rest.isascii() and rest.isdigit()):
             raise SpecificationError(
-                f"Invalid negative_control index in {condition!r}; "
-                f"expected 0..{len(NEGATIVE_CONTROL_IDS) - 1}"
+                f"Invalid negative_control index in {condition!r}; expected 0..{len(pool) - 1}"
             )
         idx = int(rest)
-        if not (0 <= idx < len(NEGATIVE_CONTROL_IDS)):
+        if not (0 <= idx < len(pool)):
             raise SpecificationError(
-                f"negative_control index {idx} out of range 0..{len(NEGATIVE_CONTROL_IDS) - 1}"
+                f"negative_control index {idx} out of range 0..{len(pool) - 1}"
             )
         return ResolvedCondition(
-            concept_id=NEGATIVE_CONTROL_IDS[idx],
+            concept_id=int(pool[idx]),
             is_death=False,
             label=f"negative_control:{idx}",
         )
@@ -252,10 +266,12 @@ def resolve_condition(condition: int | str) -> ResolvedCondition:
             )
         return ResolvedCondition(concept_id=cid, is_death=False, label=str(cid))
 
+    nc_hint = f"'negative_control:<0..{len(pool) - 1}>', " if len(pool) > 0 else ""
     raise SpecificationError(
         f"Unknown condition {condition!r}; expected a positive OMOP condition_concept_id, "
-        f"'death', 'negative_control:<0..{len(NEGATIVE_CONTROL_IDS) - 1}>', or a canonical "
-        f"condition alias (e.g., 'ami', 'stroke', 'gi_bleed', 't2dm', 'afib', 'htn')"
+        f"'death', {nc_hint}or a canonical "
+        f"condition alias (e.g., 'ami', 'stroke', 'gi_bleed', 't2dm', 'afib', 'htn', "
+        f"'sccs_outcome')"
     )
 
 
@@ -447,6 +463,7 @@ def compute_true_incidence(
     max_age: int | None = None,
     washout_days: int = 0,
     first_ever: bool = True,
+    nc_concepts: Sequence[int] | None = None,
 ) -> pa.Table:
     """Compute exact Layer-1 biological incidence rates and 95% Poisson CIs.
 
@@ -458,7 +475,7 @@ def compute_true_incidence(
         oracle_dir: Path to the simulation ``oracle/`` directory.
         spec_json: Canonical JSON ``SimulationSpec`` stored in ``oracle_metadata``.
         condition: Standard OMOP ``condition_concept_id`` or canonical alias
-            (including ``"death"`` and ``"negative_control:<0..24>"``).
+            (including ``"death"``, ``"sccs_outcome"``, and ``"negative_control:<idx>"``).
         calendar: Optional inclusive ``(start_date, end_date)`` ISO-8601 window.
             Defaults to the simulation's ``(calendar_start, calendar_end)``.
         by_year: When ``True``, splits ``calendar`` into annual Jan 1 - Dec 31
@@ -471,6 +488,7 @@ def compute_true_incidence(
             ``w_start`` when ``first_ever=False``.
         first_ever: When ``True`` (default), excludes persons with any true onset
             strictly prior to ``w_start`` (ignored for ``"death"``).
+        nc_concepts: Optional resolved negative-control concept ID catalogue.
 
     Returns:
         PyArrow table with columns
@@ -478,7 +496,7 @@ def compute_true_incidence(
         events, incidence_rate_per_1000_py, ci_lower_per_1000_py,
         ci_upper_per_1000_py]``.
     """
-    resolved = resolve_condition(condition)
+    resolved = resolve_condition(condition, nc_concepts=nc_concepts)
     strata = _validate_stratify_by(stratify_by)
     _validate_age_bounds(min_age, max_age)
 
@@ -769,6 +787,7 @@ def compute_true_prevalence(
     stratify_by: Sequence[Stratum] = (),
     min_age: int | None = None,
     max_age: int | None = None,
+    nc_concepts: Sequence[int] | None = None,
 ) -> pa.Table:
     """Compute exact Layer-1 biological point prevalence and 95% Wilson CIs.
 
@@ -792,12 +811,13 @@ def compute_true_prevalence(
             ``{"sex", "age_group"}``.
         min_age: Optional inclusive minimum completed age in years at ``index_date``.
         max_age: Optional inclusive maximum completed age in years at ``index_date``.
+        nc_concepts: Optional resolved negative-control concept ID catalogue.
 
     Returns:
         PyArrow table with columns
         ``[index_date, *strata, denominator, cases, prevalence, ci_lower, ci_upper]``.
     """
-    resolved = resolve_condition(condition)
+    resolved = resolve_condition(condition, nc_concepts=nc_concepts)
     if resolved.is_death:
         raise SpecificationError(
             "Point prevalence is undefined for 'death'; use true_incidence('death', ...) instead"
