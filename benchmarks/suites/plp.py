@@ -1,8 +1,9 @@
 """Patient-Level Prediction (PLP) benchmark suite with exact Oracle regret.
 
-Evaluates split-sample (50/50) L2-regularized logistic regression models trained
-strictly on observed EHR OMOP CDM baseline covariates and observed 2-year outcomes
-against the exact Rao-Blackwellized Layer-1 Oracle risk ceiling/floor
+Evaluates split-sample (50/50) IPCW L2-regularized logistic regression (linear baseline)
+and IPCW second-order histogram GBDT (nonlinear tree-booster baseline) trained strictly
+on observed EHR OMOP CDM baseline covariates and observed 2-year outcomes against the
+exact Rao-Blackwellized Layer-1 Oracle risk ceiling/floor
 (``OracleHandle.predict_risk(..., horizon_days=730)``) for 2-year AMI and Stroke risk
 under adapted-OU nonlinear biomarker-coupled hazards.
 """
@@ -27,6 +28,7 @@ from benchmarks._common import (
     brier,
     calibration_intercept_slope,
     eo_ratio,
+    fit_gbdt_logistic,
     fit_ridge_logistic,
     normalize_seeds,
     summarize_seed_metrics,
@@ -283,11 +285,16 @@ def _run_single_seed(
             con.execute(f"CREATE TEMP TABLE _plp_base AS {base_sql}")
 
             model_aurocs: list[float] = []
+            gbdt_aurocs: list[float] = []
             oracle_aurocs: list[float] = []
             auroc_regrets: list[float] = []
+            gbdt_auroc_regrets: list[float] = []
+            gbdt_auroc_gains: list[float] = []
             model_briers: list[float] = []
+            gbdt_briers: list[float] = []
             oracle_briers: list[float] = []
             brier_regrets: list[float] = []
+            gbdt_brier_regrets: list[float] = []
 
             for out_idx, (out_name, cid) in enumerate(_OUTCOMES):
                 prior_col = f"prior_cdm_{out_name}"
@@ -375,6 +382,19 @@ def _run_single_seed(
                 model = fit_ridge_logistic(x_fit, y_fit, l2=l2, sample_weight=w_fit)
                 p_model = model.predict_proba(x_test)
 
+                gbdt = fit_gbdt_logistic(
+                    x_fit,
+                    y_fit,
+                    sample_weight=w_fit,
+                    max_estimators=160,
+                    learning_rate=0.05,
+                    max_depth=3,
+                    reg_lambda=10.0,
+                    min_child_weight=1.0,
+                    seed=seed * 53 + 700 + out_idx,
+                )
+                p_gbdt = gbdt.predict_proba(x_test)
+
                 test_cohort = pa.table(
                     {
                         "person_id": ds_tbl["person_id"].take(test_idx),
@@ -390,45 +410,71 @@ def _run_single_seed(
                 y_eval = y_true[test_idx].astype(np.float64)
 
                 m_auc = auroc(y_eval, p_model)
+                g_auc = auroc(y_eval, p_gbdt)
                 o_auc = auroc(y_eval, p_oracle)
                 auc_reg = o_auc - m_auc
+                g_auc_reg = o_auc - g_auc
+                g_auc_gain = g_auc - m_auc
 
                 m_br = brier(y_eval, p_model)
+                g_br = brier(y_eval, p_gbdt)
                 o_br = brier(y_eval, p_oracle)
                 br_reg = m_br - o_br
+                g_br_reg = g_br - o_br
 
                 m_eo = eo_ratio(y_eval, p_model)
+                g_eo = eo_ratio(y_eval, p_gbdt)
                 o_eo = eo_ratio(y_eval, p_oracle)
                 m_int, m_slope = calibration_intercept_slope(y_eval, p_model)
+                g_int, g_slope = calibration_intercept_slope(y_eval, p_gbdt)
 
                 metrics[f"{out_name}_model_auroc"] = m_auc
+                metrics[f"{out_name}_gbdt_auroc"] = g_auc
                 metrics[f"{out_name}_oracle_auroc"] = o_auc
                 metrics[f"{out_name}_auroc_regret"] = auc_reg
+                metrics[f"{out_name}_gbdt_auroc_regret"] = g_auc_reg
+                metrics[f"{out_name}_gbdt_auroc_gain_vs_ridge"] = g_auc_gain
                 metrics[f"{out_name}_model_brier"] = m_br
+                metrics[f"{out_name}_gbdt_brier"] = g_br
                 metrics[f"{out_name}_oracle_brier"] = o_br
                 metrics[f"{out_name}_brier_regret"] = br_reg
+                metrics[f"{out_name}_gbdt_brier_regret"] = g_br_reg
                 metrics[f"{out_name}_model_eo_ratio"] = m_eo
                 metrics[f"{out_name}_model_cal_intercept"] = m_int
                 metrics[f"{out_name}_model_cal_slope"] = m_slope
+                metrics[f"{out_name}_gbdt_eo_ratio"] = g_eo
+                metrics[f"{out_name}_gbdt_cal_intercept"] = g_int
+                metrics[f"{out_name}_gbdt_cal_slope"] = g_slope
                 metrics[f"{out_name}_oracle_eo_ratio"] = o_eo
 
                 model_aurocs.append(m_auc)
+                gbdt_aurocs.append(g_auc)
                 oracle_aurocs.append(o_auc)
                 auroc_regrets.append(auc_reg)
+                gbdt_auroc_regrets.append(g_auc_reg)
+                gbdt_auroc_gains.append(g_auc_gain)
                 model_briers.append(m_br)
+                gbdt_briers.append(g_br)
                 oracle_briers.append(o_br)
                 brier_regrets.append(br_reg)
+                gbdt_brier_regrets.append(g_br_reg)
 
                 meta[f"{out_name}_n_train"] = int(x_fit.shape[0])
                 meta[f"{out_name}_n_test"] = int(x_test.shape[0])
                 meta[f"{out_name}_test_true_events"] = int(np.sum(y_eval))
+                meta[f"{out_name}_gbdt_n_trees"] = gbdt.n_estimators
 
             metrics["mean_model_auroc"] = float(np.nanmean(model_aurocs))
+            metrics["mean_gbdt_auroc"] = float(np.nanmean(gbdt_aurocs))
             metrics["mean_oracle_auroc"] = float(np.nanmean(oracle_aurocs))
             metrics["mean_auroc_regret"] = float(np.nanmean(auroc_regrets))
+            metrics["mean_gbdt_auroc_regret"] = float(np.nanmean(gbdt_auroc_regrets))
+            metrics["mean_gbdt_auroc_gain_vs_ridge"] = float(np.nanmean(gbdt_auroc_gains))
             metrics["mean_model_brier"] = float(np.nanmean(model_briers))
+            metrics["mean_gbdt_brier"] = float(np.nanmean(gbdt_briers))
             metrics["mean_oracle_brier"] = float(np.nanmean(oracle_briers))
             metrics["mean_brier_regret"] = float(np.nanmean(brier_regrets))
+            metrics["mean_gbdt_brier_regret"] = float(np.nanmean(gbdt_brier_regrets))
         finally:
             con.close()
 
@@ -473,7 +519,8 @@ def run_plp_bench(
         suite="plp",
         description=(
             "2-year AMI & Stroke landmark prediction (EHR site, nonlinear OU lab hazards): "
-            "CDM-trained ridge logistic regression vs exact Oracle risk ceiling/floor."
+            "CDM-trained IPCW ridge logistic regression and IPCW histogram GBDT vs exact "
+            "Oracle risk ceiling/floor."
         ),
         dgp_version=PINNED_DGP_VERSION,
         n=n,

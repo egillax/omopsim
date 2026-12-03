@@ -32,15 +32,23 @@ from benchmarks import (  # noqa: E402
     aggregate_metric,
     auroc,
     brier,
+    calibrate_log_effect,
     calibration_intercept_slope,
+    covariate_balance_smd,
+    fit_empirical_null,
+    fit_gbdt_logistic,
     fit_iptw_poisson_log_rr,
     fit_ridge_logistic,
+    fit_stratified_cox_log_hr,
+    match_propensity_scores,
+    preference_score_equipoise,
     render_markdown,
     run_causal_bench,
     run_dus_bench,
     run_phenotype_bench,
     run_plp_bench,
     run_sccs_bench,
+    stratify_propensity_scores,
 )
 from benchmarks.suites.sccs import fit_conditional_poisson_sccs  # noqa: E402
 
@@ -119,6 +127,74 @@ def test_common_statistical_helpers_and_report_serialization() -> None:
     assert res.log_rr == pytest.approx(math.log(2.0))
     assert res.se_log_rr >= 0.0
 
+    # fit_stratified_cox_log_hr: exact matched-pair closed form (k1 treated wins vs k0 comp wins)
+    # 6 pairs where treated fails first at t=1 (comp censored at t=2),
+    # 3 pairs where comp fails first at t=1 (treated censored at t=2) => exact HR = 6/3 = 2.0,
+    # Fisher info = 9 * (2/3)*(1/3) = 2.0 => SE = 1/sqrt(2)
+    pair_a = np.tile([1.0, 0.0], 9)
+    pair_t = np.array([1.0, 2.0] * 6 + [2.0, 1.0] * 3, dtype=np.float64)
+    pair_e = np.array([1.0, 0.0] * 6 + [0.0, 1.0] * 3, dtype=np.float64)
+    pair_s = np.repeat(np.arange(9, dtype=np.int64), 2)
+    cox_pair = fit_stratified_cox_log_hr(pair_a, pair_t, pair_e, strata=pair_s, ties="breslow")
+    assert cox_pair.log_hr == pytest.approx(math.log(2.0), abs=1e-10)
+    assert cox_pair.se_log_hr == pytest.approx(1.0 / math.sqrt(2.0), abs=1e-10)
+    assert cox_pair.n_informative_strata == 9
+
+    # Ties: Efron and Breslow both finite and distinct when ties exist
+    tie_a = np.array([1, 1, 1, 0, 0, 0, 1, 0], dtype=np.float64)
+    tie_t = np.array([1, 1, 3, 1, 2, 4, 5, 5], dtype=np.float64)
+    tie_e = np.array([1, 1, 1, 1, 1, 0, 1, 0], dtype=np.float64)
+    cox_b = fit_stratified_cox_log_hr(tie_a, tie_t, tie_e, ties="breslow")
+    cox_e = fit_stratified_cox_log_hr(tie_a, tie_t, tie_e, ties="efron")
+    assert math.isfinite(cox_b.log_hr) and math.isfinite(cox_e.log_hr)
+    assert cox_b.log_hr != cox_e.log_hr
+
+    # match_propensity_scores: 1:1 without replacement, caliper enforcement, balance reduction
+    ps_rng = np.random.default_rng(19)
+    x_conf = ps_rng.normal(size=(400, 2))
+    true_ps = 1.0 / (1.0 + np.exp(-(0.9 * x_conf[:, 0] - 0.5 * x_conf[:, 1])))
+    arm = (ps_rng.uniform(size=400) < true_ps).astype(np.float64)
+    m_idx, m_str = match_propensity_scores(true_ps, arm, caliper=0.2, seed=5)
+    assert m_idx.size > 0 and m_idx.size % 2 == 0
+    assert np.unique(m_idx).size == m_idx.size  # strictly without replacement
+    assert np.sum(arm[m_idx] > 0.5) == np.sum(arm[m_idx] <= 0.5)
+    assert np.all(m_str[0::2] == m_str[1::2])
+    crude_smd = np.max(np.abs(covariate_balance_smd(x_conf, arm)))
+    matched_smd = np.max(np.abs(covariate_balance_smd(x_conf[m_idx], arm[m_idx])))
+    assert matched_smd < crude_smd
+    assert 0.0 <= preference_score_equipoise(true_ps, arm) <= 1.0
+    strata10 = stratify_propensity_scores(true_ps, n_strata=10)
+    assert strata10.shape == true_ps.shape
+    assert int(np.min(strata10)) == 0 and int(np.max(strata10)) == 9
+
+    # fit_empirical_null & calibrate_log_effect: unbiased zero-dispersion vs shifted+overdispersed
+    nc_se = np.full(15, 0.10, dtype=np.float64)
+    null_zero = fit_empirical_null(np.zeros(15, dtype=np.float64), nc_se)
+    assert null_zero.mean == pytest.approx(0.0, abs=1e-8)
+    assert null_zero.sd == pytest.approx(0.0, abs=1e-8)
+    shifted = np.linspace(-0.2, 0.6, 15)  # mean=+0.2, sample sd ~ 0.25 > se=0.10
+    null_disp = fit_empirical_null(shifted, nc_se)
+    assert null_disp.mean == pytest.approx(0.2, abs=1e-5)
+    assert null_disp.sd > 0.15
+    cal = calibrate_log_effect(-0.35, 0.10, null_disp)
+    assert cal.log_effect == pytest.approx(-0.35 - null_disp.mean, abs=1e-8)
+    assert cal.se_log_effect == pytest.approx(math.hypot(0.10, null_disp.sd), abs=1e-8)
+    assert 0.0 <= cal.p_value <= 1.0
+
+    # fit_gbdt_logistic captures nonlinear quadratic + interaction signal missed by linear Ridge
+    nl_rng = np.random.default_rng(29)
+    x_nl = nl_rng.normal(size=(1_000, 2))
+    eta_nl = 1.6 * (x_nl[:, 0] ** 2 - 1.0) + 1.8 * (x_nl[:, 0] * x_nl[:, 1]) - 0.2
+    y_nl = (nl_rng.uniform(size=1_000) < (1.0 / (1.0 + np.exp(-eta_nl)))).astype(np.float64)
+    x_nl_tr, y_nl_tr = x_nl[:650], y_nl[:650]
+    x_nl_te, y_nl_te = x_nl[650:], y_nl[650:]
+    ridge_nl = fit_ridge_logistic(x_nl_tr, y_nl_tr, l2=1.0)
+    gbdt_nl = fit_gbdt_logistic(x_nl_tr, y_nl_tr, max_estimators=100, max_depth=3, seed=7)
+    auc_ridge_nl = auroc(y_nl_te, ridge_nl.predict_proba(x_nl_te))
+    auc_gbdt_nl = auroc(y_nl_te, gbdt_nl.predict_proba(x_nl_te))
+    assert auc_gbdt_nl > 0.78
+    assert auc_gbdt_nl > auc_ridge_nl + 0.20
+
 
 def test_plp_bench_smoke() -> None:
     summary = run_plp_bench(seeds=(42,), n=1_000)
@@ -126,22 +202,36 @@ def test_plp_bench_smoke() -> None:
 
     for prefix in ("ami", "stroke", "mean"):
         m_auc = summary.summary[f"{prefix}_model_auroc"]["mean"]
+        g_auc = summary.summary[f"{prefix}_gbdt_auroc"]["mean"]
         o_auc = summary.summary[f"{prefix}_oracle_auroc"]["mean"]
         m_br = summary.summary[f"{prefix}_model_brier"]["mean"]
+        g_br = summary.summary[f"{prefix}_gbdt_brier"]["mean"]
         o_br = summary.summary[f"{prefix}_oracle_brier"]["mean"]
         assert 0.0 <= m_auc <= 1.0
+        assert 0.0 <= g_auc <= 1.0
         assert 0.0 <= o_auc <= 1.0
         assert 0.0 <= m_br <= 1.0
+        assert 0.0 <= g_br <= 1.0
         assert 0.0 <= o_br <= 1.0
         assert summary.summary[f"{prefix}_auroc_regret"]["mean"] == pytest.approx(o_auc - m_auc)
+        assert summary.summary[f"{prefix}_gbdt_auroc_regret"]["mean"] == pytest.approx(
+            o_auc - g_auc
+        )
+        assert summary.summary[f"{prefix}_gbdt_auroc_gain_vs_ridge"]["mean"] == pytest.approx(
+            g_auc - m_auc
+        )
         assert summary.summary[f"{prefix}_brier_regret"]["mean"] == pytest.approx(m_br - o_br)
+        assert summary.summary[f"{prefix}_gbdt_brier_regret"]["mean"] == pytest.approx(g_br - o_br)
 
     assert summary.summary["ami_oracle_eo_ratio"]["mean"] > 0.0
     assert summary.summary["stroke_oracle_eo_ratio"]["mean"] > 0.0
     # Unbiased IPCW / outcome-independent TAR training keeps model E/O well-calibrated
     assert 0.5 <= summary.summary["ami_model_eo_ratio"]["mean"] <= 1.5
     assert 0.4 <= summary.summary["stroke_model_eo_ratio"]["mean"] <= 1.6
+    assert 0.4 <= summary.summary["ami_gbdt_eo_ratio"]["mean"] <= 1.6
+    assert 0.3 <= summary.summary["stroke_gbdt_eo_ratio"]["mean"] <= 1.7
     assert summary.summary["ami_model_auroc"]["mean"] > 0.60
+    assert summary.summary["ami_gbdt_auroc"]["mean"] > 0.55
     assert summary.summary["ami_oracle_auroc"]["mean"] > summary.summary["ami_model_auroc"]["mean"]
 
 
@@ -161,12 +251,31 @@ def test_causal_bench_smoke() -> None:
     for key in (
         "nsaid_gibleed_crude_ci_95_coverage",
         "nsaid_gibleed_iptw_ci_95_coverage",
+        "nsaid_gibleed_crude_cox_ci_95_coverage",
+        "nsaid_gibleed_ps_match_ci_95_coverage",
+        "nsaid_gibleed_ps_strat_ci_95_coverage",
+        "nsaid_gibleed_iptw_cal_ci_95_coverage",
+        "nsaid_gibleed_ps_match_cal_ci_95_coverage",
+        "nsaid_gibleed_ps_strat_cal_ci_95_coverage",
         "pc_2x_crude_ci_95_coverage",
         "pc_2x_iptw_ci_95_coverage",
+        "pc_2x_ps_match_ci_95_coverage",
+        "pc_2x_ps_strat_ci_95_coverage",
         "nc_ci_95_coverage",
+        "nc_ps_match_ci_95_coverage",
+        "nc_ps_strat_ci_95_coverage",
     ):
         cov = summary.summary[key]["mean"]
         assert 0.0 <= cov <= 1.0
+    assert 0.5 <= summary.summary["nsaid_gibleed_ps_auc"]["mean"] <= 1.0
+    assert 0.0 <= summary.summary["nsaid_gibleed_ps_equipoise"]["mean"] <= 1.0
+    assert 0.0 < summary.summary["nsaid_gibleed_ps_match_fraction"]["mean"] <= 1.0
+    assert (
+        summary.summary["nsaid_gibleed_ps_match_max_smd"]["mean"]
+        < summary.summary["nsaid_gibleed_crude_max_smd"]["mean"]
+    )
+    assert summary.summary["nc_ps_match_n_evaluated"]["mean"] >= 10.0
+    assert summary.summary["nc_ps_strat_n_evaluated"]["mean"] >= 10.0
 
 
 def test_phenotype_bench_smoke() -> None:
