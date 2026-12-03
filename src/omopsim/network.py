@@ -127,6 +127,39 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
     },
 }
 
+_ARCHETYPE_V3_OVERRIDES: dict[SiteArchetypeName, dict[str, Any]] = {
+    "eu_gp": {
+        "age_dist": "eu_gp",
+        "prescribing_shift": (-0.25, -0.35, -0.20, -0.45),
+        "unmeasured_confounding": 0.45,
+        "capture_race_ethnicity": False,
+    },
+    "us_commercial_claims": {
+        "age_dist": "us_commercial",
+        "prescribing_shift": (0.35, 0.45, 0.15, 0.50),
+        "unmeasured_confounding": 0.65,
+        "capture_race_ethnicity": True,
+    },
+    "us_medicare_claims": {
+        "age_dist": "elderly_medicare",
+        "prescribing_shift": (0.20, 0.25, 0.25, 0.10),
+        "unmeasured_confounding": 0.55,
+        "capture_race_ethnicity": True,
+    },
+    "hospital_ehr": {
+        "age_dist": "general_adult",
+        "prescribing_shift": (0.10, 0.30, 0.35, 0.25),
+        "unmeasured_confounding": 0.70,
+        "capture_race_ethnicity": True,
+    },
+    "nordic_linked": {
+        "age_dist": "eu_gp",
+        "prescribing_shift": (-0.15, -0.10, -0.30, -0.20),
+        "unmeasured_confounding": 0.35,
+        "capture_race_ethnicity": False,
+    },
+}
+
 _CORNER_ORDER: tuple[tuple[int, int, int], ...] = (
     (0, 0, 0),
     (1, 0, 0),
@@ -310,6 +343,7 @@ class NetworkSite:
         person_id_offset: int | None = None,
         background_cloud_size: int = 1_500,
         negative_control_count: int = 25,
+        dgp_version: DgpVersion = DEFAULT_DGP_VERSION,
     ) -> NetworkSite:
         """Instantiate one of the five canonical federated healthcare-system archetypes."""
         if archetype not in _VALID_SITE_ARCHETYPES:
@@ -320,7 +354,8 @@ class NetworkSite:
             raise SpecificationError(f"misclassification must be a bool, got {misclassification!r}")
 
         spec = _ARCHETYPE_SPECS[archetype]
-        age_dist: AgeDistribution = spec["age_dist"]
+        v3_ov = _ARCHETYPE_V3_OVERRIDES[archetype] if dgp_version >= 3 else None
+        age_dist: AgeDistribution = v3_ov["age_dist"] if v3_ov is not None else spec["age_dist"]
         latent_shift: tuple[float, float, float, float, float] = spec["latent_shift"]
         preset: SitePresetName = spec["preset"]
         default_icd: str | None = spec["default_icd_transition_date"]
@@ -329,6 +364,8 @@ class NetworkSite:
         base_site = SiteProfile.preset(preset, cdm_source_name=f"omopsim_{archetype}")
         site_kwargs: dict[str, Any] = dict(spec["site_overrides"])
         site_kwargs["icd_transition_date"] = resolved_icd
+        if v3_ov is not None:
+            site_kwargs["capture_race_ethnicity"] = v3_ov["capture_race_ethnicity"]
         if misclassification:
             site_kwargs["misclassification"] = MisclassificationProfile.realistic(preset)
         resolved_site = replace(base_site, **site_kwargs)
@@ -339,10 +376,18 @@ class NetworkSite:
             age_dist=age_dist,
             latent_shift=latent_shift,
         )
-        clinical = ClinicalModel.general_population(
-            background_cloud_size=background_cloud_size,
-            negative_control_count=negative_control_count,
-        )
+        if v3_ov is not None:
+            clinical = ClinicalModel.general_population(
+                unmeasured_confounding=v3_ov["unmeasured_confounding"],
+                background_cloud_size=background_cloud_size,
+                negative_control_count=negative_control_count,
+                prescribing_shift=v3_ov["prescribing_shift"],
+            )
+        else:
+            clinical = ClinicalModel.general_population(
+                background_cloud_size=background_cloud_size,
+                negative_control_count=negative_control_count,
+            )
         return cls(
             site_id=archetype if site_id is None else site_id,
             population=population,
@@ -802,6 +847,7 @@ class NetworkSimulation:
                 icd_transition_date=icd_transition_date,
                 background_cloud_size=background_cloud_size,
                 negative_control_count=negative_control_count,
+                dgp_version=dgp_version,
             )
             for arch in arch_tuple
         ]
@@ -897,6 +943,7 @@ class NetworkSimulation:
                 misclassification=misclassification,
                 background_cloud_size=background_cloud_size,
                 negative_control_count=negative_control_count,
+                dgp_version=dgp_version,
             )
             sites.append(
                 replace(base, clinical=base.clinical.with_override(pathway, true_log_hr=theta_s))

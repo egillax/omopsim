@@ -376,8 +376,8 @@ fn schema_payer_plan_period() -> SchemaRef {
     ]))
 }
 
-fn schema_oracle_person() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+fn schema_oracle_person(is_v3: bool) -> SchemaRef {
+    let mut fields = vec![
         f("person_id", DataType::Int64, false),
         f("gender_concept_id", DataType::Int32, false),
         f("true_birth_date", DataType::Date32, false),
@@ -395,7 +395,13 @@ fn schema_oracle_person() -> SchemaRef {
         f("provider_iv", DataType::Float64, false),
         f("provider_iv_anticoag", DataType::Float64, false),
         f("provider_iv_dm", DataType::Float64, false),
-    ]))
+    ];
+    if is_v3 {
+        fields.push(f("u_unobs_2", DataType::Float64, false));
+        fields.push(f("u_unobs_3", DataType::Float64, false));
+        fields.push(f("u_unobs_4", DataType::Float64, false));
+    }
+    Arc::new(Schema::new(fields))
 }
 
 fn schema_oracle_disease_onset() -> SchemaRef {
@@ -1148,7 +1154,8 @@ pub fn generate_to_parquet(
     let mut w_proc = open_writer(&cdm_dir.join("procedure_occurrence.parquet"), s_proc.clone())?;
     let mut w_payer = open_writer(&cdm_dir.join("payer_plan_period.parquet"), s_payer.clone())?;
 
-    let s_operson = schema_oracle_person();
+    let is_v3 = spec.dgp_version >= 3;
+    let s_operson = schema_oracle_person(is_v3);
     let s_oonset = schema_oracle_disease_onset();
     let s_otreat = schema_oracle_treatment();
     let s_ocoded = schema_oracle_coded_event();
@@ -1239,6 +1246,7 @@ pub fn generate_to_parquet(
         let mut do_flush = || {
             flush_chunk(
                 is_v55,
+                is_v3,
                 pid_offset,
                 allow_i64,
                 &chunk_persons,
@@ -1308,6 +1316,7 @@ pub fn generate_to_parquet(
 #[allow(clippy::too_many_arguments)]
 fn flush_chunk(
     is_v55: bool,
+    is_v3: bool,
     pid_offset: i64,
     allow_int64_keys: bool,
     persons: &[ObservedPerson],
@@ -1604,6 +1613,9 @@ fn flush_chunk(
     let mut orp_iv = Float64Builder::new();
     let mut orp_iv_ac = Float64Builder::new();
     let mut orp_iv_dm = Float64Builder::new();
+    let mut orp_uu2 = Float64Builder::new();
+    let mut orp_uu3 = Float64Builder::new();
+    let mut orp_uu4 = Float64Builder::new();
 
     let mut oro_pid = Int64Builder::new();
     let mut oro_pw = StringBuilder::new();
@@ -1997,6 +2009,11 @@ fn flush_chunk(
             orp_iv.append_value(lp.provider_iv);
             orp_iv_ac.append_value(lp.provider_iv_anticoag);
             orp_iv_dm.append_value(lp.provider_iv_dm);
+            if is_v3 {
+                orp_uu2.append_value(lp.u_unobs_extra[0]);
+                orp_uu3.append_value(lp.u_unobs_extra[1]);
+                orp_uu4.append_value(lp.u_unobs_extra[2]);
+            }
 
             for oo in &obs.oracle_onsets {
                 oro_pid.append_value(pid);
@@ -2345,30 +2362,31 @@ fn flush_chunk(
     )?;
 
     if let Some(w) = operson_out.1 {
-        push_job(
-            &mut jobs,
-            operson_out.0,
-            w,
-            vec![
-                Arc::new(orp_pid.finish()),
-                Arc::new(orp_gen.finish()),
-                Arc::new(orp_bd.finish()),
-                Arc::new(orp_dd.finish()),
-                Arc::new(orp_u1.finish()),
-                Arc::new(orp_u2.finish()),
-                Arc::new(orp_u3.finish()),
-                Arc::new(orp_u4.finish()),
-                Arc::new(orp_u5.finish()),
-                Arc::new(orp_uu.finish()),
-                Arc::new(orp_dep.finish()),
-                Arc::new(orp_cs.finish()),
-                Arc::new(orp_pdc.finish()),
-                Arc::new(orp_prov.finish()),
-                Arc::new(orp_iv.finish()),
-                Arc::new(orp_iv_ac.finish()),
-                Arc::new(orp_iv_dm.finish()),
-            ],
-        )?;
+        let mut orp_cols: Vec<ArrayRef> = vec![
+            Arc::new(orp_pid.finish()),
+            Arc::new(orp_gen.finish()),
+            Arc::new(orp_bd.finish()),
+            Arc::new(orp_dd.finish()),
+            Arc::new(orp_u1.finish()),
+            Arc::new(orp_u2.finish()),
+            Arc::new(orp_u3.finish()),
+            Arc::new(orp_u4.finish()),
+            Arc::new(orp_u5.finish()),
+            Arc::new(orp_uu.finish()),
+            Arc::new(orp_dep.finish()),
+            Arc::new(orp_cs.finish()),
+            Arc::new(orp_pdc.finish()),
+            Arc::new(orp_prov.finish()),
+            Arc::new(orp_iv.finish()),
+            Arc::new(orp_iv_ac.finish()),
+            Arc::new(orp_iv_dm.finish()),
+        ];
+        if is_v3 {
+            orp_cols.push(Arc::new(orp_uu2.finish()));
+            orp_cols.push(Arc::new(orp_uu3.finish()));
+            orp_cols.push(Arc::new(orp_uu4.finish()));
+        }
+        push_job(&mut jobs, operson_out.0, w, orp_cols)?;
     }
     if let Some(w) = oonset_out.1 {
         push_job(

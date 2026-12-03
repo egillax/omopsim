@@ -40,6 +40,52 @@ pub const GI_BLEED_ANTICOAG_LOG_HR: f64 = 0.55;
 pub const GI_BLEED_PPI_LOG_HR: f64 = -0.40;
 pub const OA_NSAID_INIT_ANNUAL_RATE: f64 = 12.0;
 
+// Layer-1 adapted prodromal acuity process W_i(t) constants (dgp_version >= 3).
+pub const ACUITY_DURATION_DAYS: i32 = 30;
+pub const ACUITY_REFRACTORY_DAYS: i32 = 60;
+pub const ACUITY_MAX_EVENTS: usize = 6;
+
+/// Acute outcome category modulated by Layer-1 prodromal acuity `W_i(t)` in `dgp_version >= 3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcuityTarget {
+    Ami,
+    Chf,
+    Stroke,
+    GiBleed,
+    Pneumonia,
+}
+
+/// Annual initiation rate of strictly adapted prodromal acuity episodes `W_i(t)` (`dgp_version >= 3`).
+/// Depends ONLY on baseline `(birth_day, u)` so `oracle.rs` can replay `[cal_start, t0]` exactly.
+#[inline]
+pub fn acuity_annual_rate(u: [f64; 5], age_years: f64) -> f64 {
+    let age_std = (age_years - 50.0) / 18.0;
+    0.16 * (0.35 * age_std + 0.35 * u[0] + 0.25 * u[3] + 0.30 * u[4]).exp()
+}
+
+/// Forward multiplicative hazard elevation while `W_i(t) == 1` (`dgp_version >= 3`).
+#[inline]
+pub fn acuity_hazard_multiplier(target: AcuityTarget, in_acuity: bool) -> f64 {
+    if !in_acuity {
+        return 1.0;
+    }
+    match target {
+        AcuityTarget::Ami => 1.15_f64.exp(),
+        AcuityTarget::Chf => 1.25_f64.exp(),
+        AcuityTarget::Stroke => 0.85_f64.exp(),
+        AcuityTarget::GiBleed => 0.75_f64.exp(),
+        AcuityTarget::Pneumonia => 1.05_f64.exp(),
+    }
+}
+
+/// Check whether calendar day `d` falls inside any `[start, start + ACUITY_DURATION_DAYS)` window.
+#[inline]
+pub fn is_in_acuity_window(acuity_starts: &[i32], day: i32) -> bool {
+    acuity_starts
+        .iter()
+        .any(|&s| day >= s && day < s.saturating_add(ACUITY_DURATION_DAYS))
+}
+
 /// NSAID treatment arm encoding shared between `biology.rs`, `oracle.rs`, and Python.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -361,6 +407,276 @@ pub fn p_afib_doac_fn(init_day: i32, provider_iv_anticoag: f64) -> f64 {
         -0.40
     };
     sigmoid(0.20 + era_shift + 0.45 * provider_iv_anticoag)
+}
+
+/// `dgp_version >= 3` propensity `P(Celecoxib | OA NSAID initiator)` incorporating
+/// 4D unmeasured confounding (`u_unobs[0]` frailty + `u_unobs[2]` GI/pain) and
+/// Layer-1 `prescribing_shift[0]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn p_celecoxib_fn_v3(
+    age_years: f64,
+    prior_ulcer: bool,
+    prior_htn: bool,
+    prior_cad: bool,
+    u_unobs_4: [f64; 4],
+    provider_iv_nsaid: f64,
+    spec: &SimulationSpec,
+) -> f64 {
+    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let age_std = (age_years - 50.0) / 18.0;
+    let shift = spec.clinical.prescribing_shift.map_or(0.0, |s| s[0]);
+    let u_eff = 0.55 * u_unobs_4[0] + 0.65 * u_unobs_4[2];
+    sigmoid(
+        -0.35
+            + shift
+            + 0.50 * age_std
+            + if prior_ulcer { 0.90 } else { 0.0 }
+            + if prior_htn { 0.30 } else { 0.0 }
+            + if prior_cad { 0.25 } else { 0.0 }
+            + 0.85 * gamma_u * u_eff
+            + provider_iv_nsaid,
+    )
+}
+
+/// `dgp_version >= 3` conditional probability `P(DOAC | treated AFib)` with realistic
+/// renal/bleeding/SES/era channeling, 4D unmeasured confounding (`u_unobs[1]` CV + `u_unobs[3]` SES),
+/// and Layer-1 `prescribing_shift[1]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn p_afib_doac_fn_v3(
+    init_day: i32,
+    age_years: f64,
+    has_ckd: bool,
+    has_ulcer: bool,
+    deprivation: f64,
+    u_unobs_4: [f64; 4],
+    provider_iv_anticoag: f64,
+    spec: &SimulationSpec,
+) -> f64 {
+    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
+    let gamma_u = afib_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    let age_std = (age_years - 50.0) / 18.0;
+    let era_shift = if init_day >= ymd_to_days(2020, 1, 1) {
+        0.95
+    } else if init_day >= ymd_to_days(2018, 1, 1) {
+        0.25
+    } else {
+        -0.55
+    };
+    let shift = spec.clinical.prescribing_shift.map_or(0.0, |s| s[1]);
+    let u_eff = 0.55 * u_unobs_4[1] + 0.55 * u_unobs_4[3];
+    sigmoid(
+        0.15 + shift
+            + era_shift
+            - 0.35 * age_std
+            - if has_ckd { 0.95 } else { 0.0 }
+            - if has_ulcer { 0.35 } else { 0.0 }
+            - 0.45 * deprivation
+            + 0.70 * gamma_u * u_eff
+            + 0.45 * provider_iv_anticoag,
+    )
+}
+
+/// Softmax over 4 logits (numerically stable).
+#[inline]
+fn softmax4(logits: [f64; 4]) -> [f64; 4] {
+    let m = logits[0].max(logits[1]).max(logits[2]).max(logits[3]);
+    let e = [
+        (logits[0] - m).exp(),
+        (logits[1] - m).exp(),
+        (logits[2] - m).exp(),
+        (logits[3] - m).exp(),
+    ];
+    let s = e[0] + e[1] + e[2] + e[3];
+    [e[0] / s, e[1] / s, e[2] / s, e[3] / s]
+}
+
+/// `dgp_version >= 3` native 4-class guideline-channeled LEGEND-HTN probabilities:
+/// `[0: Lisinopril (ACEi), 1: Losartan (ARB), 2: Amlodipine (CCB), 3: HCTZ (Thiazide)]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn htn_class_probs_v3(
+    init_day: i32,
+    age_years: f64,
+    is_female: bool,
+    is_black: bool,
+    has_t2dm: bool,
+    has_ckd: bool,
+    has_cad: bool,
+    u: [f64; 5],
+    u_unobs_4: [f64; 4],
+    provider_iv_dm: f64,
+    spec: &SimulationSpec,
+) -> [f64; 4] {
+    let gamma_u = spec.clinical.unmeasured_confounding;
+    let age_std = (age_years - 50.0) / 18.0;
+    let shift = spec.clinical.prescribing_shift.map_or(0.0, |s| s[2]);
+    let fem = if is_female { 1.0 } else { 0.0 };
+    let blk = if is_black { 1.0 } else { 0.0 };
+    let dm = if has_t2dm { 1.0 } else { 0.0 };
+    let ckd = if has_ckd { 1.0 } else { 0.0 };
+    let cad = if has_cad { 1.0 } else { 0.0 };
+    let post2019 = if init_day >= ymd_to_days(2019, 1, 1) {
+        1.0
+    } else {
+        0.0
+    };
+    let l_acei = 0.25
+        + shift
+        + 0.85 * dm
+        + 0.70 * ckd
+        + 0.65 * cad
+        - 0.30 * fem
+        - 0.45 * blk
+        + 0.40 * u[0]
+        + 0.55 * gamma_u * u_unobs_4[1]
+        + 0.35 * provider_iv_dm;
+    let l_arb = -0.10
+        + 0.70 * shift
+        + 0.35 * age_std
+        + 0.45 * fem
+        + 0.60 * dm
+        + 0.55 * ckd
+        + 0.35 * post2019
+        + 0.25 * u[0]
+        + 0.50 * gamma_u * u_unobs_4[3]
+        - 0.20 * provider_iv_dm;
+    let l_ccb = 0.05
+        + 0.55 * age_std
+        + 1.05 * blk
+        - 0.35 * dm
+        + 0.35 * u[1]
+        - 0.40 * gamma_u * u_unobs_4[1]
+        + 0.20 * provider_iv_dm;
+    let l_hctz = -0.15
+        - 0.50 * shift
+        - 0.35 * age_std
+        + 0.30 * fem
+        + 0.80 * blk
+        - 0.65 * dm
+        - 0.85 * ckd
+        - 0.55 * cad
+        - 0.35 * u[0]
+        - 0.45 * gamma_u * u_unobs_4[0]
+        - 0.35 * gamma_u * u_unobs_4[3];
+    softmax4([l_acei, l_arb, l_ccb, l_hctz])
+}
+
+/// `dgp_version >= 3` continuous time-to-escalation annual rate for 2nd-line T2DM therapy
+/// (replaces the v1/v2 fixed `d + 180` cliff).
+#[inline]
+pub fn dm2_escalation_annual_rate_v3(
+    u: [f64; 5],
+    has_htn: bool,
+    has_cad: bool,
+    u_unobs_4: [f64; 4],
+    spec: &SimulationSpec,
+) -> f64 {
+    let gamma_u = spec.clinical.unmeasured_confounding;
+    0.22 * (0.35 * u[0]
+        + if has_htn { 0.30 } else { 0.0 }
+        + if has_cad { 0.25 } else { 0.0 }
+        + 0.35 * gamma_u * u_unobs_4[0])
+        .exp()
+}
+
+/// `dgp_version >= 3` native 4-class guideline-channeled LEGEND-T2DM probabilities:
+/// `[0: Empagliflozin (SGLT2i), 1: Semaglutide (GLP-1RA), 2: Sitagliptin (DPP-4i), 3: Glipizide (SU)]`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn dm2_class_probs_v3(
+    init_day: i32,
+    age_years: f64,
+    is_female: bool,
+    has_cad: bool,
+    has_afib: bool,
+    has_ckd: bool,
+    deprivation: f64,
+    u: [f64; 5],
+    u_unobs_4: [f64; 4],
+    provider_iv_dm: f64,
+    spec: &SimulationSpec,
+) -> [f64; 4] {
+    let gamma_u = spec.clinical.unmeasured_confounding;
+    let age_std = (age_years - 50.0) / 18.0;
+    let shift = spec.clinical.prescribing_shift.map_or(0.0, |s| s[3]);
+    let fem = if is_female { 1.0 } else { 0.0 };
+    let cad = if has_cad { 1.0 } else { 0.0 };
+    let afib = if has_afib { 1.0 } else { 0.0 };
+    let ckd = if has_ckd { 1.0 } else { 0.0 };
+    let post2020 = if init_day >= ymd_to_days(2020, 1, 1) {
+        1.0
+    } else {
+        0.0
+    };
+    let l_sglt2 = -0.15
+        + shift
+        + 0.85 * cad
+        + 0.65 * afib
+        + 0.80 * ckd
+        + 0.85 * post2020
+        - 0.35 * deprivation
+        + 0.55 * gamma_u * u_unobs_4[1]
+        + 0.45 * provider_iv_dm;
+    let l_glp1 = -0.45
+        + 0.80 * shift
+        - 0.45 * age_std
+        + 0.70 * u[0]
+        + 0.30 * fem
+        + 1.05 * post2020
+        - 0.50 * deprivation
+        + 0.55 * gamma_u * u_unobs_4[3]
+        + 0.30 * provider_iv_dm;
+    let l_dpp4 = -0.10
+        + 0.50 * age_std
+        + 0.40 * ckd
+        - 0.15 * post2020
+        + 0.15 * gamma_u * u_unobs_4[0];
+    let l_su = 0.25
+        - 0.70 * shift
+        + 0.25 * age_std
+        + 0.60 * deprivation
+        - 0.65 * post2020
+        - 0.45 * gamma_u * u_unobs_4[0]
+        - 0.50 * gamma_u * u_unobs_4[3]
+        - 0.35 * provider_iv_dm;
+    softmax4([l_sglt2, l_glp1, l_dpp4, l_su])
+}
+
+/// Extra 4D unmeasured-confounder log-HR shift on GI bleed in `dgp_version >= 3`
+/// (adds GI/pain dimension `u_unobs_4[2]` on top of legacy `u_unobs_4[0]`).
+#[inline]
+pub fn gi_bleed_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
+    if spec.dgp_version < 3 {
+        return 0.0;
+    }
+    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    0.50 * gamma_u * u_unobs_4[2]
+}
+
+/// Extra 4D unmeasured-confounder log-HR shift on ischemic stroke in `dgp_version >= 3`
+/// (adds CV/vascular dimension `u_unobs_4[1]` on top of legacy `u_unobs_4[0]`).
+#[inline]
+pub fn stroke_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
+    if spec.dgp_version < 3 {
+        return 0.0;
+    }
+    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
+    let gamma_u = afib_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
+    0.45 * gamma_u * u_unobs_4[1]
+}
+
+/// Extra 4D unmeasured-confounder log-HR shift on AMI in `dgp_version >= 3`
+/// (couples AMI to CV/vascular unmeasured severity `u_unobs_4[1]`).
+#[inline]
+pub fn ami_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
+    if spec.dgp_version < 3 {
+        return 0.0;
+    }
+    0.40 * spec.clinical.unmeasured_confounding * u_unobs_4[1]
 }
 
 // ---------------------------------------------------------------------------
@@ -809,6 +1125,84 @@ pub fn negative_control_annual_rate(
         (0.018 / ((nc_idx as f64) + 1.5).powf(0.65)) * spec.clinical.negative_control_rate_scale;
     base_rate
         * (0.20 * age_std + 0.25 * care_seeking + 0.15 * u5 + 0.45 * gamma_u * u_unobs).exp()
+}
+
+/// Deterministic SplitMix64 helper for mixed-sign 4D negative-control loadings (`dgp_version >= 3`).
+#[inline]
+fn splitmix64_step(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Map a u64 to uniform `[-1.0, +1.0]` deterministically.
+#[inline]
+fn u64_to_signed_unit(v: u64) -> f64 {
+    let u = ((v >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64)); // [0, 1)
+    2.0 * u - 1.0
+}
+
+/// `dgp_version >= 3` exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug).
+///
+/// Uses deterministic `SplitMix64` mixed-sign loadings over the 4D unmeasured confounder
+/// vector `u_unobs_4` (scaled strictly by `gamma_u`, guaranteeing exact d-separation at
+/// `unmeasured_confounding == 0.0`) plus heterogeneous observed risk-factor loadings so
+/// different TCOs produce distinct, non-collinear residual bias distributions for
+/// `EmpiricalCalibration`.
+#[inline]
+pub fn negative_control_annual_rate_v3(
+    nc_idx: usize,
+    age_years: f64,
+    care_seeking: f64,
+    u: [f64; 5],
+    u_unobs_4: [f64; 4],
+    spec: &SimulationSpec,
+) -> f64 {
+    let (_, _, oa_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
+    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
+    let gamma_u = match (oa_u_ov, afib_u_ov) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => spec.clinical.unmeasured_confounding,
+    };
+    let key0 = (nc_idx as u64).wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4E43_5F56_335F_4C44;
+    let h1 = splitmix64_step(key0);
+    let h2 = splitmix64_step(h1);
+    let h3 = splitmix64_step(h2);
+    let h4 = splitmix64_step(h3);
+    let h5 = splitmix64_step(h4);
+    let h6 = splitmix64_step(h5);
+
+    // Mixed-sign 4D unmeasured loadings in [-0.85, +0.85] (zero-centered across NCs)
+    let phi = [
+        0.85 * u64_to_signed_unit(h1),
+        0.85 * u64_to_signed_unit(h2),
+        0.85 * u64_to_signed_unit(h3),
+        0.85 * u64_to_signed_unit(h4),
+    ];
+    let unobs_lin = phi[0] * u_unobs_4[0]
+        + phi[1] * u_unobs_4[1]
+        + phi[2] * u_unobs_4[2]
+        + phi[3] * u_unobs_4[3];
+
+    // Heterogeneous observed risk-factor loadings (age, care_seeking, 1 latent factor)
+    let age_coef = 0.20 + 0.35 * u64_to_signed_unit(h5);
+    let cs_coef = 0.25 + 0.20 * u64_to_signed_unit(h6);
+    let u_slot = (h6 as usize) % 5;
+    let u_coef = 0.25 * u64_to_signed_unit(splitmix64_step(h6));
+
+    let age_std = (age_years - 50.0) / 18.0;
+    let base_rate =
+        (0.018 / ((nc_idx as f64) + 1.5).powf(0.65)) * spec.clinical.negative_control_rate_scale;
+    base_rate
+        * (age_coef * age_std
+            + cs_coef * care_seeking
+            + 0.15 * u[4]
+            + u_coef * u[u_slot]
+            + gamma_u * unobs_lin)
+            .exp()
 }
 
 // ---------------------------------------------------------------------------

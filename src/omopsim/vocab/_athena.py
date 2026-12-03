@@ -145,6 +145,35 @@ PATHWAY_DRUG_INGREDIENTS: tuple[int, ...] = (
     948078,  # pantoprazole
     1107830,  # loratadine (CustomTcoPathway positive-control target)
     1149196,  # cetirizine (CustomTcoPathway positive-control comparator)
+    1580747,  # sitagliptin (dgp_v3 LEGEND-T2DM DPP-4i)
+    793143,  # semaglutide (dgp_v3 LEGEND-T2DM GLP-1RA)
+    1167322,  # allopurinol
+    715233,  # baclofen
+    1136601,  # benzonatate
+    733301,  # buspirone
+    1786621,  # cephalexin
+    19095164,  # cholecalciferol
+    1797513,  # ciprofloxacin
+    1000632,  # clotrimazole
+    1101554,  # colchicine
+    778711,  # cyclobenzaprine
+    941258,  # docusate
+    1738521,  # doxycycline
+    1548195,  # estradiol
+    953076,  # famotidine
+    1396131,  # ferrous sulfate
+    996416,  # finasteride
+    975125,  # hydrocortisone
+    1154161,  # montelukast
+    920293,  # nitrofurantoin
+    1000560,  # ondansetron
+    918906,  # oxybutynin
+    19049105,  # potassium chloride
+    1140643,  # sumatriptan
+    924566,  # tamsulosin
+    742267,  # topiramate
+    903963,  # triamcinolone
+    744740,  # zolpidem
 )
 
 LEAF_INDEX_FILENAME: str = "_omopsim_leaf_index.parquet"

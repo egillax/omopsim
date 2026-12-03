@@ -249,7 +249,8 @@ mod pybindings {
                  required for 'nausea'; use oracle_evaluate_from_parquet instead",
             ));
         }
-        if spec.clinical.nonlinear_hazards.enabled
+        if spec.dgp_version >= 3
+            || spec.clinical.nonlinear_hazards.enabled
             || spec.clinical.causal_scenario.enabled
             || !spec.clinical.custom_tcos.is_empty()
             || spec.clinical.chronic_recognition_lag_days > 0.0
@@ -259,10 +260,10 @@ mod pybindings {
                 && spec.clinical.sccs.post_event_mortality_log_hr.abs() > 1e-12)
         {
             return Err(PyValueError::new_err(
-                "legacy oracle_evaluate_risk does not accept M4b/M4a extended arrays \
-                 (nonlinear_hazards, causal_scenario, custom_tcos, chronic_recognition_lag_days, \
-                 warfarin_to_doac_switch_prob, or SCCS mortality coupling); \
-                 use oracle_evaluate_from_parquet instead",
+                "legacy oracle_evaluate_risk does not accept dgp_version>=3 or M4b/M4a extended \
+                 arrays (nonlinear_hazards, causal_scenario, custom_tcos, \
+                 chronic_recognition_lag_days, warfarin_to_doac_switch_prob, or SCCS mortality \
+                 coupling); use oracle_evaluate_from_parquet instead",
             ));
         }
         let view = OracleCohortView {
@@ -275,6 +276,9 @@ mod pybindings {
             u4: u4.as_slice()?,
             u5: u5.as_slice()?,
             u_unobs: u_unobs.as_slice()?,
+            u_unobs_2: None,
+            u_unobs_3: None,
+            u_unobs_4: None,
             deprivation: deprivation.as_slice()?,
             care_seeking: care_seeking.as_slice()?,
             adherence_pdc: adherence_pdc.as_slice()?,

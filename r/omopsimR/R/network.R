@@ -246,6 +246,10 @@
   list(
     eu_gp = list(
       age_dist = "eu_gp",
+      v3_age_dist = "eu_gp",
+      v3_prescribing_shift = c(-0.25, -0.35, -0.20, -0.45),
+      v3_unmeasured_confounding = 0.45,
+      v3_capture_race_ethnicity = FALSE,
       age_shift_years = 0.0,
       latent_shift = c(0.0, 0.0, 0.0, 0.0, 0.0),
       site = list(
@@ -266,6 +270,10 @@
     ),
     us_commercial_claims = list(
       age_dist = "us_adult",
+      v3_age_dist = "us_commercial",
+      v3_prescribing_shift = c(0.35, 0.45, 0.15, 0.50),
+      v3_unmeasured_confounding = 0.65,
+      v3_capture_race_ethnicity = TRUE,
       age_shift_years = 0.0,
       latent_shift = c(-0.20, -0.15, 0.0, 0.0, -0.25),
       site = list(
@@ -286,6 +294,10 @@
     ),
     us_medicare_claims = list(
       age_dist = "elderly_medicare",
+      v3_age_dist = "elderly_medicare",
+      v3_prescribing_shift = c(0.20, 0.25, 0.25, 0.10),
+      v3_unmeasured_confounding = 0.55,
+      v3_capture_race_ethnicity = TRUE,
       age_shift_years = 0.0,
       latent_shift = c(0.20, 0.25, 0.05, 0.10, 0.30),
       site = list(
@@ -306,6 +318,10 @@
     ),
     hospital_ehr = list(
       age_dist = "general_adult",
+      v3_age_dist = "general_adult",
+      v3_prescribing_shift = c(0.10, 0.30, 0.35, 0.25),
+      v3_unmeasured_confounding = 0.70,
+      v3_capture_race_ethnicity = TRUE,
       age_shift_years = 0.0,
       latent_shift = c(0.30, 0.35, 0.15, 0.20, 0.40),
       site = list(
@@ -326,6 +342,10 @@
     ),
     nordic_linked = list(
       age_dist = "eu_gp",
+      v3_age_dist = "eu_gp",
+      v3_prescribing_shift = c(-0.15, -0.10, -0.30, -0.20),
+      v3_unmeasured_confounding = 0.35,
+      v3_capture_race_ethnicity = FALSE,
       age_shift_years = 0.0,
       latent_shift = c(-0.05, -0.05, -0.05, -0.05, -0.05),
       site = list(
@@ -359,17 +379,21 @@
     calendar_end,
     background_cloud,
     allow_int64_keys = FALSE) {
+  is_v3 <- as.integer(dgp_version) >= 3L
   if (mode == "coupled") {
     age_dist <- "general_adult"
     age_shift <- 0.0
     latent_shift <- c(0.0, 0.0, 0.0, 0.0, 0.0)
   } else {
-    age_dist <- archetype_def$age_dist
+    age_dist <- if (is_v3) archetype_def$v3_age_dist else archetype_def$age_dist
     age_shift <- archetype_def$age_shift_years
     latent_shift <- archetype_def$latent_shift
   }
 
   site_cfg <- archetype_def$site
+  if (is_v3) {
+    site_cfg$capture_race_ethnicity <- isTRUE(archetype_def$v3_capture_race_ethnicity)
+  }
   site_cfg$calendar_shocks <- list()
   site_cfg$quirks <- list(
     drop_unit_concept_id = FALSE,
@@ -384,6 +408,20 @@
     reverse_miscode_prob = 0.0,
     ascertainment_scale = 1.0
   )
+
+  clinical_cfg <- list(
+    model = "general_population",
+    unmeasured_confounding = if (is_v3 && mode != "coupled") archetype_def$v3_unmeasured_confounding else 0.5,
+    negative_control_count = .json_uint(25L, "negative_control_count", allow_zero = TRUE),
+    background_cloud_size = .json_uint(background_cloud, "backgroundCloud", allow_zero = TRUE),
+    baseline_hazard_multiplier = 1.0,
+    chronic_recognition_lag_days = 0.0,
+    calendar_shocks = list(),
+    overrides = list()
+  )
+  if (is_v3 && mode != "coupled") {
+    clinical_cfg$prescribing_shift <- as.numeric(archetype_def$v3_prescribing_shift)
+  }
 
   list(
     schema_version = .json_uint(1L, "schema_version"),
@@ -403,16 +441,7 @@
       latent_shift = as.numeric(latent_shift),
       person_id_offset = .json_uint(person_id_offset, "person_id_offset", max_str = "9223372036854775807", allow_zero = TRUE)
     ),
-    clinical = list(
-      model = "general_population",
-      unmeasured_confounding = 0.5,
-      negative_control_count = .json_uint(25L, "negative_control_count", allow_zero = TRUE),
-      background_cloud_size = .json_uint(background_cloud, "backgroundCloud", allow_zero = TRUE),
-      baseline_hazard_multiplier = 1.0,
-      chronic_recognition_lag_days = 0.0,
-      calendar_shocks = list(),
-      overrides = list()
-    ),
+    clinical = clinical_cfg,
     site = site_cfg,
     vocab = list(
       tier = "core",
