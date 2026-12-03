@@ -9,9 +9,12 @@ from omopsim import _native, cohorts
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
 from omopsim.clinical import (
     KNOWN_PATHWAYS,
+    CausalScenarioConfig,
     ClinicalCalendarShock,
     ClinicalModel,
+    CustomTcoPathway,
     DrugUtilizationConfig,
+    NonlinearHazardConfig,
     PathwayOverride,
     SccsScenarioConfig,
 )
@@ -24,7 +27,7 @@ from omopsim.cohorts import (
     load_cohort_json,
 )
 from omopsim.io import load_parquet_into_duckdb, load_parquet_into_sqlite
-from omopsim.oracle import OracleHandle
+from omopsim.oracle import MarginalEffectReport, OracleHandle
 from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
 from omopsim.site import EtlQuirks, MisclassificationProfile, SiteCalendarShock, SiteProfile
@@ -72,16 +75,20 @@ def __dir__() -> list[str]:
 __all__ = [
     "KNOWN_PATHWAYS",
     "SITE_ARCHETYPES",
+    "CausalScenarioConfig",
     "ClinicalCalendarShock",
     "ClinicalModel",
     "CohortDefinitionMeta",
     "CompiledAthenaSummary",
+    "CustomTcoPathway",
     "DrugUtilizationConfig",
     "EtlQuirks",
+    "MarginalEffectReport",
     "MisclassificationProfile",
     "NetworkRun",
     "NetworkSimulation",
     "NetworkSite",
+    "NonlinearHazardConfig",
     "OmopsimError",
     "OracleHandle",
     "PathwayOverride",

@@ -19,6 +19,7 @@ use crate::biology::{
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::sigmoid;
+use crate::ou_labs::{det_day_normal, exp_relax, TAU_LDL_DAYS, TAU_SBP_DAYS};
 use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 use crate::vocab_index::VocabIndex;
@@ -1063,6 +1064,7 @@ pub fn project_to_omop(
     let mut site_bg_rng = mk_site(FeatureTag::SiteBackgroundConditions);
     let mut site_mc_rng = mk_site(FeatureTag::SiteMisclassification);
     let mut site_sccs_rng = mk_site(FeatureTag::SiteSccs);
+    let mut site_custom_tco_rng = mk_site(FeatureTag::SiteCustomTco);
     let mut active_chronic_observed: Vec<(i32, i32, i32, i32, i32, Cow<'static, str>)> = Vec::new();
     for c in &latent.conditions {
         let crng: &mut Pcg64 = if !v2 {
@@ -1073,6 +1075,8 @@ pub fn project_to_omop(
             &mut site_nc_rng
         } else if c.pathway == "sccs" {
             &mut site_sccs_rng
+        } else if c.pathway == "custom_tco" {
+            &mut site_custom_tco_rng
         } else {
             &mut site_cond_rng
         };
@@ -1461,6 +1465,8 @@ pub fn project_to_omop(
             &mut site_bg_tx_rng
         } else if is_sccs_tx {
             &mut site_sccs_rng
+        } else if t.pathway == "custom_tco" {
+            &mut site_custom_tco_rng
         } else {
             &mut site_tx_rng
         };
@@ -2055,7 +2061,42 @@ pub fn project_to_omop(
     if v2 {
         *rng = mk_site(FeatureTag::SiteLabs);
     }
-    let ou_field = BioOuField::new(spec.seed, latent.person_id, cal_start, cal_end, bio_lab_rng);
+    let legacy_ou_field = if latent.ou_chain.is_none() {
+        Some(BioOuField::new(
+            spec.seed,
+            latent.person_id,
+            cal_start,
+            cal_end,
+            bio_lab_rng,
+        ))
+    } else {
+        None
+    };
+    let earliest_cond = |cid: i32| -> Option<i32> {
+        latent
+            .conditions
+            .iter()
+            .filter(|c| c.concept_id == cid)
+            .map(|c| c.onset_day)
+            .min()
+    };
+    let earliest_tx_any = |ings: &[i32]| -> Option<i32> {
+        latent
+            .treatments
+            .iter()
+            .filter(|t| ings.contains(&t.ingredient_concept_id))
+            .map(|t| t.start_day)
+            .min()
+    };
+    let htn_onset_opt = earliest_cond(COND_HTN);
+    let t2dm_onset_opt = earliest_cond(COND_T2DM);
+    let ckd_onset_opt = earliest_cond(COND_CKD);
+    let bp_start_opt =
+        earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN]);
+    let met_start_opt = earliest_tx_any(&[DRUG_METFORMIN.1]);
+    let dm2_start_opt = earliest_tx_any(&[DRUG_EMPAGLIFLOZIN.1, DRUG_GLIPIZIDE.1]);
+    let statin_start_opt = earliest_tx_any(&[DRUG_ATORVASTATIN.1]);
+
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
     let is_female = latent.gender_concept_id == GENDER_FEMALE;
 
@@ -2086,21 +2127,134 @@ pub fn project_to_omop(
                 && c.onset_day <= pl.day
                 && pl.day - c.onset_day <= 7
         });
-        let bio_val = ou_field.sample(
-            pl.lab,
-            &latent,
-            pl.day,
-            has_htn,
-            has_t2dm,
-            has_ckd,
-            acute_gibleed,
-            acute_ami,
-            acute_inf,
-            on_bp,
-            on_met,
-            on_dm2,
-            on_statin,
-        );
+        let bio_val = if let Some(ref ou_chain) = latent.ou_chain {
+            // Strictly forward-adapted left-knot OU evaluation + smooth exponential-filtered m(t)
+            // (ZERO future-knot peeking!).
+            let age =
+                ((i64::from(pl.day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
+            let raw = match pl.lab.concept_id {
+                c if c == LAB_CRP.concept_id => {
+                    let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
+                    let base =
+                        1.5 + 1.2 * latent.u[3].max(0.0) + if acute_inf { 68.0 } else { 0.0 };
+                    (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0)
+                }
+                c if c == LAB_TROPONIN.concept_id => {
+                    let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
+                    if acute_ami {
+                        (450.0 + 380.0 * z.abs()).clamp(1.0, 25_000.0)
+                    } else {
+                        (5.0 + 4.5 * z.abs()).clamp(1.0, 25_000.0)
+                    }
+                }
+                3038553 => {
+                    let r = ou_chain.forward_adapted_residual(0, pl.day, spec.seed, latent.person_id);
+                    let mu = 26.2
+                        + 3.2 * latent.u[0]
+                        + 2.5 * exp_relax(pl.day, t2dm_onset_opt, 180.0)
+                        + 0.04 * (age - 50.0);
+                    (mu + r).clamp(14.0, 62.0)
+                }
+                3004249 => ou_chain.sbp_at(
+                    pl.day,
+                    latent.birth_day,
+                    latent.u,
+                    htn_onset_opt,
+                    bp_start_opt,
+                    false,
+                    spec.seed,
+                    latent.person_id,
+                ),
+                3012888 => {
+                    let r = ou_chain.forward_adapted_residual(2, pl.day, spec.seed, latent.person_id);
+                    let sbp = ou_chain.sbp_at(
+                        pl.day,
+                        latent.birth_day,
+                        latent.u,
+                        htn_onset_opt,
+                        bp_start_opt,
+                        false,
+                        spec.seed,
+                        latent.person_id,
+                    );
+                    let mu = 76.0
+                        + 4.5 * latent.u[0]
+                        + 9.5 * exp_relax(pl.day, htn_onset_opt, TAU_SBP_DAYS)
+                        - 6.0 * exp_relax(pl.day, bp_start_opt, TAU_SBP_DAYS);
+                    (mu + r).clamp(40.0, 135.0).min((sbp - 20.0).max(40.0))
+                }
+                3004410 => ou_chain.hba1c_at(
+                    pl.day,
+                    latent.u,
+                    t2dm_onset_opt,
+                    met_start_opt,
+                    dm2_start_opt,
+                    false,
+                    spec.seed,
+                    latent.person_id,
+                ),
+                3016723 => {
+                    ou_chain
+                        .scr_and_egfr_at(
+                            pl.day,
+                            latent.birth_day,
+                            is_female,
+                            latent.u,
+                            ckd_onset_opt,
+                            false,
+                            spec.seed,
+                            latent.person_id,
+                        )
+                        .0
+                }
+                1619025 => {
+                    ou_chain
+                        .scr_and_egfr_at(
+                            pl.day,
+                            latent.birth_day,
+                            is_female,
+                            latent.u,
+                            ckd_onset_opt,
+                            false,
+                            spec.seed,
+                            latent.person_id,
+                        )
+                        .1
+                }
+                3028288 => {
+                    let r = ou_chain.forward_adapted_residual(5, pl.day, spec.seed, latent.person_id);
+                    let mu = 112.0
+                        + 22.0 * latent.u[0]
+                        - 35.0 * exp_relax(pl.day, statin_start_opt, TAU_LDL_DAYS);
+                    (mu + r).clamp(30.0, 290.0)
+                }
+                3000963 => {
+                    let r = ou_chain.forward_adapted_residual(6, pl.day, spec.seed, latent.person_id);
+                    let mu = (if is_female { 13.3 } else { 14.8 })
+                        - 0.45 * latent.u[4]
+                        - if acute_gibleed { 3.8 } else { 0.0 };
+                    (mu + r).clamp(5.0, 20.0)
+                }
+                _ => 0.5 * (pl.lab.range_low + pl.lab.range_high),
+            };
+            (raw * 100.0).round() / 100.0
+        } else {
+            legacy_ou_field.as_ref().unwrap().sample(
+                pl.lab,
+                &latent,
+                pl.day,
+                has_htn,
+                has_t2dm,
+                has_ckd,
+                acute_gibleed,
+                acute_ami,
+                acute_inf,
+                on_bp,
+                on_met,
+                on_dm2,
+                on_statin,
+            )
+        };
         let observed_val = if rng.next_bernoulli(spec.site.lab_value_completeness) {
             Some(bio_val)
         } else {

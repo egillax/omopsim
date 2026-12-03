@@ -476,6 +476,327 @@ class SccsScenarioConfig:
         }
 
 
+MAX_CUSTOM_TCOS: int = 16
+_CUSTOM_TCO_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+
+
+@dataclass(frozen=True, slots=True)
+class NonlinearHazardConfig:
+    """Adapted left-knot OU biomarker-coupled nonlinear hinge + interaction hazards."""
+
+    enabled: bool = False
+    hba1c_hinge_coef: float = 0.28
+    sbp_hinge_coef: float = 0.14
+    egfr_hinge_coef: float = 0.25
+    interaction_coef: float = 0.08
+
+    def __post_init__(self) -> None:
+        for lbl, val, lo, hi in (
+            ("hba1c_hinge_coef", self.hba1c_hinge_coef, 0.0, 2.0),
+            ("sbp_hinge_coef", self.sbp_hinge_coef, 0.0, 2.0),
+            ("egfr_hinge_coef", self.egfr_hinge_coef, 0.0, 2.0),
+            ("interaction_coef", self.interaction_coef, -2.0, 2.0),
+        ):
+            if not math.isfinite(val) or not lo <= val <= hi:
+                raise SpecificationError(
+                    f"NonlinearHazardConfig.{lbl} must be finite and in [{lo}, {hi}], got {val}"
+                )
+
+    @classmethod
+    def disabled(cls) -> NonlinearHazardConfig:
+        """Return a disabled nonlinear lab-hazard config."""
+        return cls()
+
+    @classmethod
+    def default_coupled(cls) -> NonlinearHazardConfig:
+        """Return calibrated nonlinear lab-coupled hazards (HbA1c, SBP, eGFR + interaction)."""
+        return cls(enabled=True)
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> NonlinearHazardConfig:
+        """Reconstruct a validated ``NonlinearHazardConfig`` from a dictionary."""
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            hba1c_hinge_coef=float(data.get("hba1c_hinge_coef", 0.28)),
+            sbp_hinge_coef=float(data.get("sbp_hinge_coef", 0.14)),
+            egfr_hinge_coef=float(data.get("egfr_hinge_coef", 0.25)),
+            interaction_coef=float(data.get("interaction_coef", 0.08)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``NonlinearHazardSpec`` dictionary."""
+        return {
+            "enabled": self.enabled,
+            "hba1c_hinge_coef": float(self.hba1c_hinge_coef),
+            "sbp_hinge_coef": float(self.sbp_hinge_coef),
+            "egfr_hinge_coef": float(self.egfr_hinge_coef),
+            "interaction_coef": float(self.interaction_coef),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CausalScenarioConfig:
+    """Non-proportional hazards (piecewise changepoint) and HTE treatment-effect modifiers."""
+
+    enabled: bool = False
+    pathway: str = "oa_nsaid_gibleed"
+    early_log_hr: float | None = None
+    late_log_hr: float | None = None
+    changepoint_days: int = 90
+    hte_age_slope: float = 0.0
+    hte_female_shift: float = 0.0
+    hte_u1_slope: float = 0.0
+    hte_ulcer_shift: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.pathway not in {"oa_nsaid_gibleed", "afib_stroke"}:
+            raise SpecificationError(
+                f"CausalScenarioConfig.pathway must be 'oa_nsaid_gibleed' or 'afib_stroke', "
+                f"got {self.pathway!r}"
+            )
+        if isinstance(self.changepoint_days, bool) or not 1 <= self.changepoint_days <= 3650:
+            raise SpecificationError(
+                f"CausalScenarioConfig.changepoint_days must be in 1..=3650, "
+                f"got {self.changepoint_days}"
+            )
+        for lbl, opt in (("early_log_hr", self.early_log_hr), ("late_log_hr", self.late_log_hr)):
+            if opt is not None and (not math.isfinite(opt) or not -10.0 <= opt <= 10.0):
+                raise SpecificationError(
+                    f"CausalScenarioConfig.{lbl} must be finite and in [-10, 10], got {opt}"
+                )
+        for lbl, val in (
+            ("hte_age_slope", self.hte_age_slope),
+            ("hte_female_shift", self.hte_female_shift),
+            ("hte_u1_slope", self.hte_u1_slope),
+            ("hte_ulcer_shift", self.hte_ulcer_shift),
+        ):
+            if not math.isfinite(val) or not -5.0 <= val <= 5.0:
+                raise SpecificationError(
+                    f"CausalScenarioConfig.{lbl} must be finite and in [-5, 5], got {val}"
+                )
+
+    @classmethod
+    def disabled(cls) -> CausalScenarioConfig:
+        """Return a disabled non-PH / HTE causal scenario config."""
+        return cls()
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> CausalScenarioConfig:
+        """Reconstruct a validated ``CausalScenarioConfig`` from a dictionary."""
+        raw_early = data.get("early_log_hr")
+        raw_late = data.get("late_log_hr")
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            pathway=str(data.get("pathway", "oa_nsaid_gibleed")),
+            early_log_hr=None if raw_early is None else float(raw_early),
+            late_log_hr=None if raw_late is None else float(raw_late),
+            changepoint_days=int(data.get("changepoint_days", 90)),
+            hte_age_slope=float(data.get("hte_age_slope", 0.0)),
+            hte_female_shift=float(data.get("hte_female_shift", 0.0)),
+            hte_u1_slope=float(data.get("hte_u1_slope", 0.0)),
+            hte_ulcer_shift=float(data.get("hte_ulcer_shift", 0.0)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``CausalScenarioSpec`` dictionary."""
+        return {
+            "enabled": self.enabled,
+            "pathway": self.pathway,
+            "early_log_hr": None if self.early_log_hr is None else float(self.early_log_hr),
+            "late_log_hr": None if self.late_log_hr is None else float(self.late_log_hr),
+            "changepoint_days": self.changepoint_days,
+            "hte_age_slope": float(self.hte_age_slope),
+            "hte_female_shift": float(self.hte_female_shift),
+            "hte_u1_slope": float(self.hte_u1_slope),
+            "hte_ulcer_shift": float(self.hte_ulcer_shift),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CustomTcoPathway:
+    """Declarative custom Target-Comparator-Outcome (TCO) pathway with exact Oracle support."""
+
+    name: str
+    target_drug_concept_id: int
+    target_ingredient_concept_id: int
+    comparator_drug_concept_id: int
+    comparator_ingredient_concept_id: int
+    outcome_concept_id: int
+    initiation_annual_rate: float = 0.12
+    propensity_intercept: float = 0.0
+    propensity_age_coef: float = 0.0
+    propensity_u1_coef: float = 0.0
+    propensity_u_unobs_coef: float = 0.0
+    baseline_outcome_annual_rate: float = 0.02
+    outcome_age_coef: float = 0.0
+    outcome_u1_coef: float = 0.0
+    outcome_u_unobs_coef: float = 0.0
+    true_log_hr: float = 0.0
+    early_log_hr: float | None = None
+    late_log_hr: float | None = None
+    changepoint_days: int = 90
+    hte_age_slope: float = 0.0
+    hte_female_shift: float = 0.0
+    treatment_stop_annual_rate: float = 0.50
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not _CUSTOM_TCO_NAME_RE.match(self.name):
+            raise SpecificationError(
+                f"CustomTcoPathway.name must match ^[a-z][a-z0-9_]{{0,47}}$, got {self.name!r}"
+            )
+        for lbl, cid in (
+            ("target_drug_concept_id", self.target_drug_concept_id),
+            ("target_ingredient_concept_id", self.target_ingredient_concept_id),
+            ("comparator_drug_concept_id", self.comparator_drug_concept_id),
+            ("comparator_ingredient_concept_id", self.comparator_ingredient_concept_id),
+            ("outcome_concept_id", self.outcome_concept_id),
+        ):
+            if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+                raise SpecificationError(
+                    f"CustomTcoPathway.{lbl} must be a positive int, got {cid!r}"
+                )
+        if self.target_ingredient_concept_id == self.comparator_ingredient_concept_id:
+            raise SpecificationError(
+                "CustomTcoPathway target and comparator ingredient_concept_id must differ"
+            )
+        if (
+            not math.isfinite(self.initiation_annual_rate)
+            or not 0.0 <= self.initiation_annual_rate <= 5.0
+        ):
+            raise SpecificationError(
+                f"initiation_annual_rate must be finite and in [0, 5], "
+                f"got {self.initiation_annual_rate}"
+            )
+        if (
+            not math.isfinite(self.baseline_outcome_annual_rate)
+            or not 0.0 <= self.baseline_outcome_annual_rate <= 5.0
+        ):
+            raise SpecificationError(
+                f"baseline_outcome_annual_rate must be finite and in [0, 5], "
+                f"got {self.baseline_outcome_annual_rate}"
+            )
+        if (
+            not math.isfinite(self.treatment_stop_annual_rate)
+            or not 0.0 <= self.treatment_stop_annual_rate <= 10.0
+        ):
+            raise SpecificationError(
+                f"treatment_stop_annual_rate must be finite and in [0, 10], "
+                f"got {self.treatment_stop_annual_rate}"
+            )
+        if not math.isfinite(self.true_log_hr) or not -10.0 <= self.true_log_hr <= 10.0:
+            raise SpecificationError(
+                f"true_log_hr must be finite and in [-10, 10], got {self.true_log_hr}"
+            )
+        for lbl, opt in (("early_log_hr", self.early_log_hr), ("late_log_hr", self.late_log_hr)):
+            if opt is not None and (not math.isfinite(opt) or not -10.0 <= opt <= 10.0):
+                raise SpecificationError(f"{lbl} must be finite and in [-10, 10], got {opt}")
+        if isinstance(self.changepoint_days, bool) or not 1 <= self.changepoint_days <= 3650:
+            raise SpecificationError(
+                f"changepoint_days must be in 1..=3650, got {self.changepoint_days}"
+            )
+        for lbl, val in (
+            ("propensity_intercept", self.propensity_intercept),
+            ("propensity_age_coef", self.propensity_age_coef),
+            ("propensity_u1_coef", self.propensity_u1_coef),
+            ("propensity_u_unobs_coef", self.propensity_u_unobs_coef),
+            ("outcome_age_coef", self.outcome_age_coef),
+            ("outcome_u1_coef", self.outcome_u1_coef),
+            ("outcome_u_unobs_coef", self.outcome_u_unobs_coef),
+            ("hte_age_slope", self.hte_age_slope),
+            ("hte_female_shift", self.hte_female_shift),
+        ):
+            if not math.isfinite(val) or not -5.0 <= val <= 5.0:
+                raise SpecificationError(f"{lbl} must be finite and in [-5, 5], got {val}")
+
+    @classmethod
+    def positive_control(
+        cls,
+        name: str,
+        *,
+        true_hr: float,
+        target_drug_concept_id: int = 1_551_170,
+        target_ingredient_concept_id: int = 1_551_099,
+        comparator_drug_concept_id: int = 19_073_187,
+        comparator_ingredient_concept_id: int = 1_713_332,
+        outcome_concept_id: int = 4_245_975,
+        initiation_annual_rate: float = 0.18,
+        baseline_outcome_annual_rate: float = 0.03,
+        treatment_stop_annual_rate: float = 0.35,
+    ) -> CustomTcoPathway:
+        """Build a declarative positive-control TCO pathway with known exact ``true_hr``."""
+        if not math.isfinite(true_hr) or true_hr <= 0.0:
+            raise SpecificationError(f"true_hr must be finite and > 0, got {true_hr}")
+        return cls(
+            name=name,
+            target_drug_concept_id=target_drug_concept_id,
+            target_ingredient_concept_id=target_ingredient_concept_id,
+            comparator_drug_concept_id=comparator_drug_concept_id,
+            comparator_ingredient_concept_id=comparator_ingredient_concept_id,
+            outcome_concept_id=outcome_concept_id,
+            initiation_annual_rate=initiation_annual_rate,
+            baseline_outcome_annual_rate=baseline_outcome_annual_rate,
+            true_log_hr=math.log(true_hr),
+            treatment_stop_annual_rate=treatment_stop_annual_rate,
+        )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> CustomTcoPathway:
+        """Reconstruct a validated ``CustomTcoPathway`` from a dictionary."""
+        raw_early = data.get("early_log_hr")
+        raw_late = data.get("late_log_hr")
+        return cls(
+            name=str(data["name"]),
+            target_drug_concept_id=int(data["target_drug_concept_id"]),
+            target_ingredient_concept_id=int(data["target_ingredient_concept_id"]),
+            comparator_drug_concept_id=int(data["comparator_drug_concept_id"]),
+            comparator_ingredient_concept_id=int(data["comparator_ingredient_concept_id"]),
+            outcome_concept_id=int(data["outcome_concept_id"]),
+            initiation_annual_rate=float(data.get("initiation_annual_rate", 0.12)),
+            propensity_intercept=float(data.get("propensity_intercept", 0.0)),
+            propensity_age_coef=float(data.get("propensity_age_coef", 0.0)),
+            propensity_u1_coef=float(data.get("propensity_u1_coef", 0.0)),
+            propensity_u_unobs_coef=float(data.get("propensity_u_unobs_coef", 0.0)),
+            baseline_outcome_annual_rate=float(data.get("baseline_outcome_annual_rate", 0.02)),
+            outcome_age_coef=float(data.get("outcome_age_coef", 0.0)),
+            outcome_u1_coef=float(data.get("outcome_u1_coef", 0.0)),
+            outcome_u_unobs_coef=float(data.get("outcome_u_unobs_coef", 0.0)),
+            true_log_hr=float(data.get("true_log_hr", 0.0)),
+            early_log_hr=None if raw_early is None else float(raw_early),
+            late_log_hr=None if raw_late is None else float(raw_late),
+            changepoint_days=int(data.get("changepoint_days", 90)),
+            hte_age_slope=float(data.get("hte_age_slope", 0.0)),
+            hte_female_shift=float(data.get("hte_female_shift", 0.0)),
+            treatment_stop_annual_rate=float(data.get("treatment_stop_annual_rate", 0.50)),
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``CustomTcoSpec`` dictionary."""
+        return {
+            "name": self.name,
+            "target_drug_concept_id": self.target_drug_concept_id,
+            "target_ingredient_concept_id": self.target_ingredient_concept_id,
+            "comparator_drug_concept_id": self.comparator_drug_concept_id,
+            "comparator_ingredient_concept_id": self.comparator_ingredient_concept_id,
+            "outcome_concept_id": self.outcome_concept_id,
+            "initiation_annual_rate": float(self.initiation_annual_rate),
+            "propensity_intercept": float(self.propensity_intercept),
+            "propensity_age_coef": float(self.propensity_age_coef),
+            "propensity_u1_coef": float(self.propensity_u1_coef),
+            "propensity_u_unobs_coef": float(self.propensity_u_unobs_coef),
+            "baseline_outcome_annual_rate": float(self.baseline_outcome_annual_rate),
+            "outcome_age_coef": float(self.outcome_age_coef),
+            "outcome_u1_coef": float(self.outcome_u1_coef),
+            "outcome_u_unobs_coef": float(self.outcome_u_unobs_coef),
+            "true_log_hr": float(self.true_log_hr),
+            "early_log_hr": None if self.early_log_hr is None else float(self.early_log_hr),
+            "late_log_hr": None if self.late_log_hr is None else float(self.late_log_hr),
+            "changepoint_days": self.changepoint_days,
+            "hte_age_slope": float(self.hte_age_slope),
+            "hte_female_shift": float(self.hte_female_shift),
+            "treatment_stop_annual_rate": float(self.treatment_stop_annual_rate),
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class ClinicalModel:
     """Unified general-population Layer-1 clinical biology model.
@@ -508,6 +829,9 @@ class ClinicalModel:
     calendar_shocks: tuple[ClinicalCalendarShock, ...] = ()
     drug_utilization: DrugUtilizationConfig = DrugUtilizationConfig()
     sccs: SccsScenarioConfig = SccsScenarioConfig()
+    nonlinear_hazards: NonlinearHazardConfig = NonlinearHazardConfig()
+    causal_scenario: CausalScenarioConfig = CausalScenarioConfig()
+    custom_tcos: tuple[CustomTcoPathway, ...] = ()
     overrides: tuple[PathwayOverride, ...] = ()
 
     def __post_init__(self) -> None:
@@ -586,6 +910,15 @@ class ClinicalModel:
             if ov.pathway in seen:
                 raise SpecificationError(f"Duplicate PathwayOverride for pathway {ov.pathway!r}")
             seen.add(ov.pathway)
+        if len(self.custom_tcos) > MAX_CUSTOM_TCOS:
+            raise SpecificationError(
+                f"custom_tcos length ({len(self.custom_tcos)}) exceeds maximum {MAX_CUSTOM_TCOS}"
+            )
+        seen_tco: set[str] = set()
+        for tco in self.custom_tcos:
+            if tco.name in seen_tco:
+                raise SpecificationError(f"Duplicate CustomTcoPathway name {tco.name!r}")
+            seen_tco.add(tco.name)
 
     @classmethod
     def general_population(
@@ -601,6 +934,9 @@ class ClinicalModel:
         calendar_shocks: tuple[ClinicalCalendarShock, ...] = (),
         drug_utilization: DrugUtilizationConfig = DrugUtilizationConfig(),
         sccs: SccsScenarioConfig = SccsScenarioConfig(),
+        nonlinear_hazards: NonlinearHazardConfig = NonlinearHazardConfig(),
+        causal_scenario: CausalScenarioConfig = CausalScenarioConfig(),
+        custom_tcos: tuple[CustomTcoPathway, ...] = (),
     ) -> ClinicalModel:
         """Return the default unified general-population clinical model."""
         return cls(
@@ -615,6 +951,9 @@ class ClinicalModel:
             calendar_shocks=calendar_shocks,
             drug_utilization=drug_utilization,
             sccs=sccs,
+            nonlinear_hazards=nonlinear_hazards,
+            causal_scenario=causal_scenario,
+            custom_tcos=custom_tcos,
         )
 
     @classmethod
@@ -644,6 +983,18 @@ class ClinicalModel:
         raw_sccs = data.get("sccs") or {}
         if not isinstance(raw_sccs, dict):
             raise SpecificationError("clinical.sccs must be a mapping")
+        raw_nl = data.get("nonlinear_hazards") or {}
+        if not isinstance(raw_nl, dict):
+            raise SpecificationError("clinical.nonlinear_hazards must be a mapping")
+        raw_cs = data.get("causal_scenario") or {}
+        if not isinstance(raw_cs, dict):
+            raise SpecificationError("clinical.causal_scenario must be a mapping")
+        raw_tcos = data.get("custom_tcos", ())
+        if not isinstance(raw_tcos, (list, tuple)):
+            raise SpecificationError(
+                "clinical.custom_tcos must be a list of CustomTcoPathway dicts"
+            )
+        custom_tcos = tuple(CustomTcoPathway.from_spec_dict(t) for t in raw_tcos)
         return cls(
             model=str(data.get("model", "general_population")),
             unmeasured_confounding=float(data.get("unmeasured_confounding", 0.5)),
@@ -656,6 +1007,9 @@ class ClinicalModel:
             calendar_shocks=calendar_shocks,
             drug_utilization=DrugUtilizationConfig.from_spec_dict(raw_dus),
             sccs=SccsScenarioConfig.from_spec_dict(raw_sccs),
+            nonlinear_hazards=NonlinearHazardConfig.from_spec_dict(raw_nl),
+            causal_scenario=CausalScenarioConfig.from_spec_dict(raw_cs),
+            custom_tcos=custom_tcos,
             overrides=overrides,
         )
 
@@ -685,6 +1039,19 @@ class ClinicalModel:
         """Return a new ``ClinicalModel`` with updated SCCS benchmark scenario settings."""
         return replace(self, sccs=config)
 
+    def with_nonlinear_hazards(self, config: NonlinearHazardConfig) -> ClinicalModel:
+        """Return a new ``ClinicalModel`` with updated adapted-OU nonlinear hazard settings."""
+        return replace(self, nonlinear_hazards=config)
+
+    def with_causal_scenario(self, config: CausalScenarioConfig) -> ClinicalModel:
+        """Return a new ``ClinicalModel`` with updated non-PH / HTE causal scenario settings."""
+        return replace(self, causal_scenario=config)
+
+    def with_custom_tco(self, pathway: CustomTcoPathway) -> ClinicalModel:
+        """Return a new ``ClinicalModel`` adding or replacing a declarative ``CustomTcoPathway``."""
+        kept = tuple(t for t in self.custom_tcos if t.name != pathway.name)
+        return replace(self, custom_tcos=(*kept, pathway))
+
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``ClinicalSpec`` dictionary."""
         return {
@@ -703,5 +1070,8 @@ class ClinicalModel:
             "calendar_shocks": [sh.to_spec_dict() for sh in self.calendar_shocks],
             "drug_utilization": self.drug_utilization.to_spec_dict(),
             "sccs": self.sccs.to_spec_dict(),
+            "nonlinear_hazards": self.nonlinear_hazards.to_spec_dict(),
+            "causal_scenario": self.causal_scenario.to_spec_dict(),
+            "custom_tcos": [t.to_spec_dict() for t in self.custom_tcos],
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }
