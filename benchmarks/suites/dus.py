@@ -46,8 +46,14 @@ def _observed_gap_persistence(
     *,
     ingredient_id: int,
     gaps: tuple[int, ...] = (30, 90),
+    washout_days: int = 90,
 ) -> dict[int, tuple[float, float, int]]:
     """Estimate 180d and 365d persistence under permissible refill gaps from CDM fills.
+
+    Restricts to incident initiators with at least ``washout_days`` of prior continuous
+    enrollment before their first observed dispensing, halts refill chaining at the
+    containing observation period end (``s_k > obs_end``), and caps ``run_end`` at
+    ``obs_end`` so disconnected multi-spell claims are never bridged.
 
     Returns a mapping ``gap_days -> (p180, p365, n_initiators)``.
     """
@@ -60,6 +66,8 @@ def _observed_gap_persistence(
                     AS start_day,
                 DATE_DIFF('day', DATE '1970-01-01', de.drug_exposure_end_date)::INTEGER
                     AS end_day,
+                DATE_DIFF('day', DATE '1970-01-01', op.observation_period_start_date)::INTEGER
+                    AS obs_start_day,
                 DATE_DIFF('day', DATE '1970-01-01', op.observation_period_end_date)::INTEGER
                     AS obs_end_day
             FROM drug_exposure de
@@ -71,29 +79,38 @@ def _observed_gap_persistence(
              AND de.drug_exposure_start_date BETWEEN op.observation_period_start_date
                                                  AND op.observation_period_end_date
         )
-        SELECT person_id, start_day, end_day, obs_end_day
+        SELECT person_id, start_day, end_day, obs_start_day, obs_end_day
         FROM ing_fills
         ORDER BY person_id, start_day, end_day
         """
     ).fetchall()
 
-    fills_by_pid: dict[int, list[tuple[int, int, int]]] = {}
-    for pid_raw, s_raw, e_raw, obs_raw in rows:
-        fills_by_pid.setdefault(int(pid_raw), []).append((int(s_raw), int(e_raw), int(obs_raw)))
+    fills_by_pid: dict[int, list[tuple[int, int, int, int]]] = {}
+    for pid_raw, s_raw, e_raw, obs_s_raw, obs_e_raw in rows:
+        fills_by_pid.setdefault(int(pid_raw), []).append(
+            (int(s_raw), int(e_raw), int(obs_s_raw), int(obs_e_raw))
+        )
 
-    n_init = len(fills_by_pid)
+    incident_fills: list[list[tuple[int, int, int, int]]] = [
+        fills for fills in fills_by_pid.values() if fills[0][0] - fills[0][2] >= washout_days
+    ]
+    n_init = len(incident_fills)
     results: dict[int, tuple[float, float, int]] = {}
     for gap_days in gaps:
         p180_num = 0
         p180_den = 0
         p365_num = 0
         p365_den = 0
-        for fills in fills_by_pid.values():
-            t0, run_end, obs_end = fills[0]
-            for s_k, e_k, _ in fills[1:]:
+        for fills in incident_fills:
+            t0, raw_end, _, obs_end = fills[0]
+            run_end = min(raw_end, obs_end)
+            for s_k, e_k, _, _ in fills[1:]:
+                if s_k > obs_end:
+                    break
                 if s_k <= run_end + gap_days:
-                    if e_k > run_end:
-                        run_end = e_k
+                    capped_e = min(e_k, obs_end)
+                    if capped_e > run_end:
+                        run_end = capped_e
                 else:
                     break
             dur = max(1, run_end - t0 + 1)
@@ -120,13 +137,19 @@ def _observed_switch_rate(
     from_ingredient_id: int,
     to_ingredient_id: int,
 ) -> tuple[float, int, int]:
-    """Estimate observed class-switch proportion from CDM ``drug_era``."""
+    """Estimate observed class-switch proportion from CDM ``drug_era``.
+
+    Requires index-drug discontinuation followed by target-drug initiation within the
+    switch window ``[from_stop - 30d, from_stop + 90d]`` so concurrent incidental
+    background dispensings (e.g. background Losartan) do not inflate switch rates.
+    """
     row = con.execute(
         f"""
         WITH from_init AS (
             SELECT
                 person_id,
-                MIN(drug_era_start_date) AS from_start
+                MIN(drug_era_start_date) AS from_start,
+                MAX(drug_era_end_date) AS from_stop
             FROM drug_era
             WHERE drug_concept_id = {from_ingredient_id}
             GROUP BY person_id
@@ -138,6 +161,8 @@ def _observed_switch_rate(
               ON de.person_id = f.person_id
              AND de.drug_concept_id = {to_ingredient_id}
              AND de.drug_era_start_date > f.from_start
+             AND de.drug_era_start_date >= f.from_stop - INTERVAL '30 DAY'
+             AND de.drug_era_start_date <= f.from_stop + INTERVAL '90 DAY'
         )
         SELECT
             COUNT(*)::BIGINT AS n_elig,

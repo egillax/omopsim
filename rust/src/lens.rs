@@ -142,6 +142,8 @@ fn condition_source_mapping(concept_id: i32, day: i32, icd_switch_day: i32) -> (
         139900 => (35208543, "L50.9", 44833802, "708.9"),
         440358 => (0, "D17.9", 44832175, "214.9"),
         195562 => (1569665, "K64.9", 44831267, "455.6"),
+        crate::sccs::DEFAULT_SCCS_OUTCOME_CONCEPT => (0, "K72.90", 0, "570"),
+        374_022 => (0, "G81.90", 0, "342.90"),
         c if c >= BG_COND_BASE_ID => (0, "BG_CODE", 0, "BG_CODE"),
         _ => (0, "UNMAPPED", 0, "UNMAPPED"),
     };
@@ -173,6 +175,14 @@ pub struct VisitRec {
     pub visit_type_concept_id: i32,
     pub provider_id: i64,
     pub care_site_id: i64,
+    /// Anchor condition concept ID that initiated this hospitalization (persisted directly
+    /// on the visit so GP delayed-discharge OP coding never erases the IP primary anchor).
+    pub primary_anchor_cid: Option<i32>,
+    /// Layer-1 biological onset day of the primary hospitalization anchor condition.
+    pub primary_onset_day: Option<i32>,
+    /// If the index hospitalization diagnosis was reverse-miscoded, records its mimic offset
+    /// so any 30-day readmission remains consistent with `reverse_miscode_fn`.
+    pub primary_mimic_offset: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +264,7 @@ pub struct MeasurementRec {
     pub range_high: Option<f64>,
     pub provider_id: i64,
     pub visit_local_idx: usize,
+    pub visit_detail_local_idx: Option<usize>,
     pub source_value: &'static str,
     pub unit_source_value: Option<&'static str>,
 }
@@ -282,15 +293,16 @@ pub struct ProcedureRec {
 
 #[derive(Clone, Debug)]
 pub struct OracleOnsetRec {
-    pub pathway: &'static str,
+    pub pathway: Cow<'static, str>,
     pub concept_id: i32,
     pub true_onset_day: i32,
+    pub recognition_day: i32,
     pub first_observed_day: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct OracleTreatmentRec {
-    pub pathway: &'static str,
+    pub pathway: Cow<'static, str>,
     pub drug_concept_id: i32,
     pub ingredient_concept_id: i32,
     pub index_day: i32,
@@ -326,6 +338,7 @@ struct PendingLab {
     day: i32,
     time_of_day_sec: i32,
     visit_local_idx: usize,
+    visit_detail_local_idx: Option<usize>,
 }
 
 /// Check whether `day` falls inside any observation period, returning its `(start, end)`.
@@ -869,6 +882,9 @@ fn push_visit(
         visit_type_concept_id: visit_type,
         provider_id,
         care_site_id,
+        primary_anchor_cid: None,
+        primary_onset_day: None,
+        primary_mimic_offset: None,
     });
     (idx, end)
 }
@@ -923,9 +939,10 @@ pub fn project_to_omop(
             .conditions
             .iter()
             .map(|c| OracleOnsetRec {
-                pathway: c.pathway,
+                pathway: c.pathway.clone(),
                 concept_id: c.concept_id,
                 true_onset_day: c.onset_day,
+                recognition_day: c.recognition_day,
                 first_observed_day: None,
             })
             .collect();
@@ -933,7 +950,7 @@ pub fn project_to_omop(
             .treatments
             .iter()
             .map(|t| OracleTreatmentRec {
-                pathway: t.pathway,
+                pathway: t.pathway.clone(),
                 drug_concept_id: t.drug_concept_id,
                 ingredient_concept_id: t.ingredient_concept_id,
                 index_day: t.start_day,
@@ -1054,7 +1071,7 @@ pub fn project_to_omop(
     let primary_tx_starts: Vec<i32> = latent
         .treatments
         .iter()
-        .filter(|t| matches!(t.pathway, "oa_nsaid_gibleed" | "afib_stroke"))
+        .filter(|t| matches!(t.pathway.as_ref(), "oa_nsaid_gibleed" | "afib_stroke"))
         .map(|t| t.start_day)
         .collect();
 
@@ -1072,13 +1089,13 @@ pub fn project_to_omop(
     for c in &latent.conditions {
         let crng: &mut Pcg64 = if !v2 {
             rng
-        } else if c.pathway == "background_cloud" {
+        } else if c.pathway.as_ref() == "background_cloud" {
             &mut site_bg_rng
-        } else if c.pathway == "negative_control" {
+        } else if c.pathway.as_ref() == "negative_control" {
             &mut site_nc_rng
-        } else if c.pathway == "sccs" {
+        } else if c.pathway.as_ref() == "sccs" {
             &mut site_sccs_rng
-        } else if c.pathway == "custom_tco" {
+        } else if c.pathway.starts_with("custom_tco") {
             &mut site_custom_tco_rng
         } else {
             &mut site_cond_rng
@@ -1115,9 +1132,10 @@ pub fn project_to_omop(
         // NEVER silently deletes fatal acute inpatient events!
         let Some((_, p_end)) = containing_period(&obs_periods, obs_day) else {
             oracle_onsets.push(OracleOnsetRec {
-                pathway: c.pathway,
+                pathway: c.pathway.clone(),
                 concept_id: c.concept_id,
                 true_onset_day: c.onset_day,
+                recognition_day: c.recognition_day,
                 first_observed_day: None,
             });
             continue;
@@ -1161,9 +1179,28 @@ pub fn project_to_omop(
         }
         if !crng.next_bernoulli(p_obs) {
             oracle_onsets.push(OracleOnsetRec {
-                pathway: c.pathway,
+                pathway: c.pathway.clone(),
                 concept_id: c.concept_id,
                 true_onset_day: c.onset_day,
+                recognition_day: c.recognition_day,
+                first_observed_day: None,
+            });
+            continue;
+        }
+
+        // In GP registration mode (v2), a delayed hospital discharge letter arriving strictly
+        // after `p_end` (transfer-out or death) is never received rather than clamped backward
+        // onto `p_end` (eliminating future-death leakage onto delayed GP letters).
+        if v2
+            && spec.site.observation_mode == "registration"
+            && discharge_lag > 0
+            && admit_day.saturating_add(discharge_lag) > p_end
+        {
+            oracle_onsets.push(OracleOnsetRec {
+                pathway: c.pathway.clone(),
+                concept_id: c.concept_id,
+                true_onset_day: c.onset_day,
+                recognition_day: c.recognition_day,
                 first_observed_day: None,
             });
             continue;
@@ -1185,6 +1222,24 @@ pub fn project_to_omop(
                 .min(pv_p_end)
                 .max(visits[pv_idx].end_day);
             visits[pv_idx].end_day = new_end;
+            // Truncate any prior ward `visit_detail` on this IP stay before the ICU transfer day
+            // so Pneumonia ward and Sepsis ICU `visit_detail` spans never overlap, and clamp any
+            // condition anchored to that ward `visit_detail` to stay inside `[vd.start_day, vd.end_day]`.
+            for (prior_vd_idx, vd) in visit_details.iter_mut().enumerate().rev() {
+                if vd.visit_local_idx == pv_idx && vd.end_day >= admit_day {
+                    let clamped_end = (admit_day - 1).max(vd.start_day);
+                    vd.end_day = clamped_end;
+                    for cond in &mut conditions {
+                        if cond.visit_detail_local_idx == Some(prior_vd_idx) {
+                            if cond.start_day > clamped_end {
+                                cond.visit_detail_local_idx = None;
+                            } else if cond.end_day > clamped_end {
+                                cond.end_day = clamped_end;
+                            }
+                        }
+                    }
+                }
+            }
             (VISIT_IP, pv_idx, new_end)
         } else {
             let (vc, v_dur) = match c.severity {
@@ -1203,6 +1258,10 @@ pub fn project_to_omop(
                 latent.provider_id,
                 latent.care_site_id,
             );
+            if vc == VISIT_IP {
+                visits[vi].primary_anchor_cid = Some(c.concept_id);
+                visits[vi].primary_onset_day = Some(c.onset_day);
+            }
             if c.concept_id == COND_PNEUMONIA && vc == VISIT_IP {
                 ip_pneum_visits.push((admit_day, vi, p_end));
             }
@@ -1268,6 +1327,7 @@ pub fn project_to_omop(
             && mc.reverse_miscode_prob > 0.0
             && matches!(c.concept_id, COND_GIBLEED | COND_AMI | COND_STROKE | COND_PNEUMONIA)
             && site_mc_rng.next_bernoulli(mc.reverse_miscode_prob)
+            && !(vocab.is_external() && vocab.background_len() == 0)
         {
             Some(match c.concept_id {
                 COND_GIBLEED => 0,
@@ -1282,8 +1342,8 @@ pub fn project_to_omop(
         // Resolve standard + source concepts (NEVER leak Tier-0 ICD IDs onto external Athena bundles!)
         let (emitted_cid, src_id, src_val): (i32, i32, Cow<'static, str>) =
             if let Some(moff) = mimic_offset {
-                if vocab.is_external() && vocab.background_len() > moff {
-                    let slot = vocab.background_len() - 1 - moff;
+                if vocab.is_external() {
+                    let slot = vocab.background_len() - 1 - (moff % vocab.background_len());
                     if let Some((bg_cid, bg_src_id, bg_src_code)) =
                         vocab.resolve_background_at(slot, cond_day, icd_switch_day)
                     {
@@ -1330,8 +1390,11 @@ pub fn project_to_omop(
             };
 
         let (is_tp_rec, src_kind) = if mimic_offset.is_some() {
+            if v_concept == VISIT_IP && visits[v_idx].primary_mimic_offset.is_none() {
+                visits[v_idx].primary_mimic_offset = mimic_offset;
+            }
             (false, "reverse_miscode_fn")
-        } else if c.pathway == "background_cloud" {
+        } else if c.pathway.as_ref() == "background_cloud" {
             (true, "background")
         } else if c.is_negative_control {
             (true, "negative_control")
@@ -1344,7 +1407,7 @@ pub fn project_to_omop(
             start_day: cond_day,
             end_day: cond_end_day,
             type_concept_id: cond_type,
-            status_concept_id: if v_concept == VISIT_IP {
+            status_concept_id: if visits[cond_v_idx].visit_concept_id == VISIT_IP {
                 STATUS_PRIMARY
             } else {
                 STATUS_SECONDARY
@@ -1370,9 +1433,10 @@ pub fn project_to_omop(
             ));
         }
         oracle_onsets.push(OracleOnsetRec {
-            pathway: c.pathway,
+            pathway: c.pathway.clone(),
             concept_id: c.concept_id,
             true_onset_day: c.onset_day,
+            recognition_day: c.recognition_day,
             first_observed_day: if is_tp_rec { Some(cond_day) } else { None },
         });
 
@@ -1386,12 +1450,14 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
                 procedures.push(ProcedureRec {
                     concept_id: PROC_ENDOSCOPY,
@@ -1408,12 +1474,14 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
                 procedures.push(ProcedureRec {
                     concept_id: PROC_ECG,
@@ -1440,12 +1508,14 @@ pub fn project_to_omop(
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: admit_day,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: vd_idx,
                 });
             }
             _ => {}
@@ -1461,20 +1531,20 @@ pub fn project_to_omop(
     let mut site_dus_rng = mk_site(FeatureTag::SiteDus);
     let dus = &spec.clinical.drug_utilization;
     for t in &latent.treatments {
-        let is_sccs_tx = t.pathway == "sccs";
+        let is_sccs_tx = t.pathway.as_ref() == "sccs";
         let trng: &mut Pcg64 = if !v2 {
             rng
-        } else if t.pathway == "background" {
+        } else if t.pathway.as_ref() == "background" {
             &mut site_bg_tx_rng
         } else if is_sccs_tx {
             &mut site_sccs_rng
-        } else if t.pathway == "custom_tco" {
+        } else if t.pathway.starts_with("custom_tco") {
             &mut site_custom_tco_rng
         } else {
             &mut site_tx_rng
         };
         oracle_treatments.push(OracleTreatmentRec {
-            pathway: t.pathway,
+            pathway: t.pathway.clone(),
             drug_concept_id: t.drug_concept_id,
             ingredient_concept_id: t.ingredient_concept_id,
             index_day: t.start_day,
@@ -1541,7 +1611,11 @@ pub fn project_to_omop(
         // Emit full-duration refill series with nominal dispensed `days_supply` (<= 60)
         // NEVER truncated at future `true_death_day` or `p_end` (zero pre-death future-death leak!).
         let mut fills = 0_usize;
-        while cur_day <= t.stop_day {
+        while if t.stop_exclusive {
+            cur_day < t.stop_day
+        } else {
+            cur_day <= t.stop_day
+        } {
             let Some((_, p_end)) = containing_period(&obs_periods, cur_day) else {
                 if let Some(next_p) = obs_periods.iter().find(|p| p.start_day > cur_day) {
                     cur_day = next_p.start_day;
@@ -1708,6 +1782,7 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
             }
             if has_t2dm || rng.next_bernoulli(0.35) {
@@ -1716,6 +1791,7 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
             }
             if has_ckd || has_htn || has_t2dm || rng.next_bernoulli(0.45) {
@@ -1724,12 +1800,14 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_CREAT,
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
             }
             if rng.next_bernoulli(0.50) {
@@ -1738,12 +1816,14 @@ pub fn project_to_omop(
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
                 pending_labs.push(PendingLab {
                     lab: LAB_HGB,
                     day: cur,
                     time_of_day_sec: t_sec,
                     visit_local_idx: v_idx,
+                    visit_detail_local_idx: None,
                 });
             }
 
@@ -1873,6 +1953,7 @@ pub fn project_to_omop(
                         day: cur,
                         time_of_day_sec: t_sec,
                         visit_local_idx: v_idx,
+                        visit_detail_local_idx: None,
                     });
                 }
                 n_mnar += 1;
@@ -1997,10 +2078,12 @@ pub fn project_to_omop(
                 continue;
             }
             let is_icu = vd.visit_detail_concept_id == VISIT_ICU;
-            let anchor_cid = conditions
-                .iter()
-                .find(|c| c.visit_local_idx == v_idx && c.status_concept_id == STATUS_PRIMARY)
-                .map_or(COND_CHF, |c| c.target_anchor_concept_id);
+            let anchor_cid = v.primary_anchor_cid.unwrap_or_else(|| {
+                conditions
+                    .iter()
+                    .find(|c| c.visit_local_idx == v_idx && c.status_concept_id == STATUS_PRIMARY)
+                    .map_or(COND_CHF, |c| c.target_anchor_concept_id)
+            });
             primary_stays.push((
                 v_idx,
                 vd_idx,
@@ -2045,6 +2128,16 @@ pub fn project_to_omop(
                         d_cid
                     };
                     for day in v_start..=capped_end {
+                        // Deduplicate MAR administrations per (visit, day, ingredient)
+                        let already_mar = drugs.iter().any(|d| {
+                            d.type_concept_id == TYPE_INPATIENT_MAR
+                                && d.visit_local_idx == Some(v_idx)
+                                && d.start_day == day
+                                && d.ingredient_concept_id == ing_cid
+                        });
+                        if already_mar {
+                            continue;
+                        }
                         drugs.push(DrugRec {
                             concept_id: emitted_cid,
                             ingredient_concept_id: ing_cid,
@@ -2074,6 +2167,7 @@ pub fn project_to_omop(
                             day,
                             time_of_day_sec: t_sec,
                             visit_local_idx: v_idx,
+                            visit_detail_local_idx: Some(vd_idx),
                         });
                     }
                     if !has_lab(LAB_HGB.concept_id, pending_labs) {
@@ -2082,6 +2176,7 @@ pub fn project_to_omop(
                             day,
                             time_of_day_sec: t_sec,
                             visit_local_idx: v_idx,
+                            visit_detail_local_idx: Some(vd_idx),
                         });
                     }
                     if (is_icu || matches!(anchor_cid, COND_PNEUMONIA | COND_SEPSIS))
@@ -2093,6 +2188,7 @@ pub fn project_to_omop(
                             day,
                             time_of_day_sec: t_sec,
                             visit_local_idx: v_idx,
+                            visit_detail_local_idx: Some(vd_idx),
                         });
                     }
                     if anchor_cid == COND_AMI
@@ -2104,6 +2200,7 @@ pub fn project_to_omop(
                             day,
                             time_of_day_sec: t_sec,
                             visit_local_idx: v_idx,
+                            visit_detail_local_idx: Some(vd_idx),
                         });
                     }
                 }
@@ -2132,11 +2229,15 @@ pub fn project_to_omop(
         // Strictly forward-causal 30-day hospital readmission hazard
         if ip_cfg.readmission_30d_enabled && ip_cfg.readmission_30d_rate_multiplier > 0.0 {
             let mut seen_v_idx: Vec<usize> = Vec::with_capacity(primary_stays.len());
-            for &(v_idx, _, _, _, v_end, is_icu, anchor_cid) in &primary_stays {
+            for &(v_idx, _, _, _, v_end, _, anchor_cid) in &primary_stays {
                 if seen_v_idx.contains(&v_idx) {
                     continue;
                 }
                 seen_v_idx.push(v_idx);
+                // Aggregate ICU exposure across ALL visit_details on `v_idx` (e.g. Pneumonia->Sepsis)
+                let stay_had_icu = primary_stays
+                    .iter()
+                    .any(|&(sv, _, _, _, _, s_icu, _)| sv == v_idx && s_icu);
                 let age_dis =
                     ((i64::from(v_end) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR - 60.0)
                         / 15.0;
@@ -2150,7 +2251,7 @@ pub fn project_to_omop(
                         + if has_chf_now { 0.55 } else { 0.0 }
                         + if has_ckd_now { 0.40 } else { 0.0 }
                         + if has_copd_now { 0.35 } else { 0.0 }
-                        + if is_icu { 0.45 } else { 0.0 },
+                        + if stay_had_icu { 0.45 } else { 0.0 },
                 );
                 let p_readmit = (base_p * ip_cfg.readmission_30d_rate_multiplier).clamp(0.0, 0.90);
                 let will_readmit = ip_rng.next_bernoulli(p_readmit);
@@ -2164,14 +2265,16 @@ pub fn project_to_omop(
                     continue;
                 };
                 let r_dur = 2 + (ip_rng.next_u64() % 4) as i32;
-                let r_planned_end = (r_start + r_dur).min(p_end).max(r_start);
-                // Avoid overlapping an already-scheduled IP admission
-                let overlaps_ip = visits.iter().any(|v| {
-                    v.visit_concept_id == VISIT_IP
-                        && r_start <= v.end_day + 1
-                        && r_planned_end >= v.start_day - 1
+                // Check overlap ONLY against already-active IP visits on `r_start` (strictly
+                // causal: NEVER peeks at future IP stays starting > `r_start`, and NEVER drops
+                // `lag == 1` readmissions due to self `v_idx`!).
+                let overlaps_active_ip = visits.iter().enumerate().any(|(other_idx, v)| {
+                    other_idx != v_idx
+                        && v.visit_concept_id == VISIT_IP
+                        && v.start_day <= r_start
+                        && r_start <= v.end_day
                 });
-                if overlaps_ip {
+                if overlaps_active_ip {
                     continue;
                 }
                 let (rv_idx, rv_end) = push_visit(
@@ -2184,7 +2287,7 @@ pub fn project_to_omop(
                     latent.provider_id,
                     latent.care_site_id,
                 );
-                let r_icu = is_icu && ip_rng.next_bernoulli(0.25);
+                let r_icu = stay_had_icu && ip_rng.next_bernoulli(0.25);
                 let rvd_idx = visit_details.len();
                 visit_details.push(VisitDetailRec {
                     visit_local_idx: rv_idx,
@@ -2198,30 +2301,83 @@ pub fn project_to_omop(
                     care_site_id: latent.care_site_id,
                 });
                 let readmit_anchor = if has_chf_now { COND_CHF } else { anchor_cid };
-                let (rcid, rsid, rsval): (i32, i32, Cow<'static, str>) =
-                    if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
-                        readmit_anchor,
-                        r_start,
-                        icd_switch_day,
-                        coding_gran,
-                        &mut ip_rng,
-                    ) {
-                        if leaf_src_id != 0 {
-                            (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
+                let index_mimic = if has_chf_now {
+                    None
+                } else {
+                    visits[v_idx].primary_mimic_offset
+                };
+                let index_onset_day = if has_chf_now {
+                    latent
+                        .conditions
+                        .iter()
+                        .filter(|c| c.concept_id == COND_CHF && c.onset_day <= v_end)
+                        .map(|c| c.onset_day)
+                        .min()
+                } else {
+                    visits[v_idx].primary_onset_day
+                };
+                let (rcid, rsid, rsval, r_is_tp, r_matched_onset): (
+                    i32,
+                    i32,
+                    Cow<'static, str>,
+                    bool,
+                    Option<i32>,
+                ) = if let Some(moff) = index_mimic {
+                    // Stay consistent with reverse-miscoded index hospitalization
+                    let (mcid, msid, msval) = if vocab.is_external() {
+                        if vocab.background_len() > 0 {
+                            let slot = vocab.background_len() - 1 - (moff % vocab.background_len());
+                            if let Some((bg_cid, bg_src_id, bg_src_code)) =
+                                vocab.resolve_background_at(slot, r_start, icd_switch_day)
+                            {
+                                (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
+                            } else {
+                                (readmit_anchor, 0, Cow::Borrowed("UNMAPPED"))
+                            }
+                        } else {
+                            (readmit_anchor, 0, Cow::Borrowed("UNMAPPED"))
+                        }
+                    } else {
+                        (
+                            BG_COND_BASE_ID + 1190 + moff as i32,
+                            0,
+                            Cow::Borrowed("MIMIC_CODE"),
+                        )
+                    };
+                    (mcid, msid, msval, false, None)
+                } else {
+                    let (cid, sid, sval): (i32, i32, Cow<'static, str>) =
+                        if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
+                            readmit_anchor,
+                            r_start,
+                            icd_switch_day,
+                            coding_gran,
+                            &mut ip_rng,
+                        ) {
+                            if leaf_src_id != 0 {
+                                (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
+                            } else if vocab.is_external() {
+                                (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
+                            } else {
+                                let (sid, sval) = condition_source_mapping(
+                                    readmit_anchor,
+                                    r_start,
+                                    icd_switch_day,
+                                );
+                                (leaf_cid, sid, Cow::Borrowed(sval))
+                            }
                         } else if vocab.is_external() {
-                            (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
+                            (readmit_anchor, 0, Cow::Borrowed("UNMAPPED"))
                         } else {
                             let (sid, sval) =
                                 condition_source_mapping(readmit_anchor, r_start, icd_switch_day);
-                            (leaf_cid, sid, Cow::Borrowed(sval))
-                        }
-                    } else if vocab.is_external() {
-                        (readmit_anchor, 0, Cow::Borrowed("UNMAPPED"))
-                    } else {
-                        let (sid, sval) =
-                            condition_source_mapping(readmit_anchor, r_start, icd_switch_day);
-                        (readmit_anchor, sid, Cow::Borrowed(sval))
-                    };
+                            (readmit_anchor, sid, Cow::Borrowed(sval))
+                        };
+                    (cid, sid, sval, index_onset_day.is_some(), index_onset_day)
+                };
+                visits[rv_idx].primary_anchor_cid = Some(readmit_anchor);
+                visits[rv_idx].primary_onset_day = r_matched_onset;
+                visits[rv_idx].primary_mimic_offset = index_mimic;
                 conditions.push(ConditionRec {
                     concept_id: rcid,
                     start_day: r_start,
@@ -2234,8 +2390,8 @@ pub fn project_to_omop(
                     source_concept_id: rsid,
                     source_value: rsval,
                     target_anchor_concept_id: readmit_anchor,
-                    is_tp: true,
-                    matched_onset_day: Some(r_start),
+                    is_tp: r_is_tp,
+                    matched_onset_day: r_matched_onset,
                     source_kind: "readmission_30d",
                 });
                 enrich_ip_stay(
@@ -2259,11 +2415,19 @@ pub fn project_to_omop(
 
     // -----------------------------------------------------------------------
     // 4. Chronological sort of visits, visit_details, and lab draws!
-    //    Guarantees ZERO backward `preceding_visit_occurrence_id` / `preceding_visit_detail_id`
-    //    AND strict chronological Ornstein-Uhlenbeck biomarker evaluation.
+    //    Includes `start_sec`/`end_sec` so `preceding_visit_occurrence_id` and
+    //    `preceding_visit_detail_id` NEVER point backward in `*_start_datetime`.
     // -----------------------------------------------------------------------
     let mut visit_order: Vec<usize> = (0..visits.len()).collect();
-    visit_order.sort_by_key(|&i| (visits[i].start_day, visits[i].end_day, visits[i].visit_concept_id));
+    visit_order.sort_by_key(|&i| {
+        (
+            visits[i].start_day,
+            visits[i].start_sec,
+            visits[i].end_day,
+            visits[i].end_sec,
+            visits[i].visit_concept_id,
+        )
+    });
     let mut old_to_new_v = vec![0_usize; visits.len()];
     let mut sorted_visits = Vec::with_capacity(visits.len());
     for (new_idx, &old_idx) in visit_order.iter().enumerate() {
@@ -2279,7 +2443,9 @@ pub fn project_to_omop(
     vdet_order.sort_by_key(|&i| {
         (
             visit_details[i].start_day,
+            visit_details[i].start_sec,
             visit_details[i].end_day,
+            visit_details[i].end_sec,
             visit_details[i].visit_local_idx,
         )
     });
@@ -2317,6 +2483,7 @@ pub fn project_to_omop(
     // (SBP precedes DBP; Creatinine precedes eGFR so CKD-EPI 2021 uses same-day Scr!)
     for pl in &mut pending_labs {
         pl.visit_local_idx = old_to_new_v[pl.visit_local_idx];
+        pl.visit_detail_local_idx = pl.visit_detail_local_idx.map(|i| old_to_new_vd[i]);
     }
     pending_labs.sort_by_key(|pl| {
         let priority = if pl.lab.concept_id == LAB_SBP.concept_id {
@@ -2377,8 +2544,24 @@ pub fn project_to_omop(
     let htn_onset_opt = earliest_cond(COND_HTN);
     let t2dm_onset_opt = earliest_cond(COND_T2DM);
     let ckd_onset_opt = earliest_cond(COND_CKD);
-    let bp_start_opt =
-        earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN]);
+    let bp_start_opt = if latent.ou_chain.is_some() {
+        // Match `biology.rs` & `oracle_prep.rs` strictly: only `cardiometabolic_renal` HTN drugs
+        // (never incidental background Losartan/HCTZ) drive adapted-OU SBP relaxation!
+        latent
+            .treatments
+            .iter()
+            .filter(|t| {
+                t.pathway.as_ref() == "cardiometabolic_renal"
+                    && matches!(
+                        t.ingredient_concept_id,
+                        x if x == DRUG_LISINOPRIL.1 || x == DRUG_AMLODIPINE.1
+                    )
+            })
+            .map(|t| t.start_day)
+            .min()
+    } else {
+        earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN])
+    };
     let met_start_opt = earliest_tx_any(&[DRUG_METFORMIN.1]);
     let dm2_start_opt = earliest_tx_any(&[DRUG_EMPAGLIFLOZIN.1, DRUG_GLIPIZIDE.1]);
     let statin_start_opt = earliest_tx_any(&[DRUG_ATORVASTATIN.1]);
@@ -2586,6 +2769,7 @@ pub fn project_to_omop(
             range_high: r_high,
             provider_id: latent.provider_id,
             visit_local_idx: pl.visit_local_idx,
+            visit_detail_local_idx: pl.visit_detail_local_idx,
             source_value: pl.lab.loinc_code,
             unit_source_value: unit_src,
         });

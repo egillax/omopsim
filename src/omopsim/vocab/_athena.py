@@ -75,6 +75,8 @@ PATHWAY_ANCHOR_CONDITIONS: tuple[int, ...] = (
     443392,  # Malignant neoplasm
     4212540,  # Chronic liver disease
     80809,  # Rheumatoid arthritis
+    4245975,  # Acute hepatic failure (SCCS default outcome)
+    374022,  # Hemiplegia (CustomTcoPathway positive_control default outcome)
 )
 
 _NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
@@ -146,6 +148,7 @@ PATHWAY_DRUG_INGREDIENTS: tuple[int, ...] = (
 LEAF_INDEX_FILENAME: str = "_omopsim_leaf_index.parquet"
 BACKGROUND_CLOUD_FILENAME: str = "_omopsim_background_cloud.parquet"
 DRUG_LEAF_INDEX_FILENAME: str = "_omopsim_drug_leaf_index.parquet"
+NC_INDEX_FILENAME: str = "_omopsim_nc_index.parquet"
 
 # SNOMED obstetric/pregnancy, sex-specific genital/breast, and congenital subtree roots
 _RESTRICTED_ROOTS_SQL: str = (
@@ -844,6 +847,39 @@ def _build_athena_compile_statements(
                 WHERE rn <= {int(max_drug_leaves_per_ingredient)}
                 ORDER BY ingredient_concept_id, rn
             ) TO {_sql_path(drug_leaf_out)} (FORMAT PARQUET, COMPRESSION ZSTD)"""
+        )
+    )
+
+    # 16. Core 25 negative-control source mapping index (active 1:1 ICD-10-CM & ICD-9-CM codes)
+    # Core negative controls are excluded from `_omopsim_background_cloud.parquet`, so indexing
+    # their source mappings explicitly ensures Tier-1 Athena never leaves them UNMAPPED.
+    nc_index_out = dst_dir / NC_INDEX_FILENAME
+    stmts.append(
+        "\n".join(
+            [
+                "COPY (",
+                "    WITH",
+                f"{icd10_ctes},",
+                f"{icd9_ctes}",
+                textwrap.dedent(
+                    f"""\
+                        SELECT
+                            c.concept_id::INTEGER AS concept_id,
+                            COALESCE(i10.icd10_id, 0)::INTEGER AS icd10_concept_id,
+                            COALESCE(i10.icd10_code, '')::VARCHAR AS icd10_code,
+                            COALESCE(i9.icd9_id, 0)::INTEGER AS icd9_concept_id,
+                            COALESCE(i9.icd9_code, '')::VARCHAR AS icd9_code
+                        FROM read_parquet({_sql_path(c_out)}) c
+                        LEFT JOIN src_icd10 i10 ON i10.target_id = c.concept_id
+                        LEFT JOIN src_icd9 i9 ON i9.target_id = c.concept_id
+                        WHERE c.concept_id IN ({nc_ids_sql})
+                          AND c.standard_concept = 'S'
+                          AND c.domain_id = 'Condition'
+                          AND c.invalid_reason IS NULL
+                        ORDER BY c.concept_id"""
+                ),
+                f") TO {_sql_path(nc_index_out)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+            ]
         )
     )
 

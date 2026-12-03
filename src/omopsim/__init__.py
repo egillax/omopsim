@@ -26,8 +26,22 @@ from omopsim.cohorts import (
     load_cohort_dict,
     load_cohort_json,
 )
-from omopsim.io import load_parquet_into_duckdb, load_parquet_into_sqlite
-from omopsim.oracle import MarginalEffectReport, OracleHandle
+from omopsim.io import (
+    load_parquet_into_duckdb,
+    load_parquet_into_postgresql,
+    load_parquet_into_sqlite,
+)
+from omopsim.oracle import (
+    DrugUtilizationTruthReport,
+    MarginalEffectReport,
+    NetworkEffectReport,
+    NetworkOracleHandle,
+    OracleHandle,
+    PhenotypeEvaluationReport,
+    PhenotypeMetrics,
+    SccsTruthReport,
+    SiteEffectSummary,
+)
 from omopsim.population import Population
 from omopsim.simulation import Simulation, SimulationRun
 from omopsim.site import (
@@ -88,10 +102,13 @@ __all__ = [
     "CompiledAthenaSummary",
     "CustomTcoPathway",
     "DrugUtilizationConfig",
+    "DrugUtilizationTruthReport",
     "EtlQuirks",
     "InpatientConfig",
     "MarginalEffectReport",
     "MisclassificationProfile",
+    "NetworkEffectReport",
+    "NetworkOracleHandle",
     "NetworkRun",
     "NetworkSimulation",
     "NetworkSite",
@@ -99,12 +116,16 @@ __all__ = [
     "OmopsimError",
     "OracleHandle",
     "PathwayOverride",
+    "PhenotypeEvaluationReport",
+    "PhenotypeMetrics",
     "Population",
     "SccsScenarioConfig",
+    "SccsTruthReport",
     "ShapleyDecomposition",
     "Simulation",
     "SimulationRun",
     "SiteCalendarShock",
+    "SiteEffectSummary",
     "SiteProfile",
     "SpecificationError",
     "TransportabilityReport",
@@ -122,6 +143,7 @@ __all__ = [
     "load_cohort_dict",
     "load_cohort_json",
     "load_parquet_into_duckdb",
+    "load_parquet_into_postgresql",
     "load_parquet_into_sqlite",
     "validate_duckdb",
     "validate_parquet",

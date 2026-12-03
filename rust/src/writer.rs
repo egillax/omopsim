@@ -400,6 +400,7 @@ fn schema_oracle_disease_onset() -> SchemaRef {
         f("condition_concept_id", DataType::Int32, false),
         f("true_onset_date", DataType::Date32, false),
         f("first_observed_date", DataType::Date32, true),
+        f("recognition_date", DataType::Date32, false),
     ]))
 }
 
@@ -1076,7 +1077,7 @@ pub fn generate_to_parquet(
     let nc_pool = vocab.resolve_negative_control_pool(spec);
     let bg_cloud_size =
         vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
-    let bio_sha = bio_spec_sha256(spec, bg_cloud_size)?;
+    let bio_sha = bio_spec_sha256(spec, bg_cloud_size, &nc_pool)?;
     let vocab_sha = if let Some(ref existing) = spec.vocab.content_sha256 {
         existing.clone()
     } else if let Some(vdir) = vocab_dir {
@@ -1204,6 +1205,7 @@ pub fn generate_to_parquet(
                         cal_end,
                         bg_cloud_size,
                         &nc_pool,
+                        &vocab,
                         &mut bio_rng,
                     );
                     project_to_omop(
@@ -1601,6 +1603,7 @@ fn flush_chunk(
     let mut oro_cid = Int32Builder::new();
     let mut oro_td = Date32Builder::new();
     let mut oro_od = Date32Builder::new();
+    let mut oro_rd = Date32Builder::new();
 
     let mut ort_pid = Int64Builder::new();
     let mut ort_pw = StringBuilder::new();
@@ -1885,7 +1888,7 @@ fn flush_chunk(
             m_rh.append_option(m.range_high);
             m_prov.append_value(m.provider_id);
             m_vo.append_value(visit_global_ids[m.visit_local_idx]);
-            m_vd.append_null();
+            m_vd.append_option(m.visit_detail_local_idx.map(|idx| vdet_global_ids[idx]));
             m_src.append_value(m.source_value);
             m_src_id.append_value(m.concept_id);
             m_usrc.append_option(m.unit_source_value);
@@ -1990,14 +1993,15 @@ fn flush_chunk(
 
             for oo in &obs.oracle_onsets {
                 oro_pid.append_value(pid);
-                oro_pw.append_value(oo.pathway);
+                oro_pw.append_value(oo.pathway.as_ref());
                 oro_cid.append_value(oo.concept_id);
                 oro_td.append_value(oo.true_onset_day);
                 oro_od.append_option(oo.first_observed_day);
+                oro_rd.append_value(oo.recognition_day);
             }
             for ot in &obs.oracle_treatments {
                 ort_pid.append_value(pid);
-                ort_pw.append_value(ot.pathway);
+                ort_pw.append_value(ot.pathway.as_ref());
                 ort_did.append_value(ot.drug_concept_id);
                 ort_iid.append_value(ot.ingredient_concept_id);
                 ort_day.append_value(ot.index_day);
@@ -2370,6 +2374,7 @@ fn flush_chunk(
                 Arc::new(oro_cid.finish()),
                 Arc::new(oro_td.finish()),
                 Arc::new(oro_od.finish()),
+                Arc::new(oro_rd.finish()),
             ],
         )?;
     }

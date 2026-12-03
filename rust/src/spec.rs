@@ -705,9 +705,12 @@ impl SimulationSpec {
             || !(-2.5..=2.5).contains(&sc.seasonality_amp_exposure)
             || !sc.seasonality_amp_outcome.is_finite()
             || !(-2.5..=2.5).contains(&sc.seasonality_amp_outcome)
+            || !sc.seasonality_peak_day.is_finite()
+            || !(0.0..=366.0).contains(&sc.seasonality_peak_day)
         {
             return Err(
-                "clinical.sccs seasonality amplitudes must be finite and in [-2.5, 2.5]".to_string(),
+                "clinical.sccs seasonality amplitudes must be in [-2.5, 2.5] and peak_day in [0, 366]"
+                    .to_string(),
             );
         }
         if !(0..=180).contains(&sc.event_exposure_deferral_days) {
@@ -765,8 +768,8 @@ impl SimulationSpec {
             );
         }
         for opt in [cs.early_log_hr, cs.late_log_hr].into_iter().flatten() {
-            if !opt.is_finite() || !(-15.0..=15.0).contains(&opt) {
-                return Err("clinical.causal_scenario log_hr must be in [-15, 15]".to_string());
+            if !opt.is_finite() || !(-10.0..=10.0).contains(&opt) {
+                return Err("clinical.causal_scenario log_hr must be in [-10, 10]".to_string());
             }
         }
         for v in [
@@ -784,14 +787,16 @@ impl SimulationSpec {
         }
         let mut seen_tcos: HashSet<&str> = HashSet::new();
         for tco in &self.clinical.custom_tcos {
-            if tco.name.is_empty()
-                || !tco
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            let bytes = tco.name.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > 48
+                || !bytes[0].is_ascii_lowercase()
+                || !bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
             {
                 return Err(format!(
-                    "custom_tco name '{}' must be non-empty lowercase alphanumeric/underscore",
+                    "custom_tco name '{}' must match ^[a-z][a-z0-9_]{{0,47}}$",
                     tco.name
                 ));
             }
@@ -809,14 +814,18 @@ impl SimulationSpec {
                     tco.name
                 ));
             }
+            if tco.target_ingredient_concept_id == tco.comparator_ingredient_concept_id {
+                return Err(format!(
+                    "custom_tco '{}': target and comparator ingredient_concept_id must differ",
+                    tco.name
+                ));
+            }
             if !tco.initiation_annual_rate.is_finite()
-                || tco.initiation_annual_rate <= 0.0
-                || tco.initiation_annual_rate > 5.0
+                || !(0.0..=5.0).contains(&tco.initiation_annual_rate)
                 || !tco.baseline_outcome_annual_rate.is_finite()
-                || tco.baseline_outcome_annual_rate <= 0.0
-                || tco.baseline_outcome_annual_rate > 5.0
+                || !(0.0..=5.0).contains(&tco.baseline_outcome_annual_rate)
                 || !tco.treatment_stop_annual_rate.is_finite()
-                || !(0.01..=10.0).contains(&tco.treatment_stop_annual_rate)
+                || !(0.0..=10.0).contains(&tco.treatment_stop_annual_rate)
                 || !tco.true_log_hr.is_finite()
                 || !(-10.0..=10.0).contains(&tco.true_log_hr)
                 || !(1..=3650).contains(&tco.changepoint_days)
@@ -830,6 +839,24 @@ impl SimulationSpec {
                 if !opt.is_finite() || !(-10.0..=10.0).contains(&opt) {
                     return Err(format!(
                         "custom_tco '{}': early/late log_hr must be in [-10, 10]",
+                        tco.name
+                    ));
+                }
+            }
+            for coef in [
+                tco.propensity_intercept,
+                tco.propensity_age_coef,
+                tco.propensity_u1_coef,
+                tco.propensity_u_unobs_coef,
+                tco.outcome_age_coef,
+                tco.outcome_u1_coef,
+                tco.outcome_u_unobs_coef,
+                tco.hte_age_slope,
+                tco.hte_female_shift,
+            ] {
+                if !coef.is_finite() || !(-5.0..=5.0).contains(&coef) {
+                    return Err(format!(
+                        "custom_tco '{}': propensity/outcome/HTE coefficients must be finite and in [-5, 5]",
                         tco.name
                     ));
                 }
@@ -1036,11 +1063,10 @@ impl SimulationSpec {
             );
         }
         if !mc.ascertainment_scale.is_finite()
-            || mc.ascertainment_scale <= 0.0
-            || mc.ascertainment_scale > 2.0
+            || !(0.05..=2.0).contains(&mc.ascertainment_scale)
         {
             return Err(
-                "site.misclassification.ascertainment_scale must be finite and in (0.0, 2.0]"
+                "site.misclassification.ascertainment_scale must be finite and in [0.05, 2.0]"
                     .to_string(),
             );
         }

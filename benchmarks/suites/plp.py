@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from datetime import date, timedelta
 from typing import Any
 
 import numpy as np
@@ -31,12 +32,67 @@ from benchmarks._common import (
     summarize_seed_metrics,
 )
 
+_CALENDAR: tuple[str, str] = ("2016-01-01", "2024-12-31")
 _OUTCOMES: tuple[tuple[str, int], ...] = (
     ("ami", 312_327),
     ("stroke", 443_454),
 )
 
 __all__ = ["run_plp_bench"]
+
+
+def _ipcw_censoring_weights(
+    obs_days: NDArray[np.int64],
+    death_days: NDArray[np.float64],
+    *,
+    horizon_days: int,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
+    """Compute Kaplan-Meier IPCW weights on complete-TAR training subjects.
+
+    Complete TAR (strictly outcome-independent) holds iff a subject either remains under
+    observation through ``horizon_days`` or has an observed CDM death in ``(0, horizon_days]``.
+    Censoring survival ``G(t) = P(C > t)`` is estimated via Kaplan-Meier where non-death
+    disenrollment before ``horizon_days`` is the censoring event and observed death /
+    administrative horizon completion are right-censored for the censoring process.
+    """
+    h = float(horizon_days)
+    has_death_in_h = np.isfinite(death_days) & (death_days <= h)
+    complete_tar = (obs_days >= horizon_days) | has_death_in_h
+    cens_event = ~complete_tar
+
+    # Follow-up time for the censoring process
+    tau_obs = np.minimum(obs_days.astype(np.float64), h)
+    tau = np.where(has_death_in_h, np.minimum(tau_obs, death_days), tau_obs)
+
+    # Kaplan-Meier estimate of G(t) = P(C > t) at unique censoring times t < h
+    cens_times = np.unique(tau[cens_event])
+    km_times: list[float] = []
+    km_surv: list[float] = []
+    surv = 1.0
+    for ct in cens_times:
+        at_risk = int(np.count_nonzero(tau >= ct))
+        n_cens = int(np.count_nonzero(cens_event & (tau == ct)))
+        if at_risk > 0 and n_cens > 0:
+            surv *= max(0.0, 1.0 - float(n_cens) / float(at_risk))
+            km_times.append(float(ct))
+            km_surv.append(surv)
+
+    km_t_arr = np.asarray(km_times, dtype=np.float64)
+    km_g_arr = np.asarray(km_surv, dtype=np.float64)
+
+    # Evaluate G(tau_i^-) = P(C >= tau_i) for each complete-TAR subject
+    tau_complete = tau[complete_tar]
+    if km_t_arr.size == 0:
+        g_vals = np.ones(tau_complete.size, dtype=np.float64)
+    else:
+        idx = np.searchsorted(km_t_arr, tau_complete, side="left") - 1
+        g_vals = np.where(idx >= 0, km_g_arr[np.maximum(idx, 0)], 1.0)
+    g_vals = np.clip(g_vals, 0.05, 1.0)
+    raw_w = 1.0 / g_vals
+    # Preserve effective sample size for L2 penalty invariance while keeping exact IPCW balance
+    if raw_w.size > 0 and float(np.sum(raw_w)) > 0.0:
+        raw_w = raw_w * (float(raw_w.size) / float(np.sum(raw_w)))
+    return complete_tar, raw_w
 
 
 def _stratified_half_split(
@@ -101,8 +157,16 @@ def _run_single_seed(
     horizon_days: int,
     l2: float,
 ) -> SeedMetric:
+    lm_date = date.fromisoformat(landmark)
+    cal_end_date = date.fromisoformat(_CALENDAR[1])
+    if lm_date + timedelta(days=horizon_days) > cal_end_date:
+        raise ValueError(
+            f"Administrative TAR violated: landmark ({landmark}) + horizon_days ({horizon_days}) "
+            f"exceeds simulation calendar_end ({_CALENDAR[1]})"
+        )
+
     sim = osim.Simulation(
-        population=osim.Population(n=n, calendar=("2016-01-01", "2024-12-31")),
+        population=osim.Population(n=n, calendar=_CALENDAR),
         clinical=osim.ClinicalModel.general_population(
             nonlinear_hazards=osim.NonlinearHazardConfig.default_coupled(),
         ),
@@ -248,6 +312,12 @@ def _run_single_seed(
                         b.latest_hba1c,
                         b.latest_sbp,
                         b.latest_egfr,
+                        DATE_DIFF('day', DATE '{landmark}', b.obs_end)::BIGINT AS obs_days,
+                        CASE
+                            WHEN b.cdm_death_date IS NOT NULL
+                            THEN DATE_DIFF('day', DATE '{landmark}', b.cdm_death_date)::DOUBLE
+                            ELSE NULL
+                        END AS death_days,
                         CASE
                             WHEN EXISTS (
                                 SELECT 1 FROM condition_occurrence co
@@ -258,21 +328,6 @@ def _run_single_seed(
                                       <= DATE '{landmark}' + INTERVAL '{horizon_days} DAY'
                             ) THEN 1 ELSE 0
                         END AS y_cdm,
-                        CASE
-                            WHEN b.obs_end >= DATE '{landmark}' + INTERVAL '{horizon_days} DAY'
-                              OR (b.cdm_death_date IS NOT NULL
-                                  AND b.cdm_death_date
-                                      <= DATE '{landmark}' + INTERVAL '{horizon_days} DAY')
-                              OR EXISTS (
-                                  SELECT 1 FROM condition_occurrence co
-                                  WHERE co.person_id = b.person_id
-                                    AND co.condition_concept_id = {cid}
-                                    AND co.condition_start_date > DATE '{landmark}'
-                                    AND co.condition_start_date
-                                        <= DATE '{landmark}' + INTERVAL '{horizon_days} DAY'
-                              )
-                            THEN 1 ELSE 0
-                        END AS has_full_tar,
                         CASE
                             WHEN (op.true_death_date IS NULL
                                   OR op.true_death_date > DATE '{landmark}')
@@ -292,23 +347,32 @@ def _run_single_seed(
 
                 y_cdm = np.asarray(ds_tbl["y_cdm"].to_numpy(), dtype=np.int64)
                 y_true = np.asarray(ds_tbl["y_true"].to_numpy(), dtype=np.int64)
-                full_tar = np.asarray(ds_tbl["has_full_tar"].to_numpy(), dtype=np.int64)
+                obs_days = np.asarray(ds_tbl["obs_days"].to_numpy(), dtype=np.int64)
+                death_days = np.asarray(
+                    ds_tbl["death_days"].to_numpy(zero_copy_only=False), dtype=np.float64
+                )
 
                 train_idx, test_idx = _stratified_half_split(
                     y_cdm, seed=seed * 31 + 10_000 + out_idx
                 )
                 x_train_all, x_test = _build_design_matrix(ds_tbl, train_idx, test_idx)
 
-                # Standard OHDSI requireTimeAtRisk training subset (fallback if too few events)
-                tar_mask = full_tar[train_idx] == 1
+                # Outcome-independent complete TAR + Kaplan-Meier IPCW training weights
+                tar_mask, ipcw_w = _ipcw_censoring_weights(
+                    obs_days[train_idx],
+                    death_days[train_idx],
+                    horizon_days=horizon_days,
+                )
                 if int(np.sum(y_cdm[train_idx][tar_mask])) >= 3:
                     x_fit = x_train_all[tar_mask]
                     y_fit = y_cdm[train_idx][tar_mask].astype(np.float64)
+                    w_fit: NDArray[np.float64] | None = ipcw_w
                 else:
                     x_fit = x_train_all
                     y_fit = y_cdm[train_idx].astype(np.float64)
+                    w_fit = None
 
-                model = fit_ridge_logistic(x_fit, y_fit, l2=l2)
+                model = fit_ridge_logistic(x_fit, y_fit, l2=l2, sample_weight=w_fit)
                 p_model = model.predict_proba(x_test)
 
                 test_cohort = pa.table(

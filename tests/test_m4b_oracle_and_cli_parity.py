@@ -546,21 +546,29 @@ def test_conditional_hr_ph_nonph_hte_custom_tco_and_rejections(tmp_path: Path) -
             if pid_i not in ulcer_first or onset_d < ulcer_first[pid_i]:
                 ulcer_first[pid_i] = onset_d
 
-    person_info: dict[int, tuple[date, int, float]] = {}
-    for pid_p, bdt, gen, u1_val in zip(
+    person_info: dict[int, tuple[date, int, float, date | None]] = {}
+    for pid_p, bdt, gen, u1_val, ddt in zip(
         p_tbl["person_id"].to_pylist(),
         p_tbl["true_birth_date"].to_pylist(),
         p_tbl["gender_concept_id"].to_pylist(),
         p_tbl["u1"].to_pylist(),
+        p_tbl["true_death_date"].to_pylist(),
         strict=True,
     ):
-        person_info[int(pid_p)] = (bdt, int(gen), float(u1_val))
+        person_info[int(pid_p)] = (bdt, int(gen), float(u1_val), ddt)
 
-    # Build cohort guaranteed to contain both prior-ulcer and no-ulcer, both sexes
+    # Build alive-at-index cohort guaranteed to contain both prior-ulcer and no-ulcer, both sexes
     idx_dt = date(2021, 6, 1)
-    ulcer_pids = [pid for pid, u_dt in ulcer_first.items() if u_dt <= idx_dt][:20]
+    ulcer_pids = [
+        pid
+        for pid, u_dt in ulcer_first.items()
+        if u_dt <= idx_dt and (person_info[pid][3] is None or person_info[pid][3] > idx_dt)
+    ][:20]
     non_ulcer_pids = [
-        pid for pid in person_info if pid not in ulcer_first or ulcer_first[pid] > idx_dt
+        pid
+        for pid, info in person_info.items()
+        if (pid not in ulcer_first or ulcer_first[pid] > idx_dt)
+        and (info[3] is None or info[3] > idx_dt)
     ][:25]
     assert len(ulcer_pids) >= 5, "Expected at least 5 prior-ulcer patients in n=600 cohort"
     selected_pids = ulcer_pids + non_ulcer_pids
@@ -581,7 +589,7 @@ def test_conditional_hr_ph_nonph_hte_custom_tco_and_rejections(tmp_path: Path) -
         )
         expected_lhrs: list[float] = []
         for pid in selected_pids:
-            bdt, gen, u1_val = person_info[pid]
+            bdt, gen, u1_val, _ = person_info[pid]
             birth_day = (bdt - _EPOCH).days
             age_at_tx = max((idx_day - birth_day) / _DAYS_PER_YEAR, 18.0)
             is_female = gen == _FEMALE_CONCEPT_ID

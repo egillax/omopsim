@@ -1285,7 +1285,7 @@ def test_custom_tco_positive_controls_isolation_dqd_and_config_roundtrip(
                 "primary outcomes (GI bleed, AMI, Stroke)",
                 "condition_concept_id IN (192671, 312327, 443454)",
             ),
-            ("all non-custom_tco rows", "pathway <> 'custom_tco'"),
+            ("all non-custom_tco rows", "pathway NOT LIKE 'custom_tco%'"),
         ):
             t_base = con_iso.sql(
                 f"SELECT * FROM read_parquet({base_d}) WHERE {filt} "
@@ -1342,14 +1342,14 @@ def test_custom_tco_positive_controls_isolation_dqd_and_config_roundtrip(
                         ) AS tx_end
                     FROM oracle.oracle_treatment t
                     JOIN oracle.oracle_person p ON p.person_id = t.person_id
-                    WHERE t.pathway = 'custom_tco'
+                    WHERE t.pathway = 'custom_tco:{name}'
                       AND t.ingredient_concept_id IN ({t_ing}, {c_ing})
                       AND (p.true_death_date IS NULL OR p.true_death_date > t.index_date)
                 ),
                 ev AS (
                     SELECT person_id, MIN(true_onset_date) AS onset_date
                     FROM oracle.oracle_disease_onset
-                    WHERE pathway = 'custom_tco'
+                    WHERE pathway = 'custom_tco:{name}'
                       AND condition_concept_id = {out_cid}
                     GROUP BY person_id
                 ),

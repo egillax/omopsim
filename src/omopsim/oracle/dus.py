@@ -112,7 +112,23 @@ class SwitchTruthSummary:
 
 @dataclass(frozen=True, slots=True)
 class DrugUtilizationTruthReport:
-    """Layer-1 drug-utilization, persistence, switching, and titration ground truth."""
+    """Layer-1 drug-utilization, persistence, switching, and titration ground truth.
+
+    Attributes:
+        dus_enabled: Whether longitudinal drug-utilization dynamics were enabled.
+        by_ingredient: Per-ingredient persistence truth across active clinical pathways
+            (excluding incidental ``pathway = 'background'`` dispensings such as
+            background Losartan). Durations count inclusive calendar days
+            ``[index_date, min(stop_date, cal_end, true_death_date)]`` aligned with
+            ``potential_days`` and Layer-2 dispensing bounds.
+        switches: Exact biological class-switching and add-on summaries.
+        n_titrated_metformin_expected_prob: Configured Layer-2 Metformin dose-titration
+            probability parameter from ``DrugUtilizationConfig`` (``0.0`` when disabled),
+            not an observed CDM titration count.
+        n_titrated_statin_expected_prob: Configured Layer-2 Atorvastatin dose-titration
+            probability parameter from ``DrugUtilizationConfig`` (``0.0`` when disabled),
+            not an observed CDM titration count.
+    """
 
     dus_enabled: bool
     by_ingredient: tuple[IngredientPersistenceTruth, ...]
@@ -196,12 +212,14 @@ def compute_true_drug_utilization(
         oracle_dir: Path to the simulation ``oracle/`` directory.
         ingredient_concept_ids: Optional sequence of standard RxNorm ingredient
             ``concept_id``s to include in ``by_ingredient``. When ``None`` (default),
-            evaluates all ingredients observed in ``oracle_treatment.parquet``.
+            evaluates all active clinical-pathway ingredients observed in
+            ``oracle_treatment.parquet`` (excluding incidental ``pathway = 'background'``
+            rows so pathway persistence such as ACEi->ARB Losartan is uncontaminated).
 
     Returns:
-        A :class:`DrugUtilizationTruthReport` containing per-ingredient persistence
-        metrics, exact biological switching/add-on summaries, and configured
-        dose-titration probabilities.
+        A :class:`DrugUtilizationTruthReport` containing per-ingredient inclusive-day
+        persistence metrics, exact biological switching/add-on summaries, and the
+        configured Layer-2 dose-titration probability parameters.
 
     Raises:
         FileNotFoundError: If required oracle Parquet files are missing.
@@ -226,13 +244,14 @@ def compute_true_drug_utilization(
     try:
         by_ingredient: list[IngredientPersistenceTruth] = []
         if filtered_ids is None or len(filtered_ids) > 0:
-            where_clause = (
-                ""
-                if filtered_ids is None
-                else "WHERE t.ingredient_concept_id IN ("
-                + ", ".join(str(cid) for cid in filtered_ids)
-                + ")"
-            )
+            where_filters = ["t.pathway <> 'background'"]
+            if filtered_ids is not None:
+                where_filters.append(
+                    "t.ingredient_concept_id IN ("
+                    + ", ".join(str(cid) for cid in filtered_ids)
+                    + ")"
+                )
+            where_clause = "WHERE " + " AND ".join(where_filters)
             pers_sql = f"""
             WITH first_episodes AS (
                 SELECT
@@ -252,7 +271,16 @@ def compute_true_drug_utilization(
                     fe.person_id,
                     fe.ingredient_concept_id,
                     GREATEST(
-                        1, DATE_DIFF('day', fe.index_date, fe.stop_date) + 1
+                        1,
+                        DATE_DIFF(
+                            'day',
+                            fe.index_date,
+                            LEAST(
+                                fe.stop_date,
+                                DATE '{cal_end_iso}',
+                                COALESCE(p.true_death_date, DATE '{cal_end_iso}')
+                            )
+                        ) + 1
                     )::DOUBLE AS duration_days,
                     (
                         DATE_DIFF(

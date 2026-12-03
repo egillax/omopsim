@@ -93,13 +93,22 @@ fn copy_or_link_athena_vocab(vocab_dir: &Path, cdm_dir: &Path, is_v55: bool) -> 
             return Err(format!("missing Athena vocabulary file: {}", src.display()));
         }
         let dst = cdm_dir.join(name);
-        if dst.exists() {
+        if dst.symlink_metadata().is_ok() {
             fs::remove_file(&dst)
                 .map_err(|e| format!("failed to replace {}: {e}", dst.display()))?;
         }
         if fs::hard_link(&src, &dst).is_err() {
             fs::copy(&src, &dst)
                 .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+        }
+    }
+    if !is_v55 {
+        for (name, _) in V55_EXTRA_CORE_VOCAB_FILES {
+            let stale = cdm_dir.join(name);
+            if stale.symlink_metadata().is_ok() {
+                fs::remove_file(&stale)
+                    .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
+            }
         }
     }
     Ok(())
@@ -121,6 +130,7 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let mut athena_dir: Option<PathBuf> = None;
     let mut num_threads: Option<usize> = None;
     let mut write_oracle = true;
+    let mut spec_flags_passed: Vec<&str> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -135,36 +145,59 @@ fn run_generate(args: &[String]) -> Result<(), String> {
             "--config" => config_path = Some(PathBuf::from(next(&mut i, "--config")?)),
             "--out" | "-o" => out_dir = Some(PathBuf::from(next(&mut i, "--out")?)),
             "--n" => {
+                spec_flags_passed.push("--n");
                 n = next(&mut i, "--n")?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --n: {e}"))?;
             }
-            "--site" => site = next(&mut i, "--site")?.to_string(),
-            "--cdm-version" => cdm_version = next(&mut i, "--cdm-version")?.to_string(),
+            "--site" => {
+                spec_flags_passed.push("--site");
+                site = next(&mut i, "--site")?.to_string();
+            }
+            "--cdm-version" => {
+                spec_flags_passed.push("--cdm-version");
+                cdm_version = next(&mut i, "--cdm-version")?.to_string();
+            }
             "--dgp-version" => {
+                spec_flags_passed.push("--dgp-version");
                 dgp_version = next(&mut i, "--dgp-version")?
                     .parse::<u32>()
                     .map_err(|e| format!("invalid --dgp-version: {e}"))?;
             }
             "--seed" => {
+                spec_flags_passed.push("--seed");
                 seed = next(&mut i, "--seed")?
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --seed: {e}"))?;
             }
-            "--calendar-start" => cal_start = next(&mut i, "--calendar-start")?.to_string(),
-            "--calendar-end" => cal_end = next(&mut i, "--calendar-end")?.to_string(),
-            "--age-dist" => age_dist = next(&mut i, "--age-dist")?.to_string(),
+            "--calendar-start" => {
+                spec_flags_passed.push("--calendar-start");
+                cal_start = next(&mut i, "--calendar-start")?.to_string();
+            }
+            "--calendar-end" => {
+                spec_flags_passed.push("--calendar-end");
+                cal_end = next(&mut i, "--calendar-end")?.to_string();
+            }
+            "--age-dist" => {
+                spec_flags_passed.push("--age-dist");
+                age_dist = next(&mut i, "--age-dist")?.to_string();
+            }
             "--person-id-offset" => {
+                spec_flags_passed.push("--person-id-offset");
                 person_id_offset = next(&mut i, "--person-id-offset")?
                     .parse::<i64>()
                     .map_err(|e| format!("invalid --person-id-offset: {e}"))?;
             }
             "--background-cloud" => {
+                spec_flags_passed.push("--background-cloud");
                 bg_cloud = next(&mut i, "--background-cloud")?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --background-cloud: {e}"))?;
             }
-            "--athena-dir" => athena_dir = Some(PathBuf::from(next(&mut i, "--athena-dir")?)),
+            "--athena-dir" => {
+                spec_flags_passed.push("--athena-dir");
+                athena_dir = Some(PathBuf::from(next(&mut i, "--athena-dir")?));
+            }
             "--threads" => {
                 num_threads = Some(
                     next(&mut i, "--threads")?
@@ -185,6 +218,23 @@ fn run_generate(args: &[String]) -> Result<(), String> {
 
     let out = out_dir.ok_or_else(|| "required argument --out <DIR> was not provided".to_string())?;
     let mut spec = if let Some(cfg) = config_path {
+        if !spec_flags_passed.is_empty() {
+            return Err(format!(
+                "cannot combine --config with spec override flag(s): {}",
+                spec_flags_passed.join(", ")
+            ));
+        }
+        if cfg
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+        {
+            return Err(format!(
+                "omopsim-cli --config expects a canonical JSON SimulationSpec file, got TOML '{}'; \
+                 use `omopsim generate --config ...` (Python CLI) or export to .json with `sim.to_config('study.json')`",
+                cfg.display()
+            ));
+        }
         let raw = fs::read_to_string(&cfg)
             .map_err(|e| format!("failed to read config {}: {e}", cfg.display()))?;
         SimulationSpec::parse_and_validate(&raw)?
@@ -214,12 +264,29 @@ fn run_generate(args: &[String]) -> Result<(), String> {
                 .as_deref()
                 .ok_or_else(|| "vocab.tier='athena' requires vocab.path".to_string())?,
         );
-        if spec.vocab.content_sha256.is_none() {
-            spec.vocab.content_sha256 = Some(athena_dir_content_sha256(&adir)?);
+        let computed = athena_dir_content_sha256(&adir)?;
+        if let Some(ref expected) = spec.vocab.content_sha256 {
+            if expected != &computed {
+                return Err(format!(
+                    "vocab.content_sha256 mismatch for {}: config specifies '{expected}', computed '{computed}'",
+                    adir.display()
+                ));
+            }
+        } else {
+            spec.vocab.content_sha256 = Some(computed);
         }
         athena_dir = Some(adir);
-    } else if spec.vocab.content_sha256.is_none() {
-        spec.vocab.content_sha256 = Some(core_vocab_content_sha256());
+    } else {
+        let computed = core_vocab_content_sha256();
+        if let Some(ref expected) = spec.vocab.content_sha256 {
+            if expected != &computed {
+                return Err(format!(
+                    "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
+                ));
+            }
+        } else {
+            spec.vocab.content_sha256 = Some(computed);
+        }
     }
     spec.validate()?;
 
@@ -227,7 +294,8 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     let vocab_ref = athena_dir.as_deref();
     let v_idx = VocabIndex::load_optional(vocab_ref)?;
     let eff_bg = v_idx.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
-    let bio_digest = bio_spec_sha256(&spec, eff_bg)?;
+    let nc_pool = v_idx.resolve_negative_control_pool(&spec);
+    let bio_digest = bio_spec_sha256(&spec, eff_bg, &nc_pool)?;
 
     let stats = generate_to_parquet(
         &spec,
@@ -276,6 +344,58 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a single RFC-4180 CSV line supporting quoted fields with embedded commas and `""` escapes.
+fn parse_csv_row(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_started = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == ',' {
+            fields.push(cur);
+            cur = String::new();
+            field_started = false;
+        } else if ch == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+        } else if ch.is_whitespace() && !field_started {
+            // Skip leading unquoted whitespace before a quoted or bare field
+            continue;
+        } else {
+            cur.push(ch);
+            field_started = true;
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted CSV field".to_string());
+    }
+    fields.push(cur);
+    Ok(fields)
+}
+
+fn find_col_ci<'a>(batch: &'a RecordBatch, candidates: &[&str]) -> Option<&'a ArrayRef> {
+    let schema = batch.schema();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let name = field.name();
+        if candidates.iter().any(|c| name.eq_ignore_ascii_case(c)) {
+            return Some(batch.column(idx));
+        }
+    }
+    None
+}
+
 fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
     let is_parquet = path
         .extension()
@@ -290,17 +410,25 @@ fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
             .map_err(|e| format!("failed to build parquet reader: {e}"))?;
         let mut pids = Vec::new();
         let mut idxs = Vec::new();
+        let mut global_row: usize = 0;
         for batch_res in reader {
             let batch = batch_res.map_err(|e| format!("cohort parquet read error: {e}"))?;
-            let pid_col = batch
-                .column_by_name("person_id")
-                .or_else(|| batch.column_by_name("subject_id"))
+            let pid_col = find_col_ci(&batch, &["person_id", "subject_id"])
                 .ok_or("cohort parquet requires 'person_id' or 'subject_id' column")?;
-            let date_col = batch
-                .column_by_name("cohort_start_date")
-                .or_else(|| batch.column_by_name("index_date"))
+            let date_col = find_col_ci(&batch, &["cohort_start_date", "index_date"])
                 .ok_or("cohort parquet requires 'cohort_start_date' or 'index_date' column")?;
             for r in 0..batch.num_rows() {
+                global_row += 1;
+                if pid_col.is_null(r) {
+                    return Err(format!(
+                        "cohort parquet row {global_row} has NULL person_id/subject_id"
+                    ));
+                }
+                if date_col.is_null(r) {
+                    return Err(format!(
+                        "cohort parquet row {global_row} has NULL cohort_start_date/index_date"
+                    ));
+                }
                 let pid = if let Some(a) = pid_col.as_any().downcast_ref::<Int64Array>() {
                     a.value(r)
                 } else if let Some(a) = pid_col.as_any().downcast_ref::<Int32Array>() {
@@ -327,14 +455,16 @@ fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
         return Ok((pids, idxs));
     }
 
-    // CSV input
+    // CSV input (strips optional UTF-8 BOM and handles RFC-4180 quoted fields)
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read cohort CSV {}: {e}", path.display()))?;
-    let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut lines = stripped.lines().filter(|l| !l.trim().is_empty());
     let header_line = lines.next().ok_or("cohort CSV is empty")?;
-    let headers: Vec<String> = header_line
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+    let headers: Vec<String> = parse_csv_row(header_line)
+        .map_err(|e| format!("malformed CSV header: {e}"))?
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     let pid_idx = headers
         .iter()
@@ -348,12 +478,13 @@ fn read_cohort_file(path: &Path) -> Result<(Vec<i64>, Vec<i32>), String> {
     let mut pids = Vec::new();
     let mut idxs = Vec::new();
     for (line_no, line) in lines.enumerate() {
-        let fields: Vec<&str> = line.split(',').collect();
+        let fields = parse_csv_row(line)
+            .map_err(|e| format!("malformed CSV row {}: {e}", line_no + 2))?;
         if fields.len() <= pid_idx || fields.len() <= date_idx {
             return Err(format!("malformed CSV row {}", line_no + 2));
         }
-        let pid_str = fields[pid_idx].trim().trim_matches('"');
-        let date_str = fields[date_idx].trim().trim_matches('"');
+        let pid_str = fields[pid_idx].trim();
+        let date_str = fields[date_idx].trim();
         let pid: i64 = pid_str
             .parse()
             .map_err(|e| format!("invalid person_id '{pid_str}' on row {}: {e}", line_no + 2))?;
@@ -420,6 +551,13 @@ fn run_oracle(args: &[String]) -> Result<(), String> {
         raw_dir
     } else if raw_dir.join("oracle").join("oracle_metadata.parquet").is_file() {
         raw_dir.join("oracle")
+    } else if raw_dir
+        .join("parquet")
+        .join("oracle")
+        .join("oracle_metadata.parquet")
+        .is_file()
+    {
+        raw_dir.join("parquet").join("oracle")
     } else {
         return Err(format!(
             "oracle_metadata.parquet not found under {}",

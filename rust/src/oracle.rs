@@ -13,26 +13,28 @@ use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
     cad_annual_rate, chf_annual_rate, ckd_annual_rate, clinical_shock_multiplier,
-    copd_annual_rate, custom_tco_effective_log_hr, custom_tco_has_non_ph_or_hte,
-    death_linear_predictor, dementia_annual_rate, effective_causal_log_hr,
-    exact_all_cause_death_piecewise, exact_all_cause_death_piecewise_checkpoints,
-    exact_competing_risk_piecewise, exact_competing_risk_piecewise_checkpoints,
-    gi_bleed_annual_rate, gi_bleed_celecoxib_log_hr, htn_annual_rate, lipid_annual_rate,
-    malignancy_annual_rate, negative_control_annual_rate, nsaid_stop_annual_rate, oa_annual_rate,
-    p_afib_doac_fn, p_afib_treat_fn, p_celecoxib_fn, p_ppi_fn, pathway_has_non_ph_or_hte,
-    pathway_override, pneumonia_alpha_daily, pneumonia_base_daily_rate, push_clinical_shock_cuts,
-    sample_hawkes_events_piecewise, sample_piecewise_exp, sample_piecewise_recurrent,
-    sample_seasonal_recurrent, sigmoid, stroke_annual_rate, stroke_anticoag_log_hr,
-    t2dm_annual_rate, ulcer_annual_rate, year_bin_age, AnticoagArm, CompetingRiskSummary,
-    CompetingSegment, DeathModifier, HazardInterval, NsaidArm, PpiArm, DEATH_SHIFT_CHF,
-    DEATH_SHIFT_CKD, DEATH_SHIFT_DEMENTIA, DEATH_SHIFT_MALIG, DEATH_SPIKE_AMI,
-    DEATH_SPIKE_AMI_DAYS, DEATH_SPIKE_COVID, DEATH_SPIKE_COVID_DAYS, DEATH_SPIKE_GIBLEED,
-    DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_SEPSIS, DEATH_SPIKE_SEPSIS_DAYS, DEATH_SPIKE_STROKE,
-    DEATH_SPIKE_STROKE_DAYS, GI_BLEED_ANTICOAG_LOG_HR, GI_BLEED_NONSELECTIVE_LOG_HR,
-    GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS, OA_NSAID_INIT_ANNUAL_RATE,
+    constant_causal_log_hr, constant_custom_tco_log_hr, copd_annual_rate,
+    custom_tco_effective_log_hr, custom_tco_has_non_ph_or_hte, death_linear_predictor,
+    dementia_annual_rate, effective_causal_log_hr, exact_all_cause_death_piecewise,
+    exact_all_cause_death_piecewise_checkpoints, exact_competing_risk_piecewise,
+    exact_competing_risk_piecewise_checkpoints, gi_bleed_annual_rate, gi_bleed_celecoxib_log_hr,
+    htn_annual_rate, lipid_annual_rate, malignancy_annual_rate, negative_control_annual_rate,
+    nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn, p_afib_treat_fn, p_celecoxib_fn,
+    p_ppi_fn, pathway_has_non_ph_or_hte, pathway_override, pneumonia_alpha_daily,
+    pneumonia_base_daily_rate, push_clinical_shock_cuts, sample_hawkes_events_piecewise,
+    sample_piecewise_exp, sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid,
+    stroke_annual_rate, stroke_anticoag_log_hr, t2dm_annual_rate, ulcer_annual_rate, year_bin_age,
+    AnticoagArm, CompetingRiskSummary, CompetingSegment, DeathModifier, HazardInterval, NsaidArm,
+    PpiArm, DEATH_SHIFT_CHF, DEATH_SHIFT_CKD, DEATH_SHIFT_DEMENTIA, DEATH_SHIFT_MALIG,
+    DEATH_SPIKE_AMI, DEATH_SPIKE_AMI_DAYS, DEATH_SPIKE_COVID, DEATH_SPIKE_COVID_DAYS,
+    DEATH_SPIKE_GIBLEED, DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_SEPSIS, DEATH_SPIKE_SEPSIS_DAYS,
+    DEATH_SPIKE_STROKE, DEATH_SPIKE_STROKE_DAYS, GI_BLEED_ANTICOAG_LOG_HR,
+    GI_BLEED_NONSELECTIVE_LOG_HR, GI_BLEED_PPI_LOG_HR, GI_BLEED_REFRACTORY_DAYS,
+    OA_NSAID_INIT_ANNUAL_RATE,
 };
 use crate::ou_labs::{nonlinear_lab_log_hr, AdaptedOuChain, LabHazardKind};
 use crate::rng::{Pcg64, StreamDomain};
+use crate::sccs::simulate_sccs_for_person;
 use crate::spec::{SimulationSpec, MAX_NEGATIVE_CONTROLS};
 
 /// Bitmask flags representing patient state strictly at `t <= cohort_start_date`.
@@ -143,13 +145,6 @@ impl OracleOutcome {
             }
         }
         Self::parse(name)
-    }
-
-    pub fn nc_concept_id(self) -> Option<i32> {
-        match self {
-            Self::NegativeControl(idx) => NEGATIVE_CONTROL_CONDITIONS.get(idx).copied(),
-            _ => None,
-        }
     }
 }
 
@@ -299,6 +294,13 @@ pub struct OracleCohortView<'a> {
     pub htn_onset_days: Option<&'a [i32]>,
     pub t2dm_onset_days: Option<&'a [i32]>,
     pub ckd_onset_days: Option<&'a [i32]>,
+    pub afib_onset_days: Option<&'a [i32]>,
+    pub oa_onset_days: Option<&'a [i32]>,
+    pub htn_rec_days: Option<&'a [i32]>,
+    pub t2dm_rec_days: Option<&'a [i32]>,
+    pub afib_rec_days: Option<&'a [i32]>,
+    pub oa_rec_days: Option<&'a [i32]>,
+    pub last_sccs_ev_days: Option<&'a [i32]>,
     pub bp_drug_start_days: Option<&'a [i32]>,
     pub met_start_days: Option<&'a [i32]>,
     pub dm2_start_days: Option<&'a [i32]>,
@@ -355,6 +357,13 @@ impl<'a> OracleCohortView<'a> {
             self.htn_onset_days,
             self.t2dm_onset_days,
             self.ckd_onset_days,
+            self.afib_onset_days,
+            self.oa_onset_days,
+            self.htn_rec_days,
+            self.t2dm_rec_days,
+            self.afib_rec_days,
+            self.oa_rec_days,
+            self.last_sccs_ev_days,
             self.bp_drug_start_days,
             self.met_start_days,
             self.dm2_start_days,
@@ -461,6 +470,7 @@ struct ForwardState<'a> {
     anticoag_arm: AnticoagArm,
     anticoag_window: Option<(i32, i32)>,
     anticoag_tx_start: i32,
+    anticoag_switch_day: Option<i32>,
     ppi_window: Option<(i32, i32)>,
     custom_tco_target_win: Option<(i32, i32)>,
     custom_tco_tx_start: i32,
@@ -558,6 +568,12 @@ fn build_competing_segments(
                 push_cut(e);
                 if cs.enabled && cs.pathway == "afib_stroke" {
                     push_cut(state.anticoag_tx_start.saturating_add(cs.changepoint_days));
+                }
+            }
+            if let Some(sw) = state.anticoag_switch_day {
+                push_cut(sw);
+                if cs.enabled && cs.pathway == "afib_stroke" {
+                    push_cut(sw.saturating_add(cs.changepoint_days));
                 }
             }
             if cs.enabled && cs.pathway == "afib_stroke" {
@@ -769,14 +785,22 @@ fn build_competing_segments(
                         0.0
                     } else {
                         let ac_now = match state.anticoag_window {
-                            Some((a, b)) if s_i >= a && s_i < b => state.anticoag_arm,
+                            Some((a, b)) if s_i >= a && s_i < b => {
+                                if state.anticoag_switch_day.is_some_and(|sw| s_i >= sw) {
+                                    AnticoagArm::Doac
+                                } else {
+                                    state.anticoag_arm
+                                }
+                            }
                             _ => AnticoagArm::None,
                         };
                         let causal_mult = if stroke_causal_active && ac_now == AnticoagArm::Doac {
-                            let elapsed = f64::from(s_i - state.anticoag_tx_start).max(0.0);
-                            let age_tx = ((i64::from(state.anticoag_tx_start)
-                                - i64::from(birth_day))
-                                as f64
+                            let tx_start = match state.anticoag_switch_day {
+                                Some(sw) if s_i >= sw => sw,
+                                _ => state.anticoag_tx_start,
+                            };
+                            let elapsed = f64::from(s_i - tx_start).max(0.0);
+                            let age_tx = ((i64::from(tx_start) - i64::from(birth_day)) as f64
                                 / DAYS_PER_YEAR)
                                 .max(18.0);
                             let eff = effective_causal_log_hr(
@@ -1001,6 +1025,7 @@ fn eval_one_impl(
     horizon_days: f64,
     intervention: TreatmentIntervention,
     checkpoints_rel: Option<&[f64]>,
+    allow_past_cal_end: bool,
 ) -> Result<(CompetingRiskSummary, f64, Vec<(f64, f64)>), String> {
     let flags = cohort.state_flags[idx];
     let n_cp = checkpoints_rel.map_or(0, |c| c.len());
@@ -1065,6 +1090,29 @@ fn eval_one_impl(
     let init_htn_onset = opt_day(cohort.htn_onset_days, has_htn);
     let init_t2dm_onset = opt_day(cohort.t2dm_onset_days, has_t2dm);
     let init_ckd_onset = opt_day(cohort.ckd_onset_days, has_ckd);
+    let init_afib_onset = opt_day(cohort.afib_onset_days, has_afib);
+    let init_oa_onset = opt_day(cohort.oa_onset_days, has_oa);
+    let init_htn_rec = match cohort.htn_rec_days.map(|s| s[idx]) {
+        Some(d) if d != NO_DAY => Some(d),
+        None if has_htn && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_htn_onset,
+        _ => None,
+    };
+    let init_t2dm_rec = match cohort.t2dm_rec_days.map(|s| s[idx]) {
+        Some(d) if d != NO_DAY => Some(d),
+        None if has_t2dm && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_t2dm_onset,
+        _ => None,
+    };
+    let init_afib_rec = match cohort.afib_rec_days.map(|s| s[idx]) {
+        Some(d) if d != NO_DAY => Some(d),
+        None if has_afib && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_afib_onset,
+        _ => None,
+    };
+    let init_oa_rec = match cohort.oa_rec_days.map(|s| s[idx]) {
+        Some(d) if d != NO_DAY => Some(d),
+        None if has_oa && spec.clinical.chronic_recognition_lag_days <= 0.0 => init_oa_onset,
+        _ => None,
+    };
+    let last_sccs_ev_day = cohort.last_sccs_ev_days.map_or(NO_DAY, |s| s[idx]);
     let init_bp_start = opt_day(cohort.bp_drug_start_days, false);
     let init_met_start = opt_day(cohort.met_start_days, false);
     let init_dm2_start = opt_day(cohort.dm2_start_days, false);
@@ -1090,13 +1138,30 @@ fn eval_one_impl(
     let init_nsaid = NsaidArm::from_i32(cohort.nsaid_arm[idx])?;
     let init_anticoag = AnticoagArm::from_i32(cohort.anticoag_arm[idx])?;
 
-    // Strict half-open forward risk window `[win_start, t_end_f)` matching Layer-1 continuous time:
-    // History includes `<= t0`; forward horizon covers `(t0, min(t0 + horizon_days, cal_end)]`
-    // which in half-open day units is `[t0 + 1, min(t0 + 1 + horizon_days, cal_end + 1))`.
+    // Strict half-open forward risk window `[win_start, t_end_f)` matching Layer-1 continuous time.
+    // For factual `predict_risk()`, censor administratively at `cal_end_excl`; for counterfactual
+    // `evaluate_marginal_effect()`, integrate the full uncensored `[0, horizon_days]` potential
+    // outcome trajectory (`allow_past_cal_end = true`) so RMST and Struthers-Kalbfleisch Cox HR
+    // never treat administratively censored patients as immortal.
     let cal_end_excl = cal_end.saturating_add(1);
     let win_start = t0.saturating_add(1).max(cal_start);
-    let t_end_f = (f64::from(t0) + 1.0 + horizon_days).min(f64::from(cal_end_excl));
-    let t_end = (t_end_f.ceil() as i32).min(cal_end_excl);
+    let horizon_end_f = f64::from(t0) + 1.0 + horizon_days;
+    let t_end_f = if allow_past_cal_end {
+        horizon_end_f
+    } else {
+        horizon_end_f.min(f64::from(cal_end_excl))
+    };
+    let t_end = if allow_past_cal_end {
+        t_end_f.ceil() as i32
+    } else {
+        (t_end_f.ceil() as i32).min(cal_end_excl)
+    };
+    let eff_cal_end_excl = if allow_past_cal_end {
+        cal_end_excl.max(t_end)
+    } else {
+        cal_end_excl
+    };
+    let eff_cal_end = eff_cal_end_excl.saturating_sub(1);
     let eff_t0 = win_start;
     let checkpoints_abs: Vec<f64> = checkpoints_rel
         .map(|rels| {
@@ -1108,13 +1173,16 @@ fn eval_one_impl(
 
     // Check if single-event target already occurred at <= t0, GI 3-event lifetime cap was reached,
     // or NC is disabled in spec.
+    let effective_nc_len = spec
+        .clinical
+        .negative_control_concepts
+        .as_ref()
+        .map_or(spec.clinical.negative_control_count, Vec::len);
     let target_blocked = match outcome {
         OracleOutcome::Ami => has_ami,
         OracleOutcome::Stroke => has_stroke,
         OracleOutcome::GiBleed => prior_gi_count >= 3,
-        OracleOutcome::NegativeControl(nc_idx) => {
-            has_prior_nc || nc_idx >= spec.clinical.negative_control_count
-        }
+        OracleOutcome::NegativeControl(nc_idx) => has_prior_nc || nc_idx >= effective_nc_len,
         OracleOutcome::CustomTco(tco_idx) => {
             has_prior_nc || tco_idx >= spec.clinical.custom_tcos.len()
         }
@@ -1123,32 +1191,32 @@ fn eval_one_impl(
 
     // Baseline death modifiers strictly known at <= t0
     let base_death_eta = death_linear_predictor(u, u_unobs, spec);
-    let mut base_death_mods = Vec::with_capacity(10);
+    let mut base_death_mods = Vec::with_capacity(12);
     if has_chf {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end_excl,
+            end_day: eff_cal_end_excl,
             log_hr: DEATH_SHIFT_CHF,
         });
     }
     if has_malig {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end_excl,
+            end_day: eff_cal_end_excl,
             log_hr: DEATH_SHIFT_MALIG,
         });
     }
     if has_dementia {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end_excl,
+            end_day: eff_cal_end_excl,
             log_hr: DEATH_SHIFT_DEMENTIA,
         });
     }
     if has_ckd {
         base_death_mods.push(DeathModifier {
             start_day: t0,
-            end_day: cal_end_excl,
+            end_day: eff_cal_end_excl,
             log_hr: DEATH_SHIFT_CKD,
         });
     }
@@ -1160,7 +1228,7 @@ fn eval_one_impl(
         (last_gi_day, DEATH_SPIKE_GIBLEED_DAYS, DEATH_SPIKE_GIBLEED),
     ] {
         if d != NO_DAY {
-            let exp_end = d.saturating_add(win).min(cal_end_excl);
+            let exp_end = d.saturating_add(win).min(eff_cal_end_excl);
             if exp_end > win_start {
                 base_death_mods.push(DeathModifier {
                     start_day: d.min(win_start),
@@ -1170,29 +1238,43 @@ fn eval_one_impl(
             }
         }
     }
+    let sccs_cfg = &spec.clinical.sccs;
+    let sccs_mort_active = sccs_cfg.enabled
+        && sccs_cfg.post_event_mortality_log_hr.abs() > 1e-12
+        && sccs_cfg.post_event_mortality_days > 0;
+    if sccs_mort_active && last_sccs_ev_day != NO_DAY {
+        let exp_end = last_sccs_ev_day
+            .saturating_add(sccs_cfg.post_event_mortality_days)
+            .min(eff_cal_end_excl);
+        if exp_end > win_start {
+            base_death_mods.push(DeathModifier {
+                start_day: last_sccs_ev_day.min(win_start),
+                end_day: exp_end,
+                log_hr: sccs_cfg.post_event_mortality_log_hr,
+            });
+        }
+    }
 
-    // Resolve initial (baseline) treatment arms under `intervention`
-    // (Controlled direct effect holding other medication classes at their natural/baseline process.)
+    // Resolve initial (baseline) treatment arms under `intervention`.
+    // Under explicit counterfactual `do(A = a)`, uniformly anchor initiation at `t0` across both
+    // arms (new-initiation intervention matching `conditional_hr()`); under `Observed`, preserve
+    // prevalent users' actual historical `init_*_start`.
     let (base_nsaid_arm, base_nsaid_win, base_nsaid_tx_start) = match intervention {
         TreatmentIntervention::Nsaid(a) => (
             a,
             if a == NsaidArm::None {
                 None
             } else {
-                Some((t0, cal_end_excl))
+                Some((t0, eff_cal_end_excl))
             },
-            if a == init_nsaid {
-                init_nsaid_start.unwrap_or(t0)
-            } else {
-                t0
-            },
+            t0,
         ),
         _ => (
             init_nsaid,
             if init_nsaid == NsaidArm::None {
                 None
             } else {
-                Some((t0, cal_end_excl))
+                Some((t0, eff_cal_end_excl))
             },
             init_nsaid_start.unwrap_or(t0),
         ),
@@ -1203,95 +1285,91 @@ fn eval_one_impl(
             if a == AnticoagArm::None {
                 None
             } else {
-                Some((t0, cal_end_excl))
+                Some((t0, eff_cal_end_excl))
             },
-            if a == init_anticoag {
-                init_ac_start.unwrap_or(t0)
-            } else {
-                t0
-            },
+            t0,
         ),
         _ => (
             init_anticoag,
             if init_anticoag == AnticoagArm::None {
                 None
             } else {
-                Some((t0, cal_end_excl))
+                Some((t0, eff_cal_end_excl))
             },
             init_ac_start.unwrap_or(t0),
         ),
     };
     let base_ppi_win = match intervention {
-        TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, cal_end_excl)),
+        TreatmentIntervention::Ppi(PpiArm::Omeprazole) => Some((t0, eff_cal_end_excl)),
         TreatmentIntervention::Ppi(PpiArm::None) => None,
         // Under do(no_nsaid), co-prescribed NSAID-gastroprotection PPI stops with the NSAID.
         TreatmentIntervention::Nsaid(NsaidArm::None) if init_nsaid != NsaidArm::None => None,
         _ => {
             if init_on_ppi {
-                Some((t0, cal_end_excl))
+                Some((t0, eff_cal_end_excl))
             } else {
                 None
             }
         }
     };
     let (base_custom_win, base_custom_tx_start) = match intervention {
-        TreatmentIntervention::CustomTco(true) => (
-            Some((t0, cal_end_excl)),
-            if init_custom_arm == 2 {
-                init_custom_start.unwrap_or(t0)
-            } else {
-                t0
-            },
-        ),
+        TreatmentIntervention::CustomTco(true) => (Some((t0, eff_cal_end_excl)), t0),
         TreatmentIntervention::CustomTco(false) => (None, t0),
         _ => {
             if init_custom_arm == 2 {
-                (Some((t0, cal_end_excl)), init_custom_start.unwrap_or(t0))
+                (Some((t0, eff_cal_end_excl)), init_custom_start.unwrap_or(t0))
             } else {
                 (None, t0)
             }
         }
     };
 
-    // Exact instantaneous annual event hazard at `win_start` (zero MC noise)
+    // Exact instantaneous annual event hazard at `win_start` (incorporating calendar shocks,
+    // non-PH/HTE, and RB-averaged OU lab shift when `nl.enabled`)
     let nl = &spec.clinical.nonlinear_hazards;
     let cs = &spec.clinical.causal_scenario;
-    let init_ou_prefix: Option<AdaptedOuChain> = if nl.enabled {
-        let mut dummy = Pcg64::for_person(spec.seed, local_pid_i64 as u64, StreamDomain::Oracle);
-        Some(AdaptedOuChain::new_oracle_rollout(
-            spec.seed,
-            local_pid_i64,
-            cal_start,
-            t0,
-            t0,
-            &mut dummy,
-        ))
-    } else {
-        None
-    };
     let age_t0 = year_bin_age(eff_t0, cal_start, birth_day);
     let age18_d = age_gate_day(birth_day, 18.0);
     let age25_d = age_gate_day(birth_day, 25.0);
-    let initial_event_rate = if target_blocked || win_start >= cal_end_excl {
-        0.0
-    } else {
+    let eval_initial_rate = |ou_opt: Option<&AdaptedOuChain>| -> f64 {
+        if target_blocked || win_start >= eff_cal_end_excl {
+            return 0.0;
+        }
         match outcome {
             OracleOutcome::Death => {
                 if eff_t0 <= cal_start {
                     0.0
                 } else {
-                    exact_all_cause_death_piecewise(
+                    let base_rate = exact_all_cause_death_piecewise(
                         f64::from(eff_t0),
                         f64::from(eff_t0),
                         birth_day,
                         base_death_eta,
                         &base_death_mods,
                     )
-                    .true_annual_hazard
+                    .true_annual_hazard;
+                    if let Some(ou) = ou_opt {
+                        let (_, egfr) = ou.scr_and_egfr_at(
+                            eff_t0,
+                            birth_day,
+                            is_female,
+                            u,
+                            init_ckd_onset,
+                            true,
+                            spec.seed,
+                            local_pid_i64,
+                        );
+                        base_rate
+                            * nonlinear_lab_log_hr(nl, LabHazardKind::Mortality, 5.5, 120.0, egfr)
+                                .exp()
+                    } else {
+                        base_rate
+                    }
                 }
             }
             OracleOutcome::GiBleed => {
-                if last_gi_day != NO_DAY && eff_t0 < last_gi_day.saturating_add(GI_BLEED_REFRACTORY_DAYS)
+                if last_gi_day != NO_DAY
+                    && eff_t0 < last_gi_day.saturating_add(GI_BLEED_REFRACTORY_DAYS)
                 {
                     0.0
                 } else {
@@ -1329,6 +1407,7 @@ fn eval_one_impl(
                         base_nsaid_arm,
                         spec,
                     ) * causal_mult
+                        * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", eff_t0)
                 }
             }
             OracleOutcome::Stroke => {
@@ -1357,7 +1436,7 @@ fn eval_one_impl(
                     } else {
                         1.0
                     };
-                    let lab_mult = if let Some(ref ou) = init_ou_prefix {
+                    let lab_mult = if let Some(ou) = ou_opt {
                         let a1c = ou.hba1c_at(
                             eff_t0,
                             u,
@@ -1403,13 +1482,14 @@ fn eval_one_impl(
                         spec,
                     ) * causal_mult
                         * lab_mult
+                        * clinical_shock_multiplier(spec, "afib_stroke", eff_t0)
                 }
             }
             OracleOutcome::Ami => {
                 if eff_t0 < age25_d {
                     0.0
                 } else {
-                    let lab_mult = if let Some(ref ou) = init_ou_prefix {
+                    let lab_mult = if let Some(ou) = ou_opt {
                         let a1c = ou.hba1c_at(
                             eff_t0,
                             u,
@@ -1447,6 +1527,7 @@ fn eval_one_impl(
                     };
                     ami_annual_rate(u, age_t0.max(25.0), has_cad, has_htn, has_t2dm, spec)
                         * lab_mult
+                        * clinical_shock_multiplier(spec, "cardiometabolic_renal", eff_t0)
                 }
             }
             OracleOutcome::NegativeControl(nc_idx) => {
@@ -1476,6 +1557,33 @@ fn eval_one_impl(
                 }
             }
         }
+    };
+    let mut initial_event_rate = if nl.enabled {
+        if horizon_days == 0.0 || t_end_f <= f64::from(win_start) {
+            let seed_mix_0 = spec.seed ^ (t0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut sum_r = 0.0;
+            for m in 0..RB_TRAJECTORIES {
+                let mut trng = Pcg64::for_person(
+                    seed_mix_0,
+                    (local_pid_i64 as u64).wrapping_mul(256).wrapping_add(m as u64),
+                    StreamDomain::Oracle,
+                );
+                let ou = AdaptedOuChain::new_oracle_rollout(
+                    spec.seed,
+                    local_pid_i64,
+                    cal_start,
+                    t0,
+                    eff_t0.max(t0),
+                    &mut trng,
+                );
+                sum_r += eval_initial_rate(Some(&ou));
+            }
+            sum_r / (RB_TRAJECTORIES as f64)
+        } else {
+            0.0 // populated via RB average across `traj_ou` below
+        }
+    } else {
+        eval_initial_rate(None)
     };
 
     if horizon_days == 0.0 || t_end_f <= f64::from(win_start) {
@@ -1509,6 +1617,7 @@ fn eval_one_impl(
         anticoag_arm: base_ac_arm,
         anticoag_window: base_ac_win,
         anticoag_tx_start: base_ac_tx_start,
+        anticoag_switch_day: None,
         ppi_window: base_ppi_win,
         custom_tco_target_win: base_custom_win,
         custom_tco_tx_start: base_custom_tx_start,
@@ -1571,8 +1680,14 @@ fn eval_one_impl(
     let mut m2_risk = 0.0;
     let mut sum_surv = 0.0;
     let mut sum_death = 0.0;
+    let mut sum_init_rate = 0.0;
     let mut sum_curve = vec![(0.0_f64, 0.0_f64); n_cp];
     let seed_mix = spec.seed ^ (t0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let lag_m = spec.clinical.chronic_recognition_lag_days;
+    let dus = &spec.clinical.drug_utilization;
+    let gi_causal_active = cs.enabled && cs.pathway == "oa_nsaid_gibleed";
+    let stroke_causal_active = cs.enabled && cs.pathway == "afib_stroke";
+    let base_cel_log_hr = gi_bleed_celecoxib_log_hr(spec);
 
     let local_pid = local_pid_i64 as u64;
     for m in 0..RB_TRAJECTORIES {
@@ -1595,6 +1710,9 @@ fn eval_one_impl(
         } else {
             None
         };
+        if nl.enabled {
+            sum_init_rate += eval_initial_rate(traj_ou.as_ref());
+        }
         let mut changed = traj_ou.is_some();
 
         // 1. Future upstream chronic diseases (only if absent at t0)
@@ -1648,44 +1766,97 @@ fn eval_one_impl(
             }
             d
         };
-        // Future BP / T2DM baseline drug starts when nonlinear lab hazards are enabled
+        // Future BP / T2DM baseline drug starts when nonlinear lab hazards are enabled.
+        // Gated on `init_*_start.is_none()` (NOT `!has_htn`/`!has_t2dm`!) using strictly `<= t0`
+        // recognition status so newly diagnosed cohorts (`t0 == onset`) and pre-index unrecognized
+        // chronic disease accurately receive future Metformin, 2nd-line DM, and BP therapy.
         let mut bp_drug_start = init_bp_start;
         let mut met_start = init_met_start;
         let mut dm2_start = init_dm2_start;
         if nl.enabled {
-            let lag_m = spec.clinical.chronic_recognition_lag_days;
-            if !has_htn {
-                if let Some(hd) = htn_day {
-                    let rec = if lag_m > 0.0 {
-                        hd.saturating_add((trng.next_exponential() * lag_m).round().min(1_095.0) as i32)
+            if bp_drug_start.is_none() {
+                let htn_rec_opt = if has_htn {
+                    if let Some(r) = init_htn_rec {
+                        Some(r)
+                    } else if lag_m > 0.0 {
+                        let onset = init_htn_onset.unwrap_or(t0);
+                        let cap = onset.saturating_add(1_095);
+                        if t0 < cap {
+                            let rem = (trng.next_exponential() * lag_m).round().max(1.0) as i32;
+                            Some(t0.saturating_add(rem).min(cap))
+                        } else {
+                            Some(cap)
+                        }
                     } else {
-                        hd
-                    };
-                    if rec + 7 <= cal_end {
-                        bp_drug_start = Some(rec + 7);
+                        init_htn_onset
+                    }
+                } else {
+                    htn_day.map(|hd| {
+                        if lag_m > 0.0 {
+                            hd.saturating_add(
+                                (trng.next_exponential() * lag_m).round().min(1_095.0) as i32,
+                            )
+                        } else {
+                            hd
+                        }
+                    })
+                };
+                if let Some(rec) = htn_rec_opt {
+                    let s = rec.saturating_add(7);
+                    if s > t0 && s <= eff_cal_end {
+                        bp_drug_start = Some(s);
+                        changed = true;
                     }
                 }
             }
-            if !has_t2dm {
-                if let Some(td) = t2dm_day {
-                    let rec = if lag_m > 0.0 {
-                        td.saturating_add((trng.next_exponential() * lag_m).round().min(1_095.0) as i32)
+            if met_start.is_none() || dm2_start.is_none() {
+                let t2dm_rec_opt = if has_t2dm {
+                    if let Some(r) = init_t2dm_rec {
+                        Some(r)
+                    } else if lag_m > 0.0 {
+                        let onset = init_t2dm_onset.unwrap_or(t0);
+                        let cap = onset.saturating_add(1_095);
+                        if t0 < cap {
+                            let rem = (trng.next_exponential() * lag_m).round().max(1.0) as i32;
+                            Some(t0.saturating_add(rem).min(cap))
+                        } else {
+                            Some(cap)
+                        }
                     } else {
-                        td
-                    };
-                    if rec + 7 <= cal_end {
-                        met_start = Some(rec + 7);
+                        init_t2dm_onset
                     }
-                    let sec = rec + 180;
-                    if sec <= cal_end {
-                        let prior_htn = htn_day.is_some_and(|hd| hd <= sec);
-                        let p_sec = sigmoid(
-                            -1.25
-                                + if prior_htn { 0.35 } else { 0.0 }
-                                + 0.40 * spec.clinical.unmeasured_confounding * u_unobs,
-                        );
-                        if trng.next_bernoulli(p_sec) {
-                            dm2_start = Some(sec);
+                } else {
+                    t2dm_day.map(|td| {
+                        if lag_m > 0.0 {
+                            td.saturating_add(
+                                (trng.next_exponential() * lag_m).round().min(1_095.0) as i32,
+                            )
+                        } else {
+                            td
+                        }
+                    })
+                };
+                if let Some(rec) = t2dm_rec_opt {
+                    if met_start.is_none() {
+                        let ms = rec.saturating_add(7);
+                        if ms > t0 && ms <= eff_cal_end {
+                            met_start = Some(ms);
+                            changed = true;
+                        }
+                    }
+                    if dm2_start.is_none() {
+                        let sec = rec.saturating_add(180);
+                        if sec > t0 && sec <= eff_cal_end {
+                            let prior_htn = htn_day.is_some_and(|hd| hd <= sec);
+                            let p_sec = sigmoid(
+                                -1.25
+                                    + if prior_htn { 0.35 } else { 0.0 }
+                                    + 0.40 * spec.clinical.unmeasured_confounding * u_unobs,
+                            );
+                            if trng.next_bernoulli(p_sec) {
+                                dm2_start = Some(sec);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1874,53 +2045,136 @@ fn eval_one_impl(
             d
         };
 
-        // 2. Future treatment initiation / discontinuation (respecting sustained `do(A = a)`)
+        // 2. Future treatment initiation / discontinuation / switching (respecting sustained `do(A = a)`)
         let (mut ac_arm, mut ac_win, mut ac_tx_start) =
             (base_ac_arm, base_ac_win, base_ac_tx_start);
+        let mut ac_switch_day: Option<i32> = None;
         if !matches!(intervention, TreatmentIntervention::Anticoag(_)) {
             if init_anticoag != AnticoagArm::None {
-                if let Some(sd) = sample_piecewise_exp(
+                let sd_opt = sample_piecewise_exp(
                     &mut trng,
                     &[HazardInterval {
                         start_day: f_start,
                         end_day: t_end,
                         annual_rate: anticoag_stop_annual_rate(adherence_pdc),
                     }],
-                ) {
+                );
+                let eff_stop = if let Some(sd) = sd_opt {
                     ac_win = Some((t0, sd));
                     changed = true;
+                    sd
+                } else {
+                    eff_cal_end_excl
+                };
+                // Model conditional future Warfarin -> DOAC switch given still on Warfarin at `t0`
+                if init_anticoag == AnticoagArm::Warfarin
+                    && dus.enabled
+                    && dus.warfarin_to_doac_switch_prob > 0.0
+                {
+                    let p_sw = dus.warfarin_to_doac_switch_prob;
+                    let init_s = init_ac_start.unwrap_or(t0);
+                    let elapsed = f64::from(t0 - init_s).max(0.0);
+                    let s_lag = if elapsed < 45.0 {
+                        1.0
+                    } else if elapsed >= 900.0 {
+                        0.0
+                    } else {
+                        (-(elapsed - 45.0) / 210.0).exp()
+                    };
+                    let denom = (1.0 - p_sw) + p_sw * s_lag;
+                    let p_cond = if denom > 1e-15 {
+                        (p_sw * s_lag / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if p_cond > 0.0 && trng.next_bernoulli(p_cond) {
+                        let sw = if elapsed < 45.0 {
+                            let lag =
+                                (45.0 + trng.next_exponential() * 210.0).clamp(45.0, 900.0) as i32;
+                            init_s.saturating_add(lag)
+                        } else {
+                            let rem = (trng.next_exponential() * 210.0) as i32;
+                            t0.saturating_add(1)
+                                .saturating_add(rem)
+                                .min(init_s.saturating_add(900))
+                        };
+                        if sw >= f_start && sw < eff_stop && sw <= eff_cal_end {
+                            ac_switch_day = Some(sw);
+                            changed = true;
+                        }
+                    }
                 }
-            } else if !has_afib {
-                if let Some(af_d) = afib_day {
-                    let age_init = ((i64::from(af_d) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR)
+            } else {
+                let afib_rec_opt = if has_afib {
+                    if init_afib_rec.is_none() && lag_m > 0.0 {
+                        let onset = init_afib_onset.unwrap_or(t0);
+                        let cap = onset.saturating_add(1_095);
+                        if t0 < cap {
+                            let rem = (trng.next_exponential() * lag_m).round().max(1.0) as i32;
+                            let r = t0.saturating_add(rem).min(cap);
+                            if r < t_end { Some(r) } else { None }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    afib_day.and_then(|af_d| {
+                        let r = if lag_m > 0.0 {
+                            af_d.saturating_add(
+                                (trng.next_exponential() * lag_m).round().min(1_095.0) as i32,
+                            )
+                        } else {
+                            af_d
+                        };
+                        if r < t_end { Some(r) } else { None }
+                    })
+                };
+                if let Some(af_rec) = afib_rec_opt {
+                    let age_init = ((i64::from(af_rec) - i64::from(birth_day)) as f64
+                        / DAYS_PER_YEAR)
                         .max(18.0);
                     let p_tr = p_afib_treat_fn(
                         age_init,
-                        htn_day.is_some_and(|x| x <= af_d),
-                        t2dm_day.is_some_and(|x| x <= af_d),
-                        cad_day.is_some_and(|x| x <= af_d),
+                        htn_day.is_some_and(|x| x <= af_rec),
+                        t2dm_day.is_some_and(|x| x <= af_rec),
+                        cad_day.is_some_and(|x| x <= af_rec),
                         u_unobs,
                         prov_iv_anticoag,
                         spec,
                     );
                     if trng.next_bernoulli(p_tr) {
-                        let is_doac = trng.next_bernoulli(p_afib_doac_fn(af_d, prov_iv_anticoag));
+                        let is_doac =
+                            trng.next_bernoulli(p_afib_doac_fn(af_rec, prov_iv_anticoag));
                         let sd = sample_piecewise_exp(
                             &mut trng,
                             &[HazardInterval {
-                                start_day: af_d.saturating_add(1),
+                                start_day: af_rec.saturating_add(1),
                                 end_day: t_end,
                                 annual_rate: anticoag_stop_annual_rate(adherence_pdc),
                             }],
                         )
-                        .unwrap_or(cal_end + 1);
+                        .unwrap_or(eff_cal_end_excl);
                         ac_arm = if is_doac {
                             AnticoagArm::Doac
                         } else {
                             AnticoagArm::Warfarin
                         };
-                        ac_win = Some((af_d, sd));
-                        ac_tx_start = af_d;
+                        ac_win = Some((af_rec, sd));
+                        ac_tx_start = af_rec;
+                        if !is_doac
+                            && dus.enabled
+                            && dus.warfarin_to_doac_switch_prob > 0.0
+                            && trng.next_bernoulli(dus.warfarin_to_doac_switch_prob)
+                        {
+                            let sw_lag = (45.0 + trng.next_exponential() * 210.0)
+                                .clamp(45.0, 900.0) as i32;
+                            let sw = af_rec.saturating_add(sw_lag);
+                            if sw < sd && sw <= eff_cal_end {
+                                ac_switch_day = Some(sw);
+                            }
+                        }
                         changed = true;
                     }
                 }
@@ -1950,9 +2204,30 @@ fn eval_one_impl(
                 }
             } else if !ever_nsaid {
                 let oa_wait_start = if has_oa {
-                    Some(f_start)
+                    if init_oa_rec.is_some() || lag_m <= 0.0 {
+                        Some(f_start)
+                    } else {
+                        let onset = init_oa_onset.unwrap_or(t0);
+                        let cap = onset.saturating_add(1_095);
+                        if t0 < cap {
+                            let rem = (trng.next_exponential() * lag_m).round().max(1.0) as i32;
+                            let r = t0.saturating_add(rem).min(cap);
+                            if r < t_end { Some(r) } else { None }
+                        } else {
+                            Some(f_start)
+                        }
+                    }
                 } else {
-                    oa_day
+                    oa_day.and_then(|od| {
+                        let r = if lag_m > 0.0 {
+                            od.saturating_add(
+                                (trng.next_exponential() * lag_m).round().min(1_095.0) as i32,
+                            )
+                        } else {
+                            od
+                        };
+                        if r < t_end { Some(r) } else { None }
+                    })
                 };
                 if let Some(ws) = oa_wait_start {
                     if let Some(init_d) = sample_piecewise_exp(
@@ -1984,7 +2259,7 @@ fn eval_one_impl(
                                 annual_rate: nsaid_stop_annual_rate(adherence_pdc),
                             }],
                         )
-                        .unwrap_or(cal_end + 1);
+                        .unwrap_or(eff_cal_end_excl);
                         ns_arm = if is_cel {
                             NsaidArm::Celecoxib
                         } else {
@@ -2055,9 +2330,9 @@ fn eval_one_impl(
                                             annual_rate: tco.treatment_stop_annual_rate,
                                         }],
                                     )
-                                    .unwrap_or(cal_end_excl)
+                                    .unwrap_or(eff_cal_end_excl)
                                 } else {
-                                    cal_end_excl
+                                    eff_cal_end_excl
                                 };
                                 custom_win = Some((init_d, sd));
                                 custom_tx_start = init_d;
@@ -2075,7 +2350,7 @@ fn eval_one_impl(
             if let Some(d) = ckd_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end_excl,
+                    end_day: eff_cal_end_excl,
                     log_hr: DEATH_SHIFT_CKD,
                 });
             }
@@ -2084,7 +2359,7 @@ fn eval_one_impl(
             if let Some(d) = malig_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end_excl,
+                    end_day: eff_cal_end_excl,
                     log_hr: DEATH_SHIFT_MALIG,
                 });
             }
@@ -2093,7 +2368,7 @@ fn eval_one_impl(
             if let Some(d) = dem_day {
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: cal_end_excl,
+                    end_day: eff_cal_end_excl,
                     log_hr: DEATH_SHIFT_DEMENTIA,
                 });
             }
@@ -2103,7 +2378,7 @@ fn eval_one_impl(
         let future_ami = if outcome == OracleOutcome::Ami || has_ami {
             None
         } else {
-            let mut cuts = Vec::with_capacity(8);
+            let mut cuts = Vec::with_capacity(10);
             if let Some(d) = cad_day {
                 cuts.push(d);
             }
@@ -2117,6 +2392,7 @@ fn eval_one_impl(
                 ou.push_knot_cuts(age25_f_start, t_end, &mut cuts);
                 cuts.extend([ckd_day, bp_drug_start, met_start, dm2_start].into_iter().flatten());
             }
+            push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut cuts);
             sample_pw_oracle(
                 &mut trng,
                 age25_f_start,
@@ -2133,7 +2409,7 @@ fn eval_one_impl(
                         htn_day.is_some_and(|x| s >= x),
                         t2dm_day.is_some_and(|x| s >= x),
                         spec,
-                    );
+                    ) * clinical_shock_multiplier(spec, "cardiometabolic_renal", s);
                     if let Some(ref ou) = traj_ou {
                         let a1c = ou.hba1c_at(
                             s, u, t2dm_day, met_start, dm2_start, true, spec.seed, local_pid_i64,
@@ -2170,7 +2446,7 @@ fn eval_one_impl(
             changed = true;
             death_mods.push(DeathModifier {
                 start_day: d,
-                end_day: d.saturating_add(DEATH_SPIKE_AMI_DAYS).min(cal_end_excl),
+                end_day: d.saturating_add(DEATH_SPIKE_AMI_DAYS).min(eff_cal_end_excl),
                 log_hr: DEATH_SPIKE_AMI,
             });
         }
@@ -2192,7 +2468,7 @@ fn eval_one_impl(
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: cd,
-                    end_day: cal_end_excl,
+                    end_day: eff_cal_end_excl,
                     log_hr: DEATH_SHIFT_CHF,
                 });
             }
@@ -2200,7 +2476,7 @@ fn eval_one_impl(
 
         // Future Stroke -> acute death spike (when target is not Stroke)
         if outcome != OracleOutcome::Stroke && !has_stroke {
-            let mut cuts = Vec::with_capacity(8);
+            let mut cuts = Vec::with_capacity(12);
             if let Some(d) = afib_day {
                 cuts.push(d);
             }
@@ -2210,6 +2486,20 @@ fn eval_one_impl(
             if let Some((s, e)) = ac_win {
                 cuts.push(s);
                 cuts.push(e);
+                if stroke_causal_active {
+                    cuts.push(ac_tx_start.saturating_add(cs.changepoint_days));
+                }
+            }
+            if let Some(sw) = ac_switch_day {
+                cuts.push(sw);
+                if stroke_causal_active {
+                    cuts.push(sw.saturating_add(cs.changepoint_days));
+                }
+            }
+            if stroke_causal_active {
+                if let Some(ud) = ulcer_day {
+                    cuts.push(ud);
+                }
             }
             if let Some(ref ou) = traj_ou {
                 ou.push_knot_cuts(age25_f_start, t_end, &mut cuts);
@@ -2219,6 +2509,7 @@ fn eval_one_impl(
                         .flatten(),
                 );
             }
+            push_clinical_shock_cuts(spec, "afib_stroke", &mut cuts);
             if let Some(d) = sample_pw_oracle(
                 &mut trng,
                 age25_f_start,
@@ -2229,8 +2520,37 @@ fn eval_one_impl(
                 &cuts,
                 |s, age| {
                     let ac_now = match ac_win {
-                        Some((a, b)) if s >= a && s < b => ac_arm,
+                        Some((a, b)) if s >= a && s < b => {
+                            if ac_switch_day.is_some_and(|sw| s >= sw) {
+                                AnticoagArm::Doac
+                            } else {
+                                ac_arm
+                            }
+                        }
                         _ => AnticoagArm::None,
+                    };
+                    let causal_mult = if stroke_causal_active && ac_now == AnticoagArm::Doac {
+                        let tx_s = match ac_switch_day {
+                            Some(sw) if s >= sw => sw,
+                            _ => ac_tx_start,
+                        };
+                        let elapsed = f64::from(s - tx_s).max(0.0);
+                        let age_tx = ((i64::from(tx_s) - i64::from(birth_day)) as f64
+                            / DAYS_PER_YEAR)
+                            .max(18.0);
+                        (effective_causal_log_hr(
+                            spec,
+                            "afib_stroke",
+                            -0.10,
+                            elapsed,
+                            age_tx,
+                            is_female,
+                            u[0],
+                            ulcer_day.is_some_and(|ud| s >= ud),
+                        ) - (-0.10))
+                            .exp()
+                    } else {
+                        1.0
                     };
                     let base = stroke_annual_rate(
                         u,
@@ -2240,7 +2560,8 @@ fn eval_one_impl(
                         htn_day.is_some_and(|x| s >= x),
                         ac_now,
                         spec,
-                    );
+                    ) * causal_mult
+                        * clinical_shock_multiplier(spec, "afib_stroke", s);
                     if let Some(ref ou) = traj_ou {
                         let a1c = ou.hba1c_at(
                             s, u, t2dm_day, met_start, dm2_start, true, spec.seed, local_pid_i64,
@@ -2275,7 +2596,7 @@ fn eval_one_impl(
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: d,
-                    end_day: d.saturating_add(DEATH_SPIKE_STROKE_DAYS).min(cal_end_excl),
+                    end_day: d.saturating_add(DEATH_SPIKE_STROKE_DAYS).min(eff_cal_end_excl),
                     log_hr: DEATH_SPIKE_STROKE,
                 });
             }
@@ -2290,7 +2611,7 @@ fn eval_one_impl(
                 f_start
             };
             if gi_start < t_end {
-                let mut cuts = Vec::with_capacity(6);
+                let mut cuts = Vec::with_capacity(10);
                 if let Some(d) = ulcer_day {
                     cuts.push(d);
                 }
@@ -2301,11 +2622,15 @@ fn eval_one_impl(
                 if let Some((s, e)) = ns_win {
                     cuts.push(s);
                     cuts.push(e);
+                    if gi_causal_active {
+                        cuts.push(ns_tx_start.saturating_add(cs.changepoint_days));
+                    }
                 }
                 if let Some((s, e)) = ppi_win {
                     cuts.push(s);
                     cuts.push(e);
                 }
+                push_clinical_shock_cuts(spec, "oa_nsaid_gibleed", &mut cuts);
                 let pts = build_breakpoints(gi_start, t_end, cal_start, &cuts);
                 let mut gi_ints = Vec::with_capacity(pts.len());
                 for win in pts.windows(2) {
@@ -2315,6 +2640,25 @@ fn eval_one_impl(
                     let ns_now = match ns_win {
                         Some((a, b)) if s >= a && s < b => ns_arm,
                         _ => NsaidArm::None,
+                    };
+                    let causal_mult = if gi_causal_active && ns_now == NsaidArm::Celecoxib {
+                        let elapsed = f64::from(s - ns_tx_start).max(0.0);
+                        let age_tx = ((i64::from(ns_tx_start) - i64::from(birth_day)) as f64
+                            / DAYS_PER_YEAR)
+                            .max(18.0);
+                        (effective_causal_log_hr(
+                            spec,
+                            "oa_nsaid_gibleed",
+                            base_cel_log_hr,
+                            elapsed,
+                            age_tx,
+                            is_female,
+                            u[0],
+                            ulcer_day.is_some_and(|x| s >= x),
+                        ) - base_cel_log_hr)
+                            .exp()
+                    } else {
+                        1.0
                     };
                     gi_ints.push(HazardInterval {
                         start_day: s,
@@ -2328,7 +2672,8 @@ fn eval_one_impl(
                             ppi_win.is_some_and(|(a, b)| s >= a && s < b),
                             ns_now,
                             spec,
-                        ),
+                        ) * causal_mult
+                            * clinical_shock_multiplier(spec, "oa_nsaid_gibleed", s),
                     });
                 }
                 for bd in sample_piecewise_recurrent(
@@ -2340,7 +2685,7 @@ fn eval_one_impl(
                     changed = true;
                     death_mods.push(DeathModifier {
                         start_day: bd,
-                        end_day: bd.saturating_add(DEATH_SPIKE_GIBLEED_DAYS).min(cal_end_excl),
+                        end_day: bd.saturating_add(DEATH_SPIKE_GIBLEED_DAYS).min(eff_cal_end_excl),
                         log_hr: DEATH_SPIKE_GIBLEED,
                     });
                 }
@@ -2382,7 +2727,7 @@ fn eval_one_impl(
                 changed = true;
                 death_mods.push(DeathModifier {
                     start_day: cd,
-                    end_day: cd.saturating_add(DEATH_SPIKE_COVID_DAYS).min(cal_end_excl),
+                    end_day: cd.saturating_add(DEATH_SPIKE_COVID_DAYS).min(eff_cal_end_excl),
                     log_hr: DEATH_SPIKE_COVID,
                 });
                 triggers.push(cd);
@@ -2409,11 +2754,11 @@ fn eval_one_impl(
                 .clamp(0.0, 1.0);
             if trng.next_bernoulli(p_cond) {
                 let sd = t0 + 1 + (trng.next_uniform_open01() * rem) as i32;
-                if sd <= cal_end {
+                if sd <= eff_cal_end {
                     changed = true;
                     death_mods.push(DeathModifier {
                         start_day: sd,
-                        end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(cal_end_excl),
+                        end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(eff_cal_end_excl),
                         log_hr: DEATH_SPIKE_SEPSIS,
                     });
                 }
@@ -2427,7 +2772,8 @@ fn eval_one_impl(
             f_start
         };
         if rem_pneum > 0 && pneum_start < t_end {
-            let p_cuts: Vec<i32> = copd_day.into_iter().collect();
+            let mut p_cuts: Vec<i32> = copd_day.into_iter().collect();
+            push_clinical_shock_cuts(spec, "respiratory_infection", &mut p_cuts);
             let p_pts = build_breakpoints(pneum_start, t_end, cal_start, &p_cuts);
             let mut p_base = Vec::with_capacity(p_pts.len());
             for win in p_pts.windows(2) {
@@ -2442,7 +2788,7 @@ fn eval_one_impl(
                         age,
                         copd_day.is_some_and(|x| s >= x),
                         spec,
-                    ),
+                    ) * clinical_shock_multiplier(spec, "respiratory_infection", s),
                 });
             }
             let p_days = sample_hawkes_events_piecewise(
@@ -2466,15 +2812,32 @@ fn eval_one_impl(
                 let is_ip = trng.next_bernoulli(sigmoid(-0.8 + 0.6 * age_p + 0.5 * u[4]));
                 if is_ip && trng.next_bernoulli(sigmoid(-1.6 + 0.5 * u[4] + 0.5 * age_p)) {
                     let sd = pd + 1 + (trng.next_uniform_open01() * 4.0) as i32;
-                    if sd <= cal_end {
+                    if sd <= eff_cal_end {
                         changed = true;
                         death_mods.push(DeathModifier {
                             start_day: sd,
-                            end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(cal_end_excl),
+                            end_day: sd.saturating_add(DEATH_SPIKE_SEPSIS_DAYS).min(eff_cal_end_excl),
                             log_hr: DEATH_SPIKE_SEPSIS,
                         });
                     }
                 }
+            }
+        }
+
+        // Future SCCS post-event mortality spikes (only when SCCS mortality coupling is enabled)
+        if sccs_mort_active && f_start < t_end {
+            let sccs_out = simulate_sccs_for_person(
+                sccs_cfg,
+                f_start,
+                t_end.saturating_sub(1),
+                birth_day,
+                u,
+                care_seeking,
+                &mut trng,
+            );
+            if !sccs_out.death_mods.is_empty() {
+                changed = true;
+                death_mods.extend(sccs_out.death_mods);
             }
         }
 
@@ -2536,6 +2899,7 @@ fn eval_one_impl(
                 anticoag_arm: ac_arm,
                 anticoag_window: ac_win,
                 anticoag_tx_start: ac_tx_start,
+                anticoag_switch_day: ac_switch_day,
                 ppi_window: ppi_win,
                 custom_tco_target_win: custom_win,
                 custom_tco_tx_start: custom_tx_start,
@@ -2598,6 +2962,9 @@ fn eval_one_impl(
 
     let m_f = RB_TRAJECTORIES as f64;
     let inv_m = 1.0 / m_f;
+    if nl.enabled {
+        initial_event_rate = sum_init_rate * inv_m;
+    }
     let se_risk = (m2_risk.max(0.0) / (m_f * (m_f - 1.0))).sqrt();
     let mean_curve: Vec<(f64, f64)> = sum_curve
         .into_iter()
@@ -2655,6 +3022,7 @@ pub fn evaluate_risk_batch(
                 horizon_days,
                 intervention,
                 None,
+                false,
             )
         })
         .collect();
@@ -2743,10 +3111,12 @@ pub fn true_structural_hr(
                         .to_string(),
                 );
             }
+            let cel_log_hr =
+                constant_causal_log_hr(spec, "oa_nsaid_gibleed", gi_bleed_celecoxib_log_hr(spec));
             let eff = |a: NsaidArm| match a {
                 NsaidArm::None => 0.0,
                 NsaidArm::NonSelective => GI_BLEED_NONSELECTIVE_LOG_HR,
-                NsaidArm::Celecoxib => GI_BLEED_NONSELECTIVE_LOG_HR + gi_bleed_celecoxib_log_hr(spec),
+                NsaidArm::Celecoxib => GI_BLEED_NONSELECTIVE_LOG_HR + cel_log_hr,
             };
             eff(a1) - eff(a0)
         }
@@ -2788,7 +3158,14 @@ pub fn true_structural_hr(
                         .to_string(),
                 );
             }
-            stroke_anticoag_log_hr(a1, spec) - stroke_anticoag_log_hr(a0, spec)
+            let base_warf = stroke_anticoag_log_hr(AnticoagArm::Warfarin, spec);
+            let doac_delta = constant_causal_log_hr(spec, "afib_stroke", -0.10);
+            let eff = |a: AnticoagArm| match a {
+                AnticoagArm::None => 0.0,
+                AnticoagArm::Warfarin => base_warf,
+                AnticoagArm::Doac => base_warf + doac_delta,
+            };
+            eff(a1) - eff(a0)
         }
         (
             OracleOutcome::CustomTco(idx),
@@ -2804,12 +3181,13 @@ pub fn true_structural_hr(
                     tco.name
                 ));
             }
+            let const_lhr = constant_custom_tco_log_hr(tco);
             if b1 == b0 {
                 0.0
             } else if b1 {
-                tco.true_log_hr
+                const_lhr
             } else {
-                -tco.true_log_hr
+                -const_lhr
             }
         }
         // Same-class valid treatments that have exact structural null on target outcome
@@ -2882,6 +3260,11 @@ pub fn evaluate_conditional_hr_batch(
 
     for i in 0..n {
         let flags = cohort.state_flags[i];
+        if (flags & FLAG_DEAD_AT_INDEX) != 0 {
+            conditional_log_hr.push(f64::NAN);
+            conditional_hr.push(f64::NAN);
+            continue;
+        }
         let is_female = (flags & FLAG_FEMALE) != 0;
         let has_ulcer = (flags & FLAG_HAS_ULCER) != 0;
         let age_at_tx = ((i64::from(cohort.index_days[i]) - i64::from(cohort.birth_days[i])) as f64
@@ -2999,11 +3382,32 @@ pub fn evaluate_marginal_effect(
     let cal_end = parse_iso_date(&spec.population.calendar_end)?;
     let outcome = OracleOutcome::parse_with_spec(outcome_name, spec)?;
     let (a1, a0) = TreatmentIntervention::parse_pair(treat_1, treat_0, outcome, spec)?;
+    let same_class = matches!(
+        (a1, a0),
+        (
+            TreatmentIntervention::Nsaid(_),
+            TreatmentIntervention::Nsaid(_)
+        ) | (
+            TreatmentIntervention::Anticoag(_),
+            TreatmentIntervention::Anticoag(_)
+        ) | (TreatmentIntervention::Ppi(_), TreatmentIntervention::Ppi(_))
+            | (
+                TreatmentIntervention::CustomTco(_),
+                TreatmentIntervention::CustomTco(_)
+            )
+    );
+    if !same_class {
+        return Err(format!(
+            "unsupported marginal_effect contrast '{treat_1}' vs '{treat_0}'; both arms must be \
+             explicit counterfactual treatments from the same drug class (NSAID, Anticoagulant, PPI, or CustomTco)"
+        ));
+    }
 
-    // Build sorted relative horizon grid `(0, horizon_days]` including optional non-PH changepoint
-    const N_GRID: usize = 12;
-    let mut rel_grid: Vec<f64> = (1..=N_GRID)
-        .map(|k| horizon_days * (k as f64) / (N_GRID as f64))
+    // Build sorted adaptive relative horizon grid `(0, horizon_days]` (~<= 15d steps, 48..=240 pts)
+    // including any non-PH changepoint for high-accuracy trapezoidal RMST and Struthers-Kalbfleisch HR.
+    let n_grid = ((horizon_days / 15.0).ceil() as usize).clamp(48, 240);
+    let mut rel_grid: Vec<f64> = (1..=n_grid)
+        .map(|k| horizon_days * (k as f64) / (n_grid as f64))
         .collect();
     if spec.clinical.causal_scenario.enabled {
         let cp = f64::from(spec.clinical.causal_scenario.changepoint_days);
@@ -3039,6 +3443,7 @@ pub fn evaluate_marginal_effect(
                     horizon_days,
                     interv,
                     Some(&rel_grid),
+                    true,
                 )?;
                 Ok((alive, curve))
             })

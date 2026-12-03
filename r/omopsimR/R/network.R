@@ -1,3 +1,247 @@
+# Pure-R exact unsigned 64-bit integer arithmetic (4 x 16-bit little-endian limbs)
+# matching Python `omopsim.network._derive_site_seed` (FNV-1a 64-bit + SplitMix64).
+.u64_from_dec <- function(s) {
+  limbs <- integer(4L)
+  digits <- as.integer(strsplit(s, "", fixed = TRUE)[[1L]])
+  for (d in digits) {
+    carry <- d
+    for (i in 1:4) {
+      v <- limbs[i] * 10L + carry
+      limbs[i] <- v %% 65536L
+      carry <- v %/% 65536L
+    }
+  }
+  limbs
+}
+
+.u64_to_dec <- function(x) {
+  limbs <- as.integer(x)
+  if (all(limbs == 0L)) {
+    return("0")
+  }
+  chars <- character(0)
+  while (any(limbs != 0L)) {
+    rem <- 0L
+    for (i in 4:1) {
+      v <- rem * 65536L + limbs[i]
+      limbs[i] <- v %/% 10L
+      rem <- v %% 10L
+    }
+    chars <- c(as.character(rem), chars)
+  }
+  paste(chars, collapse = "")
+}
+
+.u64_from_hex <- function(h) {
+  h <- sub("^0[xX]", "", h)
+  pad <- max(0L, 16L - nchar(h))
+  if (pad > 0L) {
+    h <- paste0(paste(rep("0", pad), collapse = ""), h)
+  }
+  c(
+    strtoi(substr(h, 13L, 16L), 16L),
+    strtoi(substr(h, 9L, 12L), 16L),
+    strtoi(substr(h, 5L, 8L), 16L),
+    strtoi(substr(h, 1L, 4L), 16L)
+  )
+}
+
+.u64_add <- function(a, b) {
+  out <- integer(4L)
+  carry <- 0L
+  for (i in 1:4) {
+    v <- a[i] + b[i] + carry
+    out[i] <- v %% 65536L
+    carry <- v %/% 65536L
+  }
+  out
+}
+
+.u64_xor <- function(a, b) {
+  bitwXor(a, b)
+}
+
+.u64_shr <- function(a, k) {
+  ws <- k %/% 16L
+  bs <- k %% 16L
+  out <- integer(4L)
+  for (i in 1:4) {
+    src <- i + ws
+    if (src <= 4L) {
+      lo <- bitwShiftR(a[src], bs)
+      hi <- if (bs > 0L && src + 1L <= 4L) {
+        bitwAnd(bitwShiftL(a[src + 1L], 16L - bs), 65535L)
+      } else {
+        0L
+      }
+      out[i] <- bitwOr(lo, hi)
+    }
+  }
+  out
+}
+
+.u64_mul <- function(a, b) {
+  ad <- as.numeric(a)
+  bd <- as.numeric(b)
+  acc <- numeric(4L)
+  for (i in 1:4) {
+    for (j in 1:(5L - i)) {
+      acc[i + j - 1L] <- acc[i + j - 1L] + ad[i] * bd[j]
+    }
+  }
+  out <- integer(4L)
+  carry <- 0
+  for (i in 1:4) {
+    v <- acc[i] + carry
+    out[i] <- as.integer(v %% 65536)
+    carry <- floor(v / 65536)
+  }
+  out
+}
+
+.fnv1a_64 <- function(str) {
+  h <- .u64_from_hex("CBF29CE484222325")
+  prime <- .u64_from_hex("00000100000001B3")
+  bytes <- as.integer(charToRaw(enc2utf8(str)))
+  for (b in bytes) {
+    h[1L] <- bitwXor(h[1L], b)
+    h <- .u64_mul(h, prime)
+  }
+  h
+}
+
+.splitmix64 <- function(z) {
+  c1 <- .u64_from_hex("9E3779B97F4A7C15")
+  m1 <- .u64_from_hex("BF58476D1CE4E5B9")
+  m2 <- .u64_from_hex("94D049BB133111EB")
+  z <- .u64_add(z, c1)
+  z <- .u64_mul(.u64_xor(z, .u64_shr(z, 30L)), m1)
+  z <- .u64_mul(.u64_xor(z, .u64_shr(z, 27L)), m2)
+  .u64_xor(z, .u64_shr(z, 31L))
+}
+
+.derive_site_seed_u64 <- function(network_seed_dec, site_id) {
+  s_u64 <- .u64_from_dec(network_seed_dec)
+  site_hash <- .fnv1a_64(site_id)
+  mixed <- .u64_xor(.splitmix64(s_u64), site_hash)
+  .u64_to_dec(.splitmix64(mixed))
+}
+
+.json_uint <- function(val, label, max_str = "18446744073709551615", allow_zero = TRUE) {
+  if (inherits(val, "omopsim_json_uint")) {
+    s <- unclass(val)
+    return(structure(.format_uint64(s, label, max_str = max_str, allow_zero = allow_zero), class = "omopsim_json_uint"))
+  }
+  structure(
+    .format_uint64(val, label, max_str = max_str, allow_zero = allow_zero),
+    class = "omopsim_json_uint"
+  )
+}
+
+.unwrap_json_uint <- function(obj) {
+  if (inherits(obj, "omopsim_json_uint")) {
+    s <- unclass(obj)
+    if (.dec_str_le(s, "2147483647")) {
+      return(as.integer(s))
+    }
+    if (.dec_str_le(s, "9007199254740992")) {
+      return(as.numeric(s))
+    }
+    return(s)
+  }
+  if (is.list(obj)) {
+    res <- lapply(obj, .unwrap_json_uint)
+    names(res) <- names(obj)
+    return(res)
+  }
+  obj
+}
+
+.serialize_canonical_json <- function(obj, indent = 0L) {
+  pad <- paste(rep("  ", indent), collapse = "")
+  child_pad <- paste(rep("  ", indent + 1L), collapse = "")
+
+  if (is.null(obj)) {
+    return("null")
+  }
+  if (inherits(obj, "omopsim_json_uint")) {
+    s <- unclass(obj)
+    if (!is.character(s) || length(s) != 1L || !grepl("^[0-9]+$", s)) {
+      stop("Invalid exact JSON integer token: ", paste(deparse(s), collapse = ""), call. = FALSE)
+    }
+    return(s)
+  }
+  if (is.list(obj)) {
+    nms <- names(obj)
+    if (!is.null(nms)) {
+      if (length(obj) == 0L) {
+        return("{}")
+      }
+      entries <- vapply(
+        seq_along(obj),
+        function(i) {
+          k <- as.character(jsonlite::toJSON(nms[[i]], auto_unbox = TRUE))
+          v <- .serialize_canonical_json(obj[[i]], indent + 1L)
+          paste0(child_pad, k, ": ", v)
+        },
+        character(1)
+      )
+      return(paste0("{\n", paste(entries, collapse = ",\n"), "\n", pad, "}"))
+    }
+    if (length(obj) == 0L) {
+      return("[]")
+    }
+    elems <- vapply(
+      obj,
+      function(el) paste0(child_pad, .serialize_canonical_json(el, indent + 1L)),
+      character(1)
+    )
+    return(paste0("[\n", paste(elems, collapse = ",\n"), "\n", pad, "]"))
+  }
+
+  is_asis <- inherits(obj, "AsIs")
+  if (is_asis) {
+    obj <- unclass(obj)
+  }
+  if (length(obj) == 1L && !is_asis) {
+    if (is.na(obj)) {
+      return("null")
+    }
+    if (is.logical(obj)) {
+      return(if (isTRUE(obj)) "true" else "false")
+    }
+    if (is.integer(obj)) {
+      return(as.character(obj))
+    }
+    if (is.numeric(obj)) {
+      if (!is.finite(obj)) {
+        stop("Cannot serialize non-finite numeric value to JSON.", call. = FALSE)
+      }
+      return(as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA)))
+    }
+    if (is.character(obj)) {
+      return(as.character(jsonlite::toJSON(obj, auto_unbox = TRUE)))
+    }
+    stop("Unsupported scalar type for canonical JSON serialization: ", class(obj)[1L], call. = FALSE)
+  }
+
+  if (length(obj) == 0L) {
+    return("[]")
+  }
+  elems <- vapply(
+    seq_along(obj),
+    function(i) .serialize_canonical_json(obj[[i]], indent + 1L),
+    character(1)
+  )
+  paste0("[", paste(elems, collapse = ", "), "]")
+}
+
+.write_canonical_json <- function(obj, path) {
+  txt <- .serialize_canonical_json(obj, indent = 0L)
+  writeLines(txt, con = path, useBytes = TRUE)
+  invisible(path)
+}
+
 .network_archetype_defs <- function() {
   list(
     eu_gp = list(
@@ -103,25 +347,6 @@
   )
 }
 
-.as_json_int <- function(val, label) {
-  if (!is.numeric(val) || length(val) != 1L || !is.finite(val) || val < 0 || val != floor(val)) {
-    stop(label, " must be a non-negative integer scalar.", call. = FALSE)
-  }
-  if (val <= 2147483647) {
-    as.integer(val)
-  } else {
-    round(as.numeric(val))
-  }
-}
-
-.write_canonical_json <- function(obj, path) {
-  old_opt <- options(scipen = 999)
-  on.exit(options(old_opt), add = TRUE)
-  txt <- jsonlite::toJSON(obj, auto_unbox = TRUE, null = "null", pretty = TRUE, digits = NA)
-  writeLines(txt, con = path, useBytes = TRUE)
-  invisible(path)
-}
-
 .build_site_spec <- function(
     archetype_def,
     n,
@@ -132,7 +357,8 @@
     dgp_version,
     calendar_start,
     calendar_end,
-    background_cloud) {
+    background_cloud,
+    allow_int64_keys = FALSE) {
   if (mode == "coupled") {
     age_dist <- "general_adult"
     age_shift <- 0.0
@@ -160,14 +386,14 @@
   )
 
   list(
-    schema_version = 1L,
-    dgp_version = .as_json_int(dgp_version, "dgpVersion"),
+    schema_version = .json_uint(1L, "schema_version"),
+    dgp_version = .json_uint(dgp_version, "dgpVersion", max_str = "4294967295", allow_zero = FALSE),
     cdm_version = cdm_version,
-    seed = .as_json_int(seed, "seed"),
-    chunk_size = 8192L,
-    allow_int64_keys = FALSE,
+    seed = .json_uint(seed, "seed", max_str = "18446744073709551615", allow_zero = TRUE),
+    chunk_size = .json_uint(8192L, "chunk_size", allow_zero = FALSE),
+    allow_int64_keys = isTRUE(allow_int64_keys),
     population = list(
-      n = .as_json_int(n, "nPerSite"),
+      n = .json_uint(n, "nPerSite", allow_zero = FALSE),
       calendar_start = calendar_start,
       calendar_end = calendar_end,
       age_dist = age_dist,
@@ -175,13 +401,13 @@
       deprivation_std = 1.0,
       age_shift_years = age_shift,
       latent_shift = as.numeric(latent_shift),
-      person_id_offset = .as_json_int(person_id_offset, "person_id_offset")
+      person_id_offset = .json_uint(person_id_offset, "person_id_offset", max_str = "9223372036854775807", allow_zero = TRUE)
     ),
     clinical = list(
       model = "general_population",
       unmeasured_confounding = 0.5,
-      negative_control_count = 25L,
-      background_cloud_size = .as_json_int(background_cloud, "backgroundCloud"),
+      negative_control_count = .json_uint(25L, "negative_control_count", allow_zero = TRUE),
+      background_cloud_size = .json_uint(background_cloud, "backgroundCloud", allow_zero = TRUE),
       baseline_hazard_multiplier = 1.0,
       chronic_recognition_lag_days = 0.0,
       calendar_shocks = list(),
@@ -206,7 +432,9 @@
 #' In `"independent"` mode, each site receives its own archetype case-mix
 #' (`age_dist`, `latent_shift`), observation lens (`staggered_entry_fraction`,
 #' `icd_transition_date`, `coding_granularity`, completeness, death capture),
-#' deterministic site seed, and strictly non-overlapping `person_id_offset`.
+#' order-independent deterministic 64-bit site seed (matching Python
+#' `NetworkSimulation`'s FNV-1a 64-bit + SplitMix64 derivation bit-for-bit), and
+#' strictly non-overlapping, order-independent `person_id_offset`.
 #'
 #' In `"coupled"` mode, all sites share the exact same Layer-1 biological
 #' population (`oracle_person`, `oracle_disease_onset`, `oracle_treatment`,
@@ -221,7 +449,8 @@
 #' @param format Output format per site: `"duckdb"` (default), `"parquet"`, or `"sqlite"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
 #' @param dgpVersion DGP reproducibility version (`1` or `2`).
-#' @param seed Deterministic 64-bit master seed.
+#' @param seed Deterministic 64-bit master seed (numeric up to `2^53`, `bit64::integer64`,
+#'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
 #' @param calendarEnd Study end date (`YYYY-MM-DD`).
 #' @param backgroundCloud Zipf background concept cloud size.
@@ -249,6 +478,13 @@ omopsimNetwork <- function(
   mode <- match.arg(mode)
   format <- match.arg(format)
   cdmVersion <- match.arg(cdmVersion)
+  oracle <- .validate_scalar_flag(oracle, "oracle")
+  initAchillesTables <- .validate_scalar_flag(initAchillesTables, "initAchillesTables")
+  cal_start <- .validate_iso_date(calendarStart, "calendarStart")
+  cal_end <- .validate_iso_date(calendarEnd, "calendarEnd")
+  if (as.Date(cal_start) >= as.Date(cal_end)) {
+    stop("`calendarStart` must precede `calendarEnd`.", call. = FALSE)
+  }
 
   archetypes <- .network_archetype_defs()
   valid_sites <- names(archetypes)
@@ -267,51 +503,75 @@ omopsimNetwork <- function(
     )
   }
 
-  if (!is.numeric(nPerSite) || anyNA(nPerSite) || any(!is.finite(nPerSite)) || any(nPerSite < 1)) {
-    stop("`nPerSite` must contain positive integer value(s).", call. = FALSE)
-  }
   if (length(nPerSite) == 1L) {
-    site_counts <- rep(.as_json_int(nPerSite, "nPerSite"), length(sites))
+    n_dec <- .format_uint64(nPerSite, "nPerSite", allow_zero = FALSE)
+    site_counts <- rep(n_dec, length(sites))
     names(site_counts) <- sites
   } else if (length(nPerSite) == length(sites)) {
     if (!is.null(names(nPerSite)) && all(sites %in% names(nPerSite))) {
       site_counts <- vapply(
         sites,
-        function(s) .as_json_int(nPerSite[[s]], "nPerSite"),
-        numeric(1)
+        function(s) .format_uint64(nPerSite[[s]], "nPerSite", allow_zero = FALSE),
+        character(1)
       )
     } else {
-      site_counts <- vapply(nPerSite, function(v) .as_json_int(v, "nPerSite"), numeric(1))
+      site_counts <- vapply(
+        seq_along(sites),
+        function(i) .format_uint64(nPerSite[[i]], "nPerSite", allow_zero = FALSE),
+        character(1)
+      )
       names(site_counts) <- sites
     }
   } else {
     stop("`nPerSite` must have length 1 or length(sites).", call. = FALSE)
   }
-  if (mode == "coupled" && length(unique(as.numeric(site_counts))) > 1L) {
+  if (mode == "coupled" && length(unique(site_counts)) > 1L) {
     stop("`mode = 'coupled'` requires an identical patient count across all sites.", call. = FALSE)
   }
 
-  base_seed <- .as_json_int(seed, "seed")
-  dgp_ver <- .as_json_int(dgpVersion, "dgpVersion")
-  bg_cloud <- .as_json_int(backgroundCloud, "backgroundCloud")
+  base_seed_dec <- .format_uint64(seed, "seed", max_str = "18446744073709551615", allow_zero = TRUE)
+  dgp_ver_dec <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
+  bg_cloud_dec <- .format_uint64(backgroundCloud, "backgroundCloud", allow_zero = TRUE)
   bin <- omopsimCliPath(cliPath)
 
-  if (is.null(outDir)) {
-    outDir <- tempfile(pattern = "omopsimR_net_")
+  # Order-independent offsets matching Python `NetworkSimulation.build_simulations()`.
+  site_offsets <- character(length(sites))
+  names(site_offsets) <- sites
+  if (mode == "coupled") {
+    site_offsets[] <- "0"
+  } else {
+    sorted_sites <- sort(sites, method = "radix")
+    max_n <- max(as.numeric(site_counts))
+    stride <- max(1000000, 10^ceiling(log10(max_n + 1)))
+    for (s_idx in seq_along(sorted_sites)) {
+      sid <- sorted_sites[[s_idx]]
+      site_offsets[[sid]] <- sprintf("%.0f", (s_idx - 1) * stride)
+    }
   }
+
+  auto_out_dir <- is.null(outDir)
+  if (auto_out_dir) {
+    outDir <- tempfile(pattern = "omopsimR_net_")
+  } else {
+    outDir <- .validate_path_scalar(outDir, "outDir")
+  }
+  succeeded <- FALSE
+  if (auto_out_dir) {
+    on.exit(if (!succeeded) unlink(outDir, recursive = TRUE, force = TRUE), add = TRUE)
+  }
+
   dir.create(outDir, recursive = TRUE, showWarnings = FALSE)
   root_norm <- normalizePath(outDir, mustWork = TRUE)
 
   site_results <- list()
-  manifest_sites <- list()
-  running_offset <- 0
+  manifest_sites_json <- list()
 
-  for (idx in seq_along(sites)) {
-    sid <- sites[[idx]]
+  for (sid in sites) {
     arch <- archetypes[[sid]]
-    n_site <- site_counts[[sid]]
-    site_seed <- if (mode == "coupled") base_seed else (base_seed + (idx - 1L) * 1009)
-    site_offset <- if (mode == "coupled") 0 else running_offset
+    n_site_dec <- site_counts[[sid]]
+    site_seed_dec <- if (mode == "coupled") base_seed_dec else .derive_site_seed_u64(base_seed_dec, sid)
+    site_offset_dec <- site_offsets[[sid]]
+    needs_int64 <- (as.numeric(site_offset_dec) + as.numeric(n_site_dec)) > 2147483647
 
     siteDir <- file.path(root_norm, sid)
     dir.create(siteDir, recursive = TRUE, showWarnings = FALSE)
@@ -319,15 +579,16 @@ omopsimNetwork <- function(
 
     spec_obj <- .build_site_spec(
       archetype_def = arch,
-      n = n_site,
-      seed = site_seed,
-      person_id_offset = site_offset,
+      n = n_site_dec,
+      seed = site_seed_dec,
+      person_id_offset = site_offset_dec,
       mode = mode,
       cdm_version = cdmVersion,
-      dgp_version = dgp_ver,
-      calendar_start = calendarStart,
-      calendar_end = calendarEnd,
-      background_cloud = bg_cloud
+      dgp_version = dgp_ver_dec,
+      calendar_start = cal_start,
+      calendar_end = cal_end,
+      background_cloud = bg_cloud_dec,
+      allow_int64_keys = needs_int64
     )
     .write_canonical_json(spec_obj, cfgPath)
 
@@ -341,7 +602,7 @@ omopsimNetwork <- function(
     )
     site_results[[sid]] <- ds
 
-    manifest_sites[[sid]] <- list(
+    manifest_sites_json[[sid]] <- list(
       site_id = sid,
       archetype = sid,
       dir = sid,
@@ -349,50 +610,53 @@ omopsimNetwork <- function(
       oracle_dir = if (isTRUE(oracle)) file.path(sid, "parquet", "oracle") else NULL,
       db_path = if (!is.null(ds$db_path)) file.path(sid, basename(ds$db_path)) else NULL,
       cdm_source_name = arch$site$cdm_source_name,
-      persons = as.integer(ds$persons),
-      person_id_offset = .as_json_int(site_offset, "person_id_offset"),
-      seed = .as_json_int(site_seed, "seed"),
+      persons = .json_uint(ds$persons, "persons"),
+      person_id_offset = .json_uint(site_offset_dec, "person_id_offset", max_str = "9223372036854775807"),
+      seed = .json_uint(site_seed_dec, "seed", max_str = "18446744073709551615"),
       spec_sha256 = ds$spec_sha256,
       bio_spec_sha256 = ds$bio_spec_sha256
     )
-
-    if (mode == "independent") {
-      running_offset <- running_offset + as.numeric(n_site)
-    }
   }
 
-  manifest <- list(
-    manifest_version = 1L,
-    schema_version = 1L,
+  manifest_json <- list(
+    manifest_version = .json_uint(1L, "manifest_version"),
+    schema_version = .json_uint(1L, "schema_version"),
     mode = mode,
     population_mode = mode,
     format = format,
     cdm_version = cdmVersion,
-    dgp_version = dgp_ver,
-    seed = base_seed,
-    calendar_start = calendarStart,
-    calendar_end = calendarEnd,
+    dgp_version = .json_uint(dgp_ver_dec, "dgpVersion", max_str = "4294967295", allow_zero = FALSE),
+    seed = .json_uint(base_seed_dec, "seed", max_str = "18446744073709551615"),
+    calendar_start = cal_start,
+    calendar_end = cal_end,
     oracle_included = isTRUE(oracle),
     root_dir = root_norm,
     superpopulation_params = NULL,
-    sites = manifest_sites
+    sites = manifest_sites_json
   )
   manifestPath <- file.path(root_norm, "network_manifest.json")
-  .write_canonical_json(manifest, manifestPath)
+  .write_canonical_json(manifest_json, manifestPath)
 
-  structure(
+  res <- structure(
     list(
       root_dir = root_norm,
       mode = mode,
       format = format,
       sites = site_results,
-      manifest = manifest,
+      manifest = .unwrap_json_uint(manifest_json),
       manifest_path = normalizePath(manifestPath, mustWork = TRUE)
     ),
     class = "omopsim_network"
   )
+  succeeded <- TRUE
+  res
 }
 
+#' Print an `omopsim_network` summary
+#'
+#' @param x An `omopsim_network` object returned by `omopsimNetwork()`.
+#' @param ... Additional arguments (ignored).
+#' @return Invisibly returns `x`.
 #' @export
 print.omopsim_network <- function(x, ...) {
   total_persons <- sum(vapply(x$sites, function(s) as.numeric(s$persons), numeric(1)))

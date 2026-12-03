@@ -176,7 +176,8 @@ def test_true_drug_utilization_none_vs_realistic(tmp_path: Path) -> None:
         ).fetchone()
         assert acei_bad is not None and acei_bad[0] == 0
 
-        # Every Warfarin->DOAC switch has apixaban starting strictly after warfarin stop_date
+        # Every Warfarin->DOAC switch uses half-open [index_date, sw) Warfarin -> [sw, stop_date)
+        # Apixaban so t0 = sw - 1 has zero future-switch leak and Apixaban starts >= warfarin stop
         warf_bad = con.execute(
             f"""
             SELECT COUNT(*)
@@ -187,7 +188,7 @@ def test_true_drug_utilization_none_vs_realistic(tmp_path: Path) -> None:
              AND b.pathway = 'afib_stroke'
              AND a.ingredient_concept_id = 1310149
              AND b.ingredient_concept_id = 43013024
-            WHERE b.index_date <= a.stop_date
+            WHERE b.index_date < a.stop_date
             """
         ).fetchone()
         assert warf_bad is not None and warf_bad[0] == 0

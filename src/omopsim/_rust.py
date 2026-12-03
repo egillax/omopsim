@@ -3,14 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from typing import TYPE_CHECKING, Any, cast
-
-if TYPE_CHECKING:
-    from omopsim import _native as _native_mod
-
-    _NativeModule = type(_native_mod)
-else:
-    _NativeModule = Any
+from typing import Any, cast
 
 
 def native() -> Any:  # noqa: ANN401

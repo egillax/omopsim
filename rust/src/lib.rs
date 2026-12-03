@@ -84,7 +84,8 @@ mod pybindings {
             VocabIndex::load_optional(vocab_dir.map(Path::new)).map_err(PyValueError::new_err)?;
         let eff_bg =
             vocab.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
-        rust_bio_spec_sha256(&spec, eff_bg).map_err(PyValueError::new_err)
+        let nc_pool = vocab.resolve_negative_control_pool(&spec);
+        rust_bio_spec_sha256(&spec, eff_bg, &nc_pool).map_err(PyValueError::new_err)
     }
 
     #[pyfunction]
@@ -238,6 +239,19 @@ mod pybindings {
         Bound<'py, PyArray1<f64>>,
     )> {
         let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
+        if spec.clinical.nonlinear_hazards.enabled
+            || spec.clinical.causal_scenario.enabled
+            || !spec.clinical.custom_tcos.is_empty()
+            || spec.clinical.chronic_recognition_lag_days > 0.0
+            || (spec.clinical.sccs.enabled
+                && spec.clinical.sccs.post_event_mortality_log_hr.abs() > 1e-12)
+        {
+            return Err(PyValueError::new_err(
+                "legacy oracle_evaluate_risk does not accept M4b extended arrays \
+                 (nonlinear_hazards, causal_scenario, custom_tcos, chronic_recognition_lag_days, \
+                 or SCCS mortality coupling); use oracle_evaluate_from_parquet instead",
+            ));
+        }
         let view = OracleCohortView {
             person_ids: person_ids.as_slice()?,
             birth_days: birth_days.as_slice()?,
@@ -268,6 +282,13 @@ mod pybindings {
             htn_onset_days: None,
             t2dm_onset_days: None,
             ckd_onset_days: None,
+            afib_onset_days: None,
+            oa_onset_days: None,
+            htn_rec_days: None,
+            t2dm_rec_days: None,
+            afib_rec_days: None,
+            oa_rec_days: None,
+            last_sccs_ev_days: None,
             bp_drug_start_days: None,
             met_start_days: None,
             dm2_start_days: None,

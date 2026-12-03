@@ -130,6 +130,11 @@ class Population:
         raw_ls = data.get("latent_shift", (0.0, 0.0, 0.0, 0.0, 0.0))
         if not isinstance(raw_ls, (list, tuple)) or len(raw_ls) != 5:
             raise SpecificationError("population.latent_shift must be a 5-element sequence")
+        for idx, val in enumerate(raw_ls):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise SpecificationError(
+                    f"population.latent_shift[{idx}] must be a number, got {val!r}"
+                )
         latent_shift = (
             float(raw_ls[0]),
             float(raw_ls[1]),
@@ -137,6 +142,11 @@ class Population:
             float(raw_ls[3]),
             float(raw_ls[4]),
         )
+        for lbl in ("female_fraction", "deprivation_std", "age_shift_years"):
+            if lbl in data and (
+                isinstance(data[lbl], bool) or not isinstance(data[lbl], (int, float))
+            ):
+                raise SpecificationError(f"population.{lbl} must be a number, got {data[lbl]!r}")
         return cls(
             n=data.get("n", 10_000),
             calendar=cal,

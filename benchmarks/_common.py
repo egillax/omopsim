@@ -368,6 +368,7 @@ def fit_ridge_logistic(
     x: NDArray[np.float64],
     y: NDArray[np.float64],
     l2: float = 1.0,
+    sample_weight: NDArray[np.float64] | None = None,
 ) -> RidgeLogisticModel:
     """Fit an L2-penalized logistic regression model using ``scipy.optimize.minimize``.
 
@@ -378,6 +379,7 @@ def fit_ridge_logistic(
         x: 2D training design matrix of shape ``(n_samples, n_features)``.
         y: 1D binary target vector of shape ``(n_samples,)``.
         l2: Non-negative L2 regularization strength (default ``1.0``).
+        sample_weight: Optional non-negative 1D sample weights of shape ``(n_samples,)``.
 
     Returns:
         Fitted :class:`RidgeLogisticModel`.
@@ -391,13 +393,26 @@ def fit_ridge_logistic(
     if not math.isfinite(l2) or l2 < 0.0:
         raise ValueError(f"l2 must be finite and >= 0, got {l2}")
 
+    if sample_weight is None:
+        w_s = np.ones_like(y_arr, dtype=np.float64)
+    else:
+        w_s = np.asarray(sample_weight, dtype=np.float64)
+        if w_s.ndim != 1 or w_s.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"Shape mismatch: sample_weight={w_s.shape}, y={y_arr.shape}")
+        if np.any(~np.isfinite(w_s)) or np.any(w_s < 0.0):
+            raise ValueError("sample_weight must be finite and non-negative")
+
+    w_total = float(np.sum(w_s))
+    if w_total <= 0.0:
+        raise ValueError("Sum of sample_weight must be strictly positive")
+
     n_features = x_arr.shape[1]
     mean = np.mean(x_arr, axis=0)
     raw_scale = np.std(x_arr, axis=0)
     scale = np.where(raw_scale > 1e-12, raw_scale, 1.0)
     x_std = (x_arr - mean) / scale
 
-    p_bar = float(np.clip(np.mean(y_arr), 1e-5, 1.0 - 1e-5))
+    p_bar = float(np.clip(float(np.sum(w_s * y_arr)) / w_total, 1e-5, 1.0 - 1e-5))
     init_b = math.log(p_bar / (1.0 - p_bar))
     x0 = np.zeros(n_features + 1, dtype=np.float64)
     x0[-1] = init_b
@@ -406,8 +421,10 @@ def fit_ridge_logistic(
         w = params[:-1]
         b = float(params[-1])
         eta = x_std @ w + b
-        loss = float(np.sum(np.logaddexp(0.0, eta) - y_arr * eta)) + 0.5 * l2 * float(np.dot(w, w))
-        diff = expit(eta) - y_arr
+        loss = float(np.sum(w_s * (np.logaddexp(0.0, eta) - y_arr * eta))) + 0.5 * l2 * float(
+            np.dot(w, w)
+        )
+        diff = w_s * (expit(eta) - y_arr)
         grad = np.empty_like(params)
         grad[:-1] = x_std.T @ diff + l2 * w
         grad[-1] = float(np.sum(diff))

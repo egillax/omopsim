@@ -161,6 +161,90 @@ def _day_in_merged(day: int, starts: list[int], merged: list[tuple[int, int]]) -
     return idx >= 0 and day <= merged[idx][1]
 
 
+def _subtract_intervals(
+    base: list[tuple[int, int]],
+    remove: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract sorted, disjoint inclusive ``remove`` intervals from ``base``."""
+    if not base or not remove:
+        return list(base)
+    out: list[tuple[int, int]] = []
+    r_idx = 0
+    n_rem = len(remove)
+    for lo, hi in base:
+        cur = lo
+        while r_idx < n_rem and remove[r_idx][1] < cur:
+            r_idx += 1
+        j = r_idx
+        while j < n_rem and remove[j][0] <= hi:
+            r_lo, r_hi = remove[j]
+            if r_lo > cur:
+                out.append((cur, r_lo - 1))
+            cur = max(cur, r_hi + 1)
+            if cur > hi:
+                break
+            j += 1
+        if cur <= hi:
+            out.append((cur, hi))
+    return out
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x)) if x < 709.0 else 1.0
+    ex = math.exp(x) if x > -709.0 else 0.0
+    return ex / (1.0 + ex)
+
+
+def _solve_conditional_poisson_irr(
+    informative_cases: list[tuple[int, float]],
+    total_y_in: int,
+    total_n: int,
+) -> float | None:
+    """Solve the exact 1D within-person conditional Poisson MLE for ``theta = exp(beta)``.
+
+    Solves the strictly monotone score equation::
+
+        sum_i y_{i,in} = sum_i n_i * sigmoid(beta + log(T_{i,in} / T_{i,out}))
+
+    over informative cases (``T_{i,in} > 0``, ``T_{i,out} > 0``, ``n_i > 0``) via exact
+    bisection in ``beta = log(theta)``.
+    """
+    if not informative_cases or total_n <= 0:
+        return None
+    if total_y_in <= 0:
+        return 0.0
+    if total_y_in >= total_n:
+        return math.inf
+
+    target = float(total_y_in)
+
+    def g(beta: float) -> float:
+        return sum(n_i * _sigmoid(beta + off_i) for n_i, off_i in informative_cases) - target
+
+    lo = -1.0
+    while g(lo) > 0.0 and lo > -700.0:
+        lo *= 2.0
+    hi = 1.0
+    while g(hi) < 0.0 and hi < 700.0:
+        hi *= 2.0
+
+    for _ in range(120):
+        mid = 0.5 * (lo + hi)
+        if hi - lo <= 1e-13 * max(1.0, abs(mid)):
+            break
+        val = g(mid)
+        if val == 0.0:
+            lo = hi = mid
+            break
+        if val < 0.0:
+            lo = mid
+        else:
+            hi = mid
+
+    return float(math.exp(0.5 * (lo + hi)))
+
+
 def compute_true_irr(
     oracle_dir: Path,
     *,
@@ -293,10 +377,14 @@ def compute_true_irr(
             for pid, exp_day in case_exps_rows:
                 exps_by_pid.setdefault(int(pid), []).append(int(exp_day))
 
-            events_in_rw = 0
-            events_outside = 0
-            exposed_person_days = 0
-            unexposed_person_days = 0
+            rw_start = sccs.risk_window_start_days
+            rw_end = sccs.risk_window_end_days
+            is_exact_rw = q_start == rw_start and q_end == rw_end
+            is_subinterval_rw = q_start >= rw_start and q_end <= rw_end
+
+            informative_cases: list[tuple[int, float]] = []
+            total_y_in = 0
+            total_n = 0
 
             for pid_raw, birth_day_raw, death_day_raw in case_bounds:
                 pid = int(pid_raw)
@@ -310,31 +398,62 @@ def compute_true_irr(
                     continue
                 total_days = obs_end - obs_start + 1
 
-                clipped: list[tuple[int, int]] = []
+                clipped_q: list[tuple[int, int]] = []
+                clipped_true: list[tuple[int, int]] = []
                 for exp_day in exps_by_pid.get(pid, ()):
                     lo = max(obs_start, exp_day + q_start)
                     hi = min(obs_end, exp_day + q_end)
                     if lo <= hi:
-                        clipped.append((lo, hi))
+                        clipped_q.append((lo, hi))
+                    if not is_exact_rw:
+                        t_lo = max(obs_start, exp_day + rw_start)
+                        t_hi = min(obs_end, exp_day + rw_end)
+                        if t_lo <= t_hi:
+                            clipped_true.append((t_lo, t_hi))
 
-                merged = _merge_intervals(clipped)
-                starts = [iv[0] for iv in merged]
-                exp_days_i = sum(hi - lo + 1 for lo, hi in merged)
-                exposed_person_days += exp_days_i
-                unexposed_person_days += total_days - exp_days_i
+                q_merged = _merge_intervals(clipped_q)
+                if is_exact_rw:
+                    in_merged = q_merged
+                    excl_merged: list[tuple[int, int]] = []
+                elif is_subinterval_rw:
+                    true_merged = _merge_intervals(clipped_true)
+                    in_merged = q_merged
+                    excl_merged = _subtract_intervals(true_merged, q_merged)
+                else:
+                    # Strictly disjoint queried window: exclude active causal risk days
+                    # from both the queried window and the unexposed reference baseline.
+                    excl_merged = _merge_intervals(clipped_true)
+                    in_merged = _subtract_intervals(q_merged, excl_merged)
 
+                in_starts = [iv[0] for iv in in_merged]
+                excl_starts = [iv[0] for iv in excl_merged]
+                t_in = sum(hi - lo + 1 for lo, hi in in_merged)
+                t_excl = sum(hi - lo + 1 for lo, hi in excl_merged)
+                t_out = total_days - t_in - t_excl
+                if t_in <= 0 or t_out <= 0:
+                    continue
+
+                y_in = 0
+                y_out = 0
                 for ev_day in outcomes_by_pid.get(pid, ()):
                     if ev_day < obs_start or ev_day > obs_end:
                         continue
-                    if merged and _day_in_merged(ev_day, starts, merged):
-                        events_in_rw += 1
+                    if excl_merged and _day_in_merged(ev_day, excl_starts, excl_merged):
+                        continue
+                    if in_merged and _day_in_merged(ev_day, in_starts, in_merged):
+                        y_in += 1
                     else:
-                        events_outside += 1
+                        y_out += 1
 
-            if exposed_person_days > 0 and unexposed_person_days > 0 and events_outside > 0:
-                rate_in = float(events_in_rw) / float(exposed_person_days)
-                rate_out = float(events_outside) / float(unexposed_person_days)
-                empirical_irr = float(rate_in / rate_out)
+                n_i = y_in + y_out
+                if n_i <= 0:
+                    continue
+
+                informative_cases.append((n_i, math.log(float(t_in) / float(t_out))))
+                total_y_in += y_in
+                total_n += n_i
+
+            empirical_irr = _solve_conditional_poisson_irr(informative_cases, total_y_in, total_n)
     finally:
         con.close()
 

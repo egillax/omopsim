@@ -7,8 +7,9 @@ Evaluates two forward-causal SCCS scenarios pinned to ``dgp_version = 2``:
    (``days = 14, rr = 0.10``), inducing the classic pre-exposure dip diagnostic.
 
 For each scenario, an exact within-person conditional Poisson sufficient-statistic MLE
-is fit strictly on OMOP CDM tables (``observation_period``, ``drug_era``,
-``condition_occurrence``) and benchmarked against ``OracleHandle.true_irr()``.
+is fit strictly on OMOP CDM tables (``observation_period``, ``drug_exposure`` +
+``concept_ancestor``, ``condition_occurrence``) and benchmarked against
+``OracleHandle.true_irr()``.
 """
 
 from __future__ import annotations
@@ -74,6 +75,34 @@ def _day_in_merged(day: int, starts: list[int], merged: list[tuple[int, int]]) -
     return idx >= 0 and day <= merged[idx][1]
 
 
+def _subtract_intervals(
+    base: list[tuple[int, int]],
+    remove: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtract sorted, disjoint inclusive ``remove`` intervals from ``base``."""
+    if not base or not remove:
+        return list(base)
+    out: list[tuple[int, int]] = []
+    r_idx = 0
+    n_rem = len(remove)
+    for lo, hi in base:
+        cur = lo
+        while r_idx < n_rem and remove[r_idx][1] < cur:
+            r_idx += 1
+        j = r_idx
+        while j < n_rem and remove[j][0] <= hi:
+            r_lo, r_hi = remove[j]
+            if r_lo > cur:
+                out.append((cur, r_lo - 1))
+            cur = max(cur, r_hi + 1)
+            if cur > hi:
+                break
+            j += 1
+        if cur <= hi:
+            out.append((cur, hi))
+    return out
+
+
 def fit_conditional_poisson_sccs(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -93,14 +122,16 @@ def fit_conditional_poisson_sccs(
 
     Args:
         con: DuckDB connection with CDM tables in schema ``main``.
-        exposure_ingredient_id: RxNorm ingredient ``drug_concept_id`` in ``drug_era``.
+        exposure_ingredient_id: Standard RxNorm ingredient ``concept_id`` matched via
+            ``concept_ancestor`` onto ``drug_exposure`` (avoiding 30-day ``drug_era``
+            collapse when ``exposure_min_gap_days < 30``).
         outcome_concept_id: Standard SNOMED ``condition_concept_id`` in
             ``condition_occurrence``.
         risk_window_days: Inclusive ``(start_day, end_day)`` relative to each
-            ``drug_era_start_date``.
-        exclude_window_days: Optional disjoint window (e.g. primary causal risk window
-            when evaluating a pre-exposure diagnostic) excluded from the reference
-            unexposed baseline.
+            ``drug_exposure_start_date``.
+        exclude_window_days: Optional window (e.g. primary causal risk window when
+            evaluating a pre-exposure diagnostic) subtracted from both the queried
+            risk window and the unexposed reference baseline.
 
     Returns:
         :class:`ConditionalSccsResult` with exact MLE log-IRR, Fisher SE, IRR, and 95% CI.
@@ -167,13 +198,15 @@ def fit_conditional_poisson_sccs(
             FROM condition_occurrence
             WHERE condition_concept_id = {outcome_concept_id}
         )
-        SELECT
+        SELECT DISTINCT
             de.person_id::BIGINT AS person_id,
-            DATE_DIFF('day', DATE '1970-01-01', de.drug_era_start_date)::INTEGER AS exp_day
-        FROM drug_era de
+            DATE_DIFF('day', DATE '1970-01-01', de.drug_exposure_start_date)::INTEGER AS exp_day
+        FROM drug_exposure de
+        JOIN concept_ancestor ca
+          ON ca.descendant_concept_id = de.drug_concept_id
+         AND ca.ancestor_concept_id = {exposure_ingredient_id}
         JOIN cases c ON c.person_id = de.person_id
-        WHERE de.drug_concept_id = {exposure_ingredient_id}
-        ORDER BY de.person_id, exp_day
+        ORDER BY person_id, exp_day
         """
     ).fetchall()
 
@@ -215,15 +248,16 @@ def fit_conditional_poisson_sccs(
                     if lo <= hi:
                         clipped_excl.append((lo, hi))
 
-        exp_merged = _merge_intervals(clipped_exp)
-        exp_starts = [iv[0] for iv in exp_merged]
         excl_merged = _merge_intervals(clipped_excl)
         excl_starts = [iv[0] for iv in excl_merged]
-        d1 = sum(hi - lo + 1 for lo, hi in exp_merged)
-        non_ref_merged = (
-            _merge_intervals([*exp_merged, *excl_merged]) if excl_merged else exp_merged
+        raw_exp_merged = _merge_intervals(clipped_exp)
+        exp_merged = (
+            _subtract_intervals(raw_exp_merged, excl_merged) if excl_merged else raw_exp_merged
         )
-        d0 = total_obs_days - sum(hi - lo + 1 for lo, hi in non_ref_merged)
+        exp_starts = [iv[0] for iv in exp_merged]
+        d1 = sum(hi - lo + 1 for lo, hi in exp_merged)
+        d_excl = sum(hi - lo + 1 for lo, hi in excl_merged)
+        d0 = total_obs_days - d1 - d_excl
         if d1 <= 0 or d0 <= 0:
             continue
 
@@ -232,10 +266,10 @@ def fit_conditional_poisson_sccs(
         for ev_day in ev_days:
             if not _day_in_merged(ev_day, obs_starts, obs_merged):
                 continue
+            if excl_merged and _day_in_merged(ev_day, excl_starts, excl_merged):
+                continue
             if exp_merged and _day_in_merged(ev_day, exp_starts, exp_merged):
                 y1 += 1
-            elif excl_merged and _day_in_merged(ev_day, excl_starts, excl_merged):
-                continue
             else:
                 y0 += 1
 
@@ -292,7 +326,13 @@ def fit_conditional_poisson_sccs(
     def score(beta: float) -> float:
         return target_sum - float(np.sum(n_arr * expit(beta + off_arr)))
 
-    beta_hat = float(brentq(score, -20.0, 20.0, xtol=1e-12, rtol=1e-12))
+    lo = -1.0
+    while score(lo) <= 0.0 and lo > -700.0:
+        lo *= 2.0
+    hi = 1.0
+    while score(hi) >= 0.0 and hi < 700.0:
+        hi *= 2.0
+    beta_hat = float(brentq(score, lo, hi, xtol=1e-12, rtol=1e-12))
     p_hat = np.asarray(expit(beta_hat + off_arr), dtype=np.float64)
     fisher_info = float(np.sum(n_arr * p_hat * (1.0 - p_hat)))
     se_beta = 1.0 / math.sqrt(fisher_info) if fisher_info > 0.0 else float("nan")

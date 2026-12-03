@@ -5,6 +5,8 @@
 //! strictly causal time-varying chronic/acute disease onsets, adherence-driven treatment
 //! episodes, exact-null negative controls, and competing piecewise-Gompertz all-cause mortality.
 
+use std::borrow::Cow;
+
 use crate::calendar::ymd_to_days;
 use crate::hazards::{
     afib_annual_rate, age_gate_day, ami_annual_rate, anticoag_stop_annual_rate, build_breakpoints,
@@ -28,6 +30,7 @@ use crate::ou_labs::{nonlinear_lab_log_hr, AdaptedOuChain, LabHazardKind};
 use crate::rng::{provider_iv_normal, FeatureTag, Pcg64, StreamDomain};
 use crate::sccs::simulate_sccs_for_person;
 use crate::spec::SimulationSpec;
+use crate::vocab_index::VocabIndex;
 
 pub const BG_COND_BASE_ID: i32 = 2_000_001_000;
 pub const BG_COND_MAX_COUNT: usize = 1_200;
@@ -142,7 +145,7 @@ pub enum EventSeverity {
 /// Latent disease onset or acute clinical event from Layer 1.
 #[derive(Clone, Debug)]
 pub struct LatentCondition {
-    pub pathway: &'static str,
+    pub pathway: Cow<'static, str>,
     pub concept_id: i32,
     pub onset_day: i32,
     /// Clinical recognition day (`>= onset_day`); equals `onset_day` unless
@@ -156,11 +159,14 @@ pub struct LatentCondition {
 /// Latent medication initiation & persistence episode from Layer 1.
 #[derive(Clone, Debug)]
 pub struct LatentTreatment {
-    pub pathway: &'static str,
+    pub pathway: Cow<'static, str>,
     pub drug_concept_id: i32,
     pub ingredient_concept_id: i32,
     pub start_day: i32,
     pub stop_day: i32,
+    /// If true, `stop_day` is strictly exclusive (`[start_day, stop_day)`) for Layer-2 refill
+    /// emission (e.g. switched Warfarin terminating strictly before the DOAC switch day `sw`).
+    pub stop_exclusive: bool,
     pub days_supply: i32,
     /// Exact probability of the assigned treatment arm `P(A = a_i | X_i)` for causal/pathway
     /// choices, or `None` (NULL in `oracle_treatment`) for incidental background drugs.
@@ -317,6 +323,7 @@ where
 }
 
 /// Simulate Layer-1 strictly forward-in-time latent biology for a single person `person_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn simulate_latent_person(
     person_id: i64,
     spec: &SimulationSpec,
@@ -324,6 +331,7 @@ pub fn simulate_latent_person(
     cal_end: i32,
     bg_cloud_size: usize,
     nc_pool: &[i32],
+    vocab: &VocabIndex,
     rng: &mut Pcg64,
 ) -> LatentPerson {
     let rebind_bio = |r: &mut Pcg64, tag: FeatureTag| {
@@ -427,7 +435,7 @@ pub fn simulate_latent_person(
         conditions: &mut Vec<LatentCondition>,
         cal_end: i32,
         birth_day: i32,
-        pathway: &'static str,
+        pathway: impl Into<Cow<'static, str>>,
         concept_id: i32,
         onset_day: i32,
         is_chronic: bool,
@@ -436,7 +444,7 @@ pub fn simulate_latent_person(
     ) {
         if onset_day <= cal_end && onset_day >= birth_day {
             conditions.push(LatentCondition {
-                pathway,
+                pathway: pathway.into(),
                 concept_id,
                 onset_day,
                 recognition_day: onset_day,
@@ -607,20 +615,25 @@ pub fn simulate_latent_person(
 
     // Mental health chronic conditions
     let (dep_mult, _, _) = pathway_override(spec, "depression_mental_health");
-    let dep_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
+    let mut dep_cuts = Vec::new();
+    push_clinical_shock_cuts(spec, "depression_mental_health", &mut dep_cuts);
+    let dep_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &dep_cuts, |s, _| {
         0.032 * dep_mult * (0.80 * u[2] + 0.25 * female_f).exp()
+            * clinical_shock_multiplier(spec, "depression_mental_health", s)
     });
     if let Some(d) = dep_day {
         add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_DEPRESSION, d, true, EventSeverity::ChronicOutpatient, false);
     }
-    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
+    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &dep_cuts, |s, _| {
         0.028 * dep_mult * (0.75 * u[2]).exp()
+            * clinical_shock_multiplier(spec, "depression_mental_health", s)
     }) {
         add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_ANXIETY, d, true, EventSeverity::ChronicOutpatient, false);
     }
-    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
+    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &dep_cuts, |s, age| {
         let a = (age - 50.0) / 18.0;
         0.025 * dep_mult * (0.60 * u[2] + 0.20 * a).exp()
+            * clinical_shock_multiplier(spec, "depression_mental_health", s)
     }) {
         add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_INSOMNIA, d, true, EventSeverity::ChronicOutpatient, false);
     }
@@ -641,25 +654,29 @@ pub fn simulate_latent_person(
     }
 
     // Aging / Charlson chronic conditions (Dementia gated by time-varying age >= 55!)
-    let dem_day = sample_pw(rng, age55_start, cal_end_excl, cal_start, birth_day, 55.0, &[], |_, age| {
-        dementia_annual_rate(u, age, spec)
+    let mut ag_cuts = Vec::new();
+    push_clinical_shock_cuts(spec, "aging_dementia", &mut ag_cuts);
+    let dem_day = sample_pw(rng, age55_start, cal_end_excl, cal_start, birth_day, 55.0, &ag_cuts, |s, age| {
+        dementia_annual_rate(u, age, spec) * clinical_shock_multiplier(spec, "aging_dementia", s)
     });
     if let Some(d) = dem_day {
         add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
     }
-    let malig_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, age| {
-        malignancy_annual_rate(u, age, spec)
+    let malig_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &ag_cuts, |s, age| {
+        malignancy_annual_rate(u, age, spec) * clinical_shock_multiplier(spec, "aging_dementia", s)
     });
     if let Some(d) = malig_day {
         add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_MALIGNANCY, d, true, EventSeverity::ChronicOutpatient, false);
     }
-    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
+    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &ag_cuts, |s, _| {
         0.006 * (0.55 * u[4] + 0.35 * u[2]).exp()
+            * clinical_shock_multiplier(spec, "aging_dementia", s)
     }) {
         add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_LIVER, d, true, EventSeverity::ChronicOutpatient, false);
     }
-    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &[], |_, _| {
+    if let Some(d) = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &ag_cuts, |s, _| {
         0.005 * (0.50 * u[3] + 0.35 * female_f).exp()
+            * clinical_shock_multiplier(spec, "aging_dementia", s)
     }) {
         add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_RA, d, true, EventSeverity::ChronicOutpatient, false);
     }
@@ -728,22 +745,24 @@ pub fn simulate_latent_person(
                 }
             }
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: drug.0,
                 ingredient_concept_id: drug.1,
                 start_day: tx_start,
                 stop_day: htn_stop,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(if is_acei { 0.62 } else { 0.38 }),
                 true_log_hr: 0.0,
             });
             if let Some(sw) = arb_switch {
                 treatments.push(LatentTreatment {
-                    pathway: "cardiometabolic_renal",
+                    pathway: Cow::Borrowed("cardiometabolic_renal"),
                     drug_concept_id: DRUG_LOSARTAN.0,
                     ingredient_concept_id: DRUG_LOSARTAN.1,
                     start_day: sw,
                     stop_day: cal_end,
+                    stop_exclusive: false,
                     days_supply: 30,
                     true_propensity: None,
                     true_log_hr: 0.0,
@@ -756,11 +775,12 @@ pub fn simulate_latent_person(
         let tx_start = d + 14;
         if tx_start <= cal_end && rng.next_bernoulli(0.70) {
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: DRUG_ATORVASTATIN.0,
                 ingredient_concept_id: DRUG_ATORVASTATIN.1,
                 start_day: tx_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(0.70),
                 true_log_hr: 0.0,
@@ -773,11 +793,12 @@ pub fn simulate_latent_person(
         if met_start <= cal_end {
             met_start_day = Some(met_start);
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: DRUG_METFORMIN.0,
                 ingredient_concept_id: DRUG_METFORMIN.1,
                 start_day: met_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(1.0),
                 true_log_hr: 0.0,
@@ -808,11 +829,12 @@ pub fn simulate_latent_person(
                     DRUG_GLIPIZIDE
                 };
                 treatments.push(LatentTreatment {
-                    pathway: "cardiometabolic_renal",
+                    pathway: Cow::Borrowed("cardiometabolic_renal"),
                     drug_concept_id: drug2.0,
                     ingredient_concept_id: drug2.1,
                     start_day: second_start,
                     stop_day: cal_end,
+                    stop_exclusive: false,
                     days_supply: 30,
                     true_propensity: Some(if is_sglt2 { sglt2_p } else { 1.0 - sglt2_p }),
                     true_log_hr: 0.0,
@@ -825,11 +847,12 @@ pub fn simulate_latent_person(
         let asp_start = d + 3;
         if asp_start <= cal_end {
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: DRUG_ASPIRIN.0,
                 ingredient_concept_id: DRUG_ASPIRIN.1,
                 start_day: asp_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(1.0),
                 true_log_hr: 0.0,
@@ -883,6 +906,7 @@ pub fn simulate_latent_person(
             };
             anticoag_window = Some((init_day, stop_day_excl));
             let mut primary_stop = stop_day;
+            let mut primary_stop_excl = false;
             if !is_doac
                 && dus.enabled
                 && dus.warfarin_to_doac_switch_prob > 0.0
@@ -892,16 +916,21 @@ pub fn simulate_latent_person(
                     (45.0 + dus_rng.next_exponential() * 210.0).clamp(45.0, 900.0) as i32;
                 let sw = init_day.saturating_add(switch_lag);
                 if sw < stop_day_excl && sw <= cal_end {
-                    primary_stop = (sw - 1).max(init_day);
+                    // Exclusive upper bound `sw` matches half-open `[start, stop)` in `oracle_prep`
+                    // (zero future-switch leak at `t0 = sw - 1`) while `stop_exclusive = true` stops
+                    // Layer-2 Warfarin refills strictly `< sw`.
+                    primary_stop = sw;
+                    primary_stop_excl = true;
                     anticoag_switch_day = Some(sw);
                 }
             }
             treatments.push(LatentTreatment {
-                pathway: "afib_stroke",
+                pathway: Cow::Borrowed("afib_stroke"),
                 drug_concept_id: drug.0,
                 ingredient_concept_id: drug.1,
                 start_day: init_day,
                 stop_day: primary_stop,
+                stop_exclusive: primary_stop_excl,
                 days_supply: 30,
                 // Exact P(A = assigned arm | X) = P(treat | X) * P(arm | treat, X)
                 true_propensity: Some(if is_doac {
@@ -913,11 +942,12 @@ pub fn simulate_latent_person(
             });
             if let Some(sw) = anticoag_switch_day {
                 treatments.push(LatentTreatment {
-                    pathway: "afib_stroke",
+                    pathway: Cow::Borrowed("afib_stroke"),
                     drug_concept_id: DRUG_APIXABAN.0,
                     ingredient_concept_id: DRUG_APIXABAN.1,
                     start_day: sw,
                     stop_day,
+                    stop_exclusive: false,
                     days_supply: 30,
                     true_propensity: None,
                     true_log_hr: stroke_anticoag_log_hr(AnticoagArm::Doac, spec),
@@ -985,11 +1015,12 @@ pub fn simulate_latent_person(
             };
             nsaid_window = Some((init_day, stop_day_excl));
             treatments.push(LatentTreatment {
-                pathway: "oa_nsaid_gibleed",
+                pathway: Cow::Borrowed("oa_nsaid_gibleed"),
                 drug_concept_id: drug.0,
                 ingredient_concept_id: drug.1,
                 start_day: init_day,
                 stop_day,
+                stop_exclusive: false,
                 days_supply: 30,
                 // Exact P(A = assigned NSAID arm | initiation, X) so IPTW = 1 / true_propensity
                 true_propensity: Some(if is_celecoxib {
@@ -1004,11 +1035,12 @@ pub fn simulate_latent_person(
             if rng.next_bernoulli(p_ppi) {
                 ppi_window = Some((init_day, stop_day_excl));
                 treatments.push(LatentTreatment {
-                    pathway: "oa_nsaid_gibleed",
+                    pathway: Cow::Borrowed("oa_nsaid_gibleed"),
                     drug_concept_id: DRUG_OMEPRAZOLE.0,
                     ingredient_concept_id: DRUG_OMEPRAZOLE.1,
                     start_day: init_day,
                     stop_day,
+                    stop_exclusive: false,
                     days_supply: 30,
                     true_propensity: Some(p_ppi),
                     true_log_hr: GI_BLEED_PPI_LOG_HR,
@@ -1038,11 +1070,12 @@ pub fn simulate_latent_person(
             .unwrap_or(cal_end)
             .max(ad_start);
             treatments.push(LatentTreatment {
-                pathway: "depression_mental_health",
+                pathway: Cow::Borrowed("depression_mental_health"),
                 drug_concept_id: ad.0,
                 ingredient_concept_id: ad.1,
                 start_day: ad_start,
                 stop_day: ad_stop,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(0.25),
                 true_log_hr: 0.0,
@@ -1067,11 +1100,12 @@ pub fn simulate_latent_person(
             let is_alb = rng.next_bernoulli(0.55);
             let inh = if is_alb { DRUG_ALBUTEROL } else { DRUG_TIOTROPIUM };
             treatments.push(LatentTreatment {
-                pathway: "respiratory_infection",
+                pathway: Cow::Borrowed("respiratory_infection"),
                 drug_concept_id: inh.0,
                 ingredient_concept_id: inh.1,
                 start_day: inh_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(if is_alb { 0.55 } else { 0.45 }),
                 true_log_hr: 0.0,
@@ -1085,11 +1119,12 @@ pub fn simulate_latent_person(
             let is_don = rng.next_bernoulli(0.65);
             let dem_drug = if is_don { DRUG_DONEPEZIL } else { DRUG_MEMANTINE };
             treatments.push(LatentTreatment {
-                pathway: "aging_dementia",
+                pathway: Cow::Borrowed("aging_dementia"),
                 drug_concept_id: dem_drug.0,
                 ingredient_concept_id: dem_drug.1,
                 start_day: dem_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(if is_don { 0.65 } else { 0.35 }),
                 true_log_hr: 0.0,
@@ -1257,11 +1292,12 @@ pub fn simulate_latent_person(
         let bb_start = d + 2;
         if bb_start <= cal_end {
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: DRUG_METOPROLOL.0,
                 ingredient_concept_id: DRUG_METOPROLOL.1,
                 start_day: bb_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(1.0),
                 true_log_hr: 0.0,
@@ -1299,11 +1335,12 @@ pub fn simulate_latent_person(
         let fur_start = chf_rec + 5;
         if fur_start <= cal_end {
             treatments.push(LatentTreatment {
-                pathway: "cardiometabolic_renal",
+                pathway: Cow::Borrowed("cardiometabolic_renal"),
                 drug_concept_id: DRUG_FUROSEMIDE.0,
                 ingredient_concept_id: DRUG_FUROSEMIDE.1,
                 start_day: fur_start,
                 stop_day: cal_end,
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: Some(1.0),
                 true_log_hr: 0.0,
@@ -1548,11 +1585,12 @@ pub fn simulate_latent_person(
         let is_amox = rng.next_bernoulli(0.55);
         let abx = if is_amox { DRUG_AMOXICILLIN } else { DRUG_AZITHROMYCIN };
         treatments.push(LatentTreatment {
-            pathway: "respiratory_infection",
+            pathway: Cow::Borrowed("respiratory_infection"),
             drug_concept_id: abx.0,
             ingredient_concept_id: abx.1,
             start_day: p_day,
             stop_day: (p_day + 10).min(cal_end),
+            stop_exclusive: false,
             days_supply: 10,
             true_propensity: Some(if is_amox { 0.55 } else { 0.45 }),
             true_log_hr: 0.0,
@@ -1612,7 +1650,12 @@ pub fn simulate_latent_person(
         for ev_day in sample_piecewise_recurrent(rng, &bg_intervals, 14, 10) {
             let idx = sample_zipf_index(rng, bg_cloud_size);
             let bg_cid = BG_COND_BASE_ID + idx as i32;
-            if nc_pool.len() > 25 && nc_pool.contains(&bg_cid) {
+            let resolved_cid = vocab.background_concept_id(idx).unwrap_or(bg_cid);
+            if nc_pool.contains(&resolved_cid) {
+                continue;
+            }
+            // In Tier-0 dgp_version >= 2, never collide background draws with mimic slots 1190..=1193
+            if !vocab.is_external() && spec.dgp_version >= 2 && (1190..=1193).contains(&idx) {
                 continue;
             }
             add_cond(&mut conditions, cal_end, birth_day,
@@ -1640,11 +1683,12 @@ pub fn simulate_latent_person(
         ) {
             let dur = (30.0 + rng.next_exponential() * 120.0).min(730.0) as i32;
             treatments.push(LatentTreatment {
-                pathway: "background",
+                pathway: Cow::Borrowed("background"),
                 drug_concept_id: bg_drug.0,
                 ingredient_concept_id: bg_drug.1,
                 start_day: d,
                 stop_day: (d + dur).min(cal_end),
+                stop_exclusive: false,
                 days_supply: 30,
                 true_propensity: None,
                 true_log_hr: 0.0,
@@ -1730,12 +1774,14 @@ pub fn simulate_latent_person(
                             tco.comparator_ingredient_concept_id,
                         )
                     };
+                    let tco_pw: Cow<'static, str> = Cow::Owned(format!("custom_tco:{}", tco.name));
                     treatments.push(LatentTreatment {
-                        pathway: "custom_tco",
+                        pathway: tco_pw,
                         drug_concept_id: drug_cid,
                         ingredient_concept_id: ing_cid,
                         start_day: init_day,
                         stop_day,
+                        stop_exclusive: false,
                         days_supply: 30,
                         true_propensity: Some(if is_target {
                             p_target
@@ -1787,7 +1833,7 @@ pub fn simulate_latent_person(
                         &mut conditions,
                         cal_end,
                         birth_day,
-                        "custom_tco",
+                        format!("custom_tco:{}", tco.name),
                         tco.outcome_concept_id,
                         out_day,
                         false,

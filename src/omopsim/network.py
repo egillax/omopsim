@@ -233,6 +233,12 @@ def _validate_u64_seed(seed: Any, label: str) -> int:  # noqa: ANN401
     return seed
 
 
+def _require_bool(value: Any, label: str) -> bool:  # noqa: ANN401
+    if not isinstance(value, bool):
+        raise SpecificationError(f"{label} must be a bool, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class NetworkSite:
     """Declarative specification for one site inside a multi-site ``NetworkSimulation``.
@@ -279,6 +285,16 @@ class NetworkSite:
             raise SpecificationError(
                 f"NetworkSite.person_id_offset must be a non-negative integer or None, "
                 f"got {self.person_id_offset!r}"
+            )
+        if (
+            self.person_id_offset is not None
+            and self.population.person_id_offset != 0
+            and self.person_id_offset != self.population.person_id_offset
+        ):
+            raise SpecificationError(
+                f"NetworkSite {self.site_id!r} has conflicting person_id_offset="
+                f"{self.person_id_offset} and population.person_id_offset="
+                f"{self.population.person_id_offset}"
             )
 
     @classmethod
@@ -371,7 +387,10 @@ class NetworkSite:
                 site_id=None if data.get("site_id") is None else str(data["site_id"]),
                 n=data.get("n", 10_000),
                 calendar=cal,
-                misclassification=bool(data.get("misclassification", False)),
+                misclassification=_require_bool(
+                    data.get("misclassification", False),
+                    "NetworkSite.misclassification",
+                ),
                 icd_transition_date=(
                     None
                     if data.get("icd_transition_date") is None
@@ -662,7 +681,12 @@ class NetworkSimulation:
             resolved_offsets: dict[str, int] = {}
             intervals: list[tuple[int, int, str]] = []
             for idx, site in enumerate(sorted_sites):
-                offset = idx * stride if site.person_id_offset is None else site.person_id_offset
+                if site.person_id_offset is not None:
+                    offset = site.person_id_offset
+                elif site.population.person_id_offset != 0:
+                    offset = site.population.person_id_offset
+                else:
+                    offset = idx * stride
                 resolved_offsets[site.site_id] = offset
                 intervals.append((offset + 1, offset + site.population.n, site.site_id))
 
@@ -696,7 +720,12 @@ class NetworkSimulation:
         # Coupled mode: shared seed, identical Layer-1 bio_spec_sha256 across all sites.
         sims = {}
         for site in self.sites:
-            offset = 0 if site.person_id_offset is None else site.person_id_offset
+            if site.person_id_offset is not None:
+                offset = site.person_id_offset
+            elif site.population.person_id_offset != 0:
+                offset = site.population.person_id_offset
+            else:
+                offset = 0
             pop = replace(site.population, person_id_offset=offset)
             sims[site.site_id] = Simulation(
                 population=pop,
@@ -870,8 +899,16 @@ class NetworkSimulation:
             )
             site_log_hrs[sid] = theta_s
 
+        if pathway == "oa_nsaid_gibleed":
+            sp_target, sp_comparator = "celecoxib", "non_selective_nsaid"
+        else:
+            sp_target, sp_comparator = "warfarin", "no_anticoag"
+
         superpop: dict[str, Any] = {
             "pathway": pathway,
+            "scale": "log_hr",
+            "target": sp_target,
+            "comparator": sp_comparator,
             "mu": float(mu),
             "tau2": float(tau2),
             "k": int(k),
@@ -1351,6 +1388,9 @@ class NetworkSimulation:
             dgp_version=data.get("dgp_version", DEFAULT_DGP_VERSION),
             seed=data.get("seed", 42),
             chunk_size=data.get("chunk_size", 8_192),
-            allow_int64_keys=bool(data.get("allow_int64_keys", False)),
+            allow_int64_keys=_require_bool(
+                data.get("allow_int64_keys", False),
+                "NetworkSimulation.allow_int64_keys",
+            ),
             superpopulation_params=raw_superpop,
         )
