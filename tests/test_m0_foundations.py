@@ -248,7 +248,12 @@ def test_config_roundtrip_json_toml_and_standalone_cli_parity(tmp_path: Path) ->
 
     # Standalone zero-Python `omopsim-cli` matches Python spec_sha256 & oracle_person identically!
     exe_name = "omopsim-cli.exe" if os.name == "nt" else "omopsim-cli"
-    cli_bin = Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / exe_name
+    env_cli = os.environ.get("OMOPSIM_CLI")
+    cli_bin = (
+        Path(env_cli)
+        if env_cli
+        else Path(__file__).resolve().parents[1] / "rust" / "target" / "release" / exe_name
+    )
     if cli_bin.is_file():
         rust_out = tmp_path / "rust_out"
         proc = subprocess.run(
