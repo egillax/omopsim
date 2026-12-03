@@ -788,6 +788,12 @@ class SiteProfile:
         """Return a copy of this site profile with updated opt-in inpatient EHR enrichment."""
         return replace(self, inpatient=inpatient)
 
+    def with_observation_weights(
+        self, observation_weights: ObservationWeights | None
+    ) -> SiteProfile:
+        """Return a copy of this site profile with updated orthogonal observation weights."""
+        return replace(self, observation_weights=observation_weights)
+
     def with_calendar_shocks(self, *shocks: SiteCalendarShock) -> SiteProfile:
         """Return a copy of this site profile with updated Layer-2 calendar shocks."""
         for sh in shocks:

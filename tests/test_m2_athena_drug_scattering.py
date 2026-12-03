@@ -725,9 +725,9 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> None:
             zf.write(csv_file, arcname=csv_file.name)
 
 
-def test_pathway_drug_ingredients_matches_core_vocab_36() -> None:
-    assert len(PATHWAY_DRUG_INGREDIENTS) == 36
-    assert len(set(PATHWAY_DRUG_INGREDIENTS)) == 36
+def test_pathway_drug_ingredients_matches_core_vocab() -> None:
+    assert len(PATHWAY_DRUG_INGREDIENTS) == 65
+    assert len(set(PATHWAY_DRUG_INGREDIENTS)) == 65
     assert set(PATHWAY_DRUG_INGREDIENTS) == {d.ingredient_id for d in _DRUGS}
     assert DRUG_LEAF_INDEX_FILENAME == "_omopsim_drug_leaf_index.parquet"
     # Backwards compatibility: CompiledAthenaSummary can still be constructed without the new field
