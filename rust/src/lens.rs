@@ -2129,10 +2129,8 @@ pub fn project_to_omop(
                         push_proc(&mut procedures, PROC_ARTHROCENTESIS);
                     }
                 }
-                COND_DEMENTIA => {
-                    if crng.next_bernoulli(0.70) {
-                        push_proc(&mut procedures, PROC_COGNITIVE_ASSESS);
-                    }
+                COND_DEMENTIA if crng.next_bernoulli(0.70) => {
+                    push_proc(&mut procedures, PROC_COGNITIVE_ASSESS);
                 }
                 _ => {}
             }
