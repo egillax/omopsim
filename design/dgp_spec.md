@@ -97,7 +97,7 @@ Layer 2 transforms each patient's continuous latent timeline into OMOP CDM v5.4 
 
 | Dimension | `claims` *(US commercial / Medicare-age claims)* | `gp` *(European general practice)* | `ehr` *(Hospital electronic health record)* | `linked` *(Linked national registry)* |
 |---|---|---|---|---|
-| **Demographics & Privacy** | Commercial 18–64 age cliff (`p90 ≈ 64`, `0` aged 80+) or Medicare 65+ | EU GDPR race suppression (`0%` known race) | Full hospital adult mix + US race/ethnicity | Full national population registry |
+| **Demographics & Covariate Shift** | Commercial 18–64 age cliff (`p90 ≈ 64`, `0` aged 80+) or Medicare 65+ | Race routinely unrecorded (`0%` known race, matching common European primary-care CDMs) | Full hospital adult mix + US race/ethnicity | Full national population registry |
 | **`observation_period`** | Closed enrollment spells with churn, multi-spell re-enrollment & orthogonal LTFU floor | Long continuous registration (`p10 ≈ 0.65y`) | Open-world encounter-inferred (`p10 ≈ 0.26y`) | Long closed registration + registry linkage |
 | **Visits (`visit_occurrence`)** | Complete cross-facility OP / ED (`0.28–0.89/py`) / IP | Dense GP/OP; ER (`0.27–0.46/py`) & delayed/incomplete IP | Dense IP / ED / ICU (`visit_detail`) + acute workups | Complete GP + IP / ED / ICU |
 | **Diagnoses** | Billing ICD-10-CM/9-CM → SNOMED; calibrated GI bleed PPV (`0.64–0.83`) + secondary IP codes | Coarser primary-care coding; 7–30d hospital discharge lag | Fine SNOMED + IP primary/secondary `condition_status_concept_id` | Dual GP + primary IP |
