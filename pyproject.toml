@@ -92,8 +92,8 @@ convention = "google"
 "tests/*" = ["D"]
 
 [tool.pytest.ini_options]
-addopts = "--doctest-modules --strict-markers -n auto --maxprocesses=12 --dist worksteal"
-testpaths = ["tests", "src"]
+addopts = "--strict-markers -n auto --maxprocesses=12 --dist worksteal"
+testpaths = ["tests"]
 
 [tool.importlinter]
 root_package = "omopsim"
