@@ -256,6 +256,34 @@ omopsimEvaluateOracleRisk <- function(
     peer_str <- .validate_non_empty_scalar_chr(peerIntervention, "peerIntervention")
   }
 
+  if (is.null(cliPath)) {
+    start_days <- if (nrow(cohort_df) == 0L) {
+      integer(0)
+    } else {
+      as.integer(as.Date(cohort_df$cohort_start_date, format = "%Y-%m-%d"))
+    }
+    raw <- rust_evaluate_oracle_risk(
+      oracle_dir = oracle_dir,
+      person_ids = cohort_df$person_id,
+      start_days = start_days,
+      outcome = outcome_str,
+      horizon_days = as.numeric(horizonDays),
+      intervention = intervention_str,
+      peer_intervention = peer_str
+    )
+    res <- data.frame(
+      person_id = .restore_oracle_person_id(raw$person_id, formatted$pid_kind),
+      cohort_start_date = as.Date(raw$start_day, origin = "1970-01-01"),
+      true_risk = as.numeric(raw$true_risk),
+      true_risk_se = as.numeric(raw$true_risk_se),
+      true_survival = as.numeric(raw$true_survival),
+      true_competing_death_risk = as.numeric(raw$true_competing_death_risk),
+      true_annual_hazard = as.numeric(raw$true_annual_hazard),
+      stringsAsFactors = FALSE
+    )
+    return(res)
+  }
+
   in_csv <- tempfile(pattern = "omopsim_cohort_", fileext = ".csv")
   out_csv <- tempfile(pattern = "omopsim_oracle_", fileext = ".csv")
   on.exit(unlink(c(in_csv, out_csv), force = TRUE), add = TRUE)
@@ -307,4 +335,84 @@ omopsimEvaluateOracleRisk <- function(
     res$cohort_start_date <- as.Date(res$cohort_start_date, format = "%Y-%m-%d")
   }
   res
+}
+
+#' Evaluate exact closed-form structural hazard ratio (`true_hr`) in-process
+#'
+#' Calls the embedded native Rust oracle engine directly to return the exact
+#' constant structural hazard ratio comparing sustained intervention `treat1`
+#' versus `treat0` for `outcome`. Errors loudly if non-proportional hazards or
+#' heterogeneous treatment effects are enabled for that pathway.
+#'
+#' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or a path to an
+#'   `oracle/` directory or dataset root.
+#' @param outcome Target outcome name or standard OMOP `concept_id`.
+#' @param treat1 Target intervention string (e.g., `"celecoxib"`, `"doac"`).
+#' @param treat0 Comparator intervention string (e.g., `"non_selective_nsaid"`, `"warfarin"`).
+#' @return Numeric scalar structural hazard ratio.
+#' @export
+omopsimTrueHr <- function(x, outcome, treat1, treat0) {
+  oracle_dir <- .resolve_oracle_dir(x)
+  if (inherits(outcome, "integer64") && length(outcome) == 1L && !is.na(outcome)) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
+  } else if (is.numeric(outcome) && length(outcome) == 1L && is.finite(outcome) && outcome == floor(outcome) && outcome > 0) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
+  } else if (is.character(outcome) && length(outcome) == 1L && !is.na(outcome) && nzchar(trimws(outcome))) {
+    outcome_str <- trimws(outcome)
+  } else {
+    stop("`outcome` must be a non-empty character string or positive integer concept_id.", call. = FALSE)
+  }
+  t1 <- .validate_non_empty_scalar_chr(treat1, "treat1")
+  t0 <- .validate_non_empty_scalar_chr(treat0, "treat0")
+  rust_true_hr(oracle_dir = oracle_dir, outcome = outcome_str, treat_1 = t1, treat_0 = t0)
+}
+
+#' Evaluate cohort marginal causal effects in-process via native Rust
+#'
+#' Computes counterfactual cohort-level marginal risk difference (`marginal_rd`),
+#' risk ratio (`marginal_rr`), restricted mean survival time difference (`rmst_diff`),
+#' and pseudo-true marginal Cox hazard ratio directly in-process via `extendr`.
+#'
+#' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or a path to an
+#'   `oracle/` directory or dataset root.
+#' @param cohort A `data.frame` containing `person_id`/`subject_id` and
+#'   `cohort_start_date`/`index_date`.
+#' @param outcome Target outcome name or standard OMOP `concept_id`.
+#' @param treat1 Target intervention string (e.g., `"celecoxib"`).
+#' @param treat0 Comparator intervention string (e.g., `"non_selective_nsaid"`).
+#' @param horizonDays Positive numeric forward horizon in days (default `365`).
+#' @return Named list of marginal causal effect summaries.
+#' @export
+omopsimMarginalEffect <- function(x, cohort, outcome, treat1, treat0, horizonDays = 365) {
+  oracle_dir <- .resolve_oracle_dir(x)
+  formatted <- .format_cohort_for_cli(cohort)
+  cohort_df <- formatted$df
+  if (inherits(outcome, "integer64") && length(outcome) == 1L && !is.na(outcome)) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
+  } else if (is.numeric(outcome) && length(outcome) == 1L && is.finite(outcome) && outcome == floor(outcome) && outcome > 0) {
+    outcome_str <- .format_uint64(outcome, "outcome", max_str = "9223372036854775807", allow_zero = FALSE)
+  } else if (is.character(outcome) && length(outcome) == 1L && !is.na(outcome) && nzchar(trimws(outcome))) {
+    outcome_str <- trimws(outcome)
+  } else {
+    stop("`outcome` must be a non-empty character string or positive integer concept_id.", call. = FALSE)
+  }
+  if (!is.numeric(horizonDays) || length(horizonDays) != 1L || !is.finite(horizonDays) || horizonDays <= 0) {
+    stop("`horizonDays` must be a finite positive numeric scalar.", call. = FALSE)
+  }
+  t1 <- .validate_non_empty_scalar_chr(treat1, "treat1")
+  t0 <- .validate_non_empty_scalar_chr(treat0, "treat0")
+  start_days <- if (nrow(cohort_df) == 0L) {
+    integer(0)
+  } else {
+    as.integer(as.Date(cohort_df$cohort_start_date, format = "%Y-%m-%d"))
+  }
+  rust_marginal_effect(
+    oracle_dir = oracle_dir,
+    person_ids = cohort_df$person_id,
+    start_days = start_days,
+    outcome = outcome_str,
+    treat_1 = t1,
+    treat_0 = t0,
+    horizon_days = as.numeric(horizonDays)
+  )
 }

@@ -454,12 +454,18 @@ omopsimInstallCli <- function(
   invisible(installed)
 }
 
-#' Query version, presets, and bundled Tier-0 vocabulary hash from `omopsim-cli`
+#' Query version, presets, and bundled Tier-0 vocabulary hash from the native Rust engine
 #'
-#' @param cliPath Optional explicit path to `omopsim-cli`.
-#' @return Named list parsed from `omopsim-cli info`.
+#' Uses the embedded in-process `extendr` Rust engine by default (`cliPath = NULL`).
+#' Pass an explicit `cliPath` to query a standalone `omopsim-cli` executable instead.
+#'
+#' @param cliPath Optional explicit path to a standalone `omopsim-cli` binary.
+#' @return Named list parsed from the native Rust engine info JSON.
 #' @export
 omopsimInfo <- function(cliPath = NULL) {
+  if (is.null(cliPath)) {
+    return(jsonlite::fromJSON(rust_info_json(), simplifyVector = TRUE))
+  }
   bin <- omopsimCliPath(cliPath)
   res <- .run_omopsim_cli(bin, args = "info", action = "info")
   jsonlite::fromJSON(paste(res$stdout, collapse = "\n"), simplifyVector = TRUE)

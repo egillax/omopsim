@@ -299,8 +299,8 @@ test_that("omopsimEvaluateOracleRisk evaluates exact observed and counterfactual
   expect_equal(nrow(res_empty), 0L)
   expect_s3_class(res_empty$cohort_start_date, "Date")
 
-  # Loud error reporting on invalid inputs / CLI errors
-  expect_error(omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "not_a_real_outcome"), "omopsim-cli oracle failed")
+  # Loud error reporting on invalid inputs
+  expect_error(omopsimEvaluateOracleRisk(ds, cohort_date, outcome = "not_a_real_outcome"), "unsupported oracle outcome")
   expect_error(omopsimEvaluateOracleRisk(ds, data.frame(id = 1L, dt = as.Date("2018-01-01")), outcome = "gi_bleed"))
   expect_error(omopsimEvaluateOracleRisk(file.path(td, "nonexistent"), cohort_date, outcome = "gi_bleed"))
 })
@@ -347,26 +347,30 @@ test_that("spaces in paths and shell metacharacters are safely handled in CLI ca
   expect_false(file.exists(pwn_marker))
   expect_equal(ds_meta$persons, 50L)
 
-  expect_error(
-    omopsimGenerate(
-      outDir = file.path(td, "bad_age"),
-      n = 50L,
-      ageDist = paste0("general_adult; touch ", shQuote(pwn_marker)),
-      format = "parquet"
-    ),
-    "omopsim-cli generate failed"
-  )
-  expect_false(file.exists(pwn_marker))
+  if (nzchar(Sys.getenv("OMOPSIM_CLI", unset = ""))) {
+    expect_error(
+      omopsimGenerate(
+        outDir = file.path(td, "bad_age"),
+        n = 50L,
+        ageDist = paste0("general_adult; touch ", shQuote(pwn_marker)),
+        format = "parquet",
+        cliPath = omopsimCliPath()
+      ),
+      "omopsim-cli generate failed"
+    )
+    expect_false(file.exists(pwn_marker))
 
-  expect_error(
-    omopsimEvaluateOracleRisk(
-      ds,
-      cohort,
-      outcome = paste0("gi_bleed; touch ", shQuote(pwn_marker))
-    ),
-    "omopsim-cli oracle failed"
-  )
-  expect_false(file.exists(pwn_marker))
+    expect_error(
+      omopsimEvaluateOracleRisk(
+        ds,
+        cohort,
+        outcome = paste0("gi_bleed; touch ", shQuote(pwn_marker)),
+        cliPath = omopsimCliPath()
+      ),
+      "omopsim-cli oracle failed"
+    )
+    expect_false(file.exists(pwn_marker))
+  }
 })
 
 test_that("SQL identifiers are validated and rogue parquet files are never loaded", {
@@ -830,11 +834,11 @@ test_that("omopsimCdm closes DuckDB connection on error and auto-tempdir cleans 
     DBI::dbDisconnect(con, shutdown = TRUE)
   }
 
-  # Auto-created tempdir for omopsimGenerate() is cleaned up on CLI error
+  # Auto-created tempdir for omopsimGenerate() is cleaned up on error
   before_dirs <- list.files(tempdir(), pattern = "^omopsimR_", full.names = TRUE)
   expect_error(
     omopsimGenerate(outDir = NULL, n = 50L, ageDist = "not_a_real_age_dist", format = "parquet"),
-    "omopsim-cli generate failed"
+    "unknown population\\.age_dist"
   )
   after_dirs <- list.files(tempdir(), pattern = "^omopsimR_", full.names = TRUE)
   expect_equal(setdiff(after_dirs, before_dirs), character(0))
@@ -1320,8 +1324,9 @@ test_that("omopsimInstallCli resolves assets, verifies SHA-256, and populates ca
   )
   expect_null(omopsimR:::.omopsim_parse_checksum(c("# comment"), "omopsim-cli-linux-x86_64"))
 
-  # 3. End-to-end offline install via local file:// mirror with real omopsim-cli binary
-  real_bin <- omopsimCliPath()
+  # 3. End-to-end offline install via local file:// mirror with real omopsim-cli binary (when present)
+  real_bin <- tryCatch(omopsimCliPath(), error = function(e) NULL)
+  skip_if(is.null(real_bin), "standalone omopsim-cli binary not present (in-process extendr build)")
   td <- tempfile("omopsimR_install_cli_")
   mirror_dir <- file.path(td, "mirror")
   dest_dir <- file.path(td, "dest")
@@ -1352,4 +1357,74 @@ test_that("omopsimInstallCli resolves assets, verifies SHA-256, and populates ca
     "SHA-256 checksum mismatch"
   )
   expect_true(file.exists(installed))
+})
+
+test_that("in-process extendr Rust backend runs with zero CLI and matches CLI bit-for-bit", {
+  td <- tempfile("omopsimR_extendr_")
+  dir.create(td, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # Run completely without OMOPSIM_CLI set (in-process extendr!)
+  old_cli <- Sys.getenv("OMOPSIM_CLI", unset = NA_character_)
+  Sys.unsetenv("OMOPSIM_CLI")
+  on.exit({
+    if (!is.na(old_cli)) Sys.setenv(OMOPSIM_CLI = old_cli)
+  }, add = TRUE)
+
+  info <- omopsimInfo()
+  expect_identical(info$backend, "extendr")
+  expect_equal(info$default_dgp_version, 3L)
+
+  ds_inproc <- omopsimGenerate(
+    outDir = file.path(td, "inproc"),
+    n = 150L,
+    site = "ehr",
+    seed = 77L,
+    threads = 2L,
+    format = "parquet"
+  )
+  expect_s3_class(ds_inproc, "omopsim_dataset")
+  expect_gt(ds_inproc$persons, 0L)
+
+  # Exact structural HR & marginal effect directly in-process via extendr
+  hr_gi <- omopsimTrueHr(ds_inproc, outcome = "gi_bleed", treat1 = "celecoxib", treat0 = "non_selective_nsaid")
+  expect_equal(hr_gi, exp(-0.35), tolerance = 1e-12)
+  hr_stroke <- omopsimTrueHr(ds_inproc, outcome = "stroke", treat1 = "doac", treat0 = "warfarin")
+  expect_equal(hr_stroke, exp(-0.10), tolerance = 1e-12)
+
+  cohort <- data.frame(
+    person_id = c(1L, 2L, 3L, 4L, 5L),
+    cohort_start_date = as.Date(rep("2019-01-01", 5L))
+  )
+  risk_inproc <- omopsimEvaluateOracleRisk(ds_inproc, cohort, outcome = "ami", horizonDays = 730L)
+  expect_equal(nrow(risk_inproc), 5L)
+  expect_true(all(is.finite(risk_inproc$true_risk)))
+
+  me <- omopsimMarginalEffect(
+    ds_inproc, cohort, outcome = "gi_bleed",
+    treat1 = "celecoxib", treat0 = "non_selective_nsaid", horizonDays = 365L
+  )
+  expect_true(is.list(me) && all(c("marginal_rd", "marginal_rr", "rmst_diff") %in% names(me)))
+  expect_true(is.finite(me$marginal_rd) && me$marginal_rd <= 0)
+
+  # Compare bit-for-bit against standalone CLI if available
+  if (!is.na(old_cli) && nzchar(old_cli) && file.exists(old_cli)) {
+    ds_cli <- omopsimGenerate(
+      outDir = file.path(td, "cli"),
+      n = 150L,
+      site = "ehr",
+      seed = 77L,
+      threads = 2L,
+      format = "parquet",
+      cliPath = old_cli
+    )
+    expect_identical(ds_inproc$spec_sha256, ds_cli$spec_sha256)
+    expect_identical(ds_inproc$bio_spec_sha256, ds_cli$bio_spec_sha256)
+    expect_identical(ds_inproc$persons, ds_cli$persons)
+    expect_identical(ds_inproc$total_clinical_rows, ds_cli$total_clinical_rows)
+
+    risk_cli <- omopsimEvaluateOracleRisk(ds_cli, cohort, outcome = "ami", horizonDays = 730L, cliPath = old_cli)
+    expect_equal(risk_inproc$true_risk, risk_cli$true_risk, tolerance = 1e-12)
+    expect_equal(risk_inproc$true_risk_se, risk_cli$true_risk_se, tolerance = 1e-12)
+  }
 })
