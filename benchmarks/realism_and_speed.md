@@ -102,3 +102,27 @@ Measured in isolated fresh child processes per stage (with site-profile and orac
 
 - `Clinical Rows Generated` sums the 13 streaming clinical event/person/era counters (excluding vocabulary, dimension, and oracle tables).
 - Streaming Parquet Peak RSS plateaus at **`1.06 GB`** at `N = 1,000,000` (`171.2 M` clinical rows), bounded by Rayon chunk working sets and Arrow writer buffers rather than growing proportionally with `N` (`100×` more patients increases Parquet Peak RSS by only `2.3×` from startup/Arrow baseline to full 24-thread chunk saturation).
+
+---
+
+## 4. 1,000,000-Patient Multi-Site Tier-1 Athena OHDSI Audit (`dgp_version=2 → 3`)
+
+Executed via `benchmarks/replications/legend_audit/` across a **4-site × 250,000 = 1,000,000-patient federated network** (`eu_gp`, `us_commercial_claims`, `us_medicare_claims`, `hospital_ehr`) using full **Tier-1 Athena** leaf scattering and real OHDSI R packages (`CohortMethod`, `EmpiricalCalibration`, `PatientLevelPrediction`, `Cyclops`, `FeatureExtraction`):
+
+| Realism Dimension | Metric (1M Tier-1 Athena) | `dgp_version=2` | `dgp_version=3` (default) |
+| --- | --- | ---: | ---: |
+| **Throughput & Footprint** | 1M generation time / Zstd Parquet | `32.42 s` (`30,845 pts/s`) / `5.34 GB` | **`36.47 s`** (`27,421 pts/s`) / **`6.02 GB`** |
+| **Feature Spectral Geometry** | Top-300 `effective_rank_ratio` | `0.968 – 0.972` | **`0.760 – 0.781`** |
+| **Feature Correlation** | `frac(\|r\| > 0.20)` / top-10 eig % | `0.0000` / `5.2%` | **`0.0072–0.0085`** / **`12.4–12.9%`** |
+| **Clinical Breadth** | Distinct LOINCs / Procedures (all sites) | `10` / `~4` | **`40`** / **`23`** |
+| **Claims Vitals Realism** | BMI/BP capture (Commercial / Medicare) | `~100%` / `~100%` | **`1.7%`** / **`1.2%`** *(GP `93.7%`, EHR `90.1%`)* |
+| **Demographics & GDPR** | Commercial `p90` age (`80+`) / EU GP race | `76` (present) / `100%` | **`64` (`0` aged 80+)** / **`0.0%` race** |
+| **ER & IP Fidelity** | ER visits/py / T2DM-CHF IP-ER Sens & PPV | `0.005–0.011` / Sens `0.000` | **`0.27–0.89`** / **Sens `0.25–0.41`, PPV `0.94–0.98`** |
+| **Agniel (2018) EHR MNAR** | EHR `lab_presence_only` AUROC lift (CHF / AMI) | `-0.0024` / `+0.0010` | **`+0.0055`** / **`+0.0026`** *(Claims near `0`)* |
+| **GI Bleed PPV & PLP** | 1-code PPV / EHR PLP AUROC & E/O (LR / Cox) | `0.15–0.37` / `0.546` (`2.89`) | **`0.64–0.83`** / **`0.716`** (`0.80` / **`1.13`** Cox) |
+| **Empirical Calibration** | Non-degenerate nulls (`null_sd > 0.01`) / NC Type-I | `7/20` (`med 0.000`) / `7.6%` | **`15/20`** (`med 0.071`) / **`3.2%`** |
+| **Multi-Site Causal Recovery** | `OA Celecoxib vs NSAID` cal CI coverage (true `0.705`) | `0/4` sites (`HR 0.902`) | **`4/4` sites** (`HR 0.839`) |
+| **Multi-Site Causal Recovery** | `AFib DOAC vs Warfarin` (true `0.905`) / `T2DM SGLT2i vs SU` (`1.000`) | `0.938` / `0.981` | **`0.911`** / **`1.021`** |
+| **Exact Analytical Oracle** | PLP site × outcome cells with exact Oracle | `12 / 32` | **`32 / 32`** *(all 8 endpoints)* |
+
+- Following this 1M audit, `htn_class_probs_v3` latent weights were calibrated so observable HTN confounding (`PS AUC ≈ 0.74`) yields realistic `ACEi vs CCB` matched/IPTW RR (`1.10–1.15`, verified on `N = 40,000` incident HTN new-users) prior to setting `DEFAULT_DGP_VERSION = 3`.

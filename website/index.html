@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>omopsim — Deterministic Synthetic OMOP CDM Generator with Analytical Oracle</title>
+  <meta name="description" content="Fast, deterministic, zero-PHI synthetic observational health data generator native to OMOP CDM v5.4 & v5.5 in Rust, Python, and zero-Python R (omopsimR)." />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.svg" alt="omopsim logo" />
+        <span>omopsim</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="index.html" class="active">Overview</a>
+        <a href="docs.html">Documentation</a>
+        <a href="benchmarks.html">1M Benchmarks</a>
+        <a href="docs.html#r-omopsimr">R (omopsimR)</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="gh-pill" href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle theme"></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span>OMOP CDM v5.4 &amp; v5.5 · Rust + Python + R · Apache-2.0</span>
+          </div>
+          <h1>Synthetic OMOP CDM at Million-Patient Scale — with <em>Exact Ground Truth</em></h1>
+          <p class="hero-lead">
+            <code>omopsim</code> generates fast, deterministic, zero-PHI synthetic observational health databases via a strictly forward-in-time two-layer DGP—separating latent clinical biology from healthcare-system observation lenses (<code>gp</code>, <code>claims</code>, <code>ehr</code>, <code>linked</code>), backed by an isolated Rao-Blackwellized analytical Oracle.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="docs.html">Get Started</a>
+            <a class="btn btn-secondary" href="benchmarks.html">Explore 1M Benchmarks</a>
+            <a class="btn btn-secondary" href="https://github.com/egillax/omopsim/releases" target="_blank" rel="noopener">Releases</a>
+          </div>
+          <div class="hero-note">
+            <span>&#10003; Built for OHDSI HADES &amp; DARWIN EU</span>
+            <span>&#10003; Zero PHI / Zero DUA</span>
+            <span>&#10003; Offline 80 KB Vocab.core() + Tier-1 Athena</span>
+          </div>
+        </div>
+
+        <div class="code-window" data-tab-group>
+          <div class="code-header">
+            <div class="code-tabs" role="tablist">
+              <button class="code-tab active" type="button" data-tab="python">Python</button>
+              <button class="code-tab" type="button" data-tab="r">R (omopsimR)</button>
+              <button class="code-tab" type="button" data-tab="cli">CLI</button>
+            </div>
+            <button class="copy-btn" type="button" data-copy-target="active-pane">Copy</button>
+          </div>
+
+          <pre class="code-pane active" data-pane="python"><code><span class="tok-kw">import</span> omopsim <span class="tok-kw">as</span> osim
+
+sim = osim.<span class="tok-fn">Simulation</span>(
+    population=osim.<span class="tok-fn">Population</span>(n=<span class="tok-num">20_000</span>, calendar=(<span class="tok-str">"2016-01-01"</span>, <span class="tok-str">"2024-12-31"</span>)),
+    clinical=osim.ClinicalModel.<span class="tok-fn">general_population</span>(),
+    site=osim.SiteProfile.<span class="tok-fn">preset</span>(<span class="tok-str">"ehr"</span>),   <span class="tok-cm"># "gp" | "claims" | "ehr" | "linked"</span>
+    vocab=osim.Vocab.<span class="tok-fn">core</span>(),               <span class="tok-cm"># or Vocab.athena("./athena_pq")</span>
+    cdm_version=<span class="tok-str">"5.5"</span>,
+    seed=<span class="tok-num">42</span>,
+)
+
+<span class="tok-kw">with</span> sim.<span class="tok-fn">generate</span>(<span class="tok-str">"./out_ehr"</span>, oracle=<span class="tok-kw">True</span>) <span class="tok-kw">as</span> run:
+    con = run.<span class="tok-fn">to_duckdb</span>(<span class="tok-str">"./out_ehr.duckdb"</span>)
+    risks = run.oracle.<span class="tok-fn">predict_risk</span>(cohort, outcome=<span class="tok-str">"gi_bleed"</span>, horizon_days=<span class="tok-num">730</span>)
+    cf = run.oracle.<span class="tok-fn">counterfactuals</span>(
+        cohort, outcome=<span class="tok-str">"gi_bleed"</span>,
+        treat_1=<span class="tok-str">"celecoxib"</span>, treat_0=<span class="tok-str">"non_selective_nsaid"</span>, horizon_days=<span class="tok-num">365</span>,
+    )</code></pre>
+
+          <pre class="code-pane" data-pane="r"><code><span class="tok-cm"># Zero Python, zero Rust compiler — precompiled binary auto-installer</span>
+remotes::<span class="tok-fn">install_github</span>(<span class="tok-str">"egillax/omopsim"</span>, subdir = <span class="tok-str">"r/omopsimR"</span>)
+omopsimR::<span class="tok-fn">omopsimInstallCli</span>()
+
+<span class="tok-kw">library</span>(omopsimR)
+ds &lt;- <span class="tok-fn">omopsimGenerate</span>(
+  outDir = <span class="tok-str">"./out_gp"</span>, n = <span class="tok-num">20000L</span>, site = <span class="tok-str">"gp"</span>,
+  cdmVersion = <span class="tok-str">"5.4"</span>, seed = <span class="tok-num">42L</span>, format = <span class="tok-str">"duckdb"</span>
+)
+
+<span class="tok-cm"># Plug straight into DARWIN EU or OHDSI HADES</span>
+cdm  &lt;- <span class="tok-fn">omopsimCdm</span>(ds)                  <span class="tok-cm"># CDMConnector</span>
+conn &lt;- <span class="tok-fn">omopsimConnectionDetails</span>(ds)    <span class="tok-cm"># DatabaseConnector / PLP / CM</span>
+net  &lt;- <span class="tok-fn">omopsimNetwork</span>(<span class="tok-str">"./net"</span>, nPerSite = <span class="tok-num">10000L</span>, seed = <span class="tok-num">2026L</span>)</code></pre>
+
+          <pre class="code-pane" data-pane="cli"><code><span class="tok-cm"># Generate 100k GP patients to Parquet + DuckDB and run structural checks</span>
+omopsim generate \
+  --profile gp --n <span class="tok-num">100000</span> --cdm-version <span class="tok-num">5.5</span> --seed <span class="tok-num">42</span> \
+  --out ./gp_100k --duckdb ./gp_100k.duckdb
+
+omopsim validate ./gp_100k
+
+<span class="tok-cm"># Optional Tier-1 full Athena compilation (leaf scattering + WHO ATC)</span>
+omopsim vocab compile /path/to/athena.zip --out ./athena_parquet</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Stat Strip -->
+    <section class="stat-strip" aria-label="Key metrics">
+      <div class="container stat-grid">
+        <div class="stat-cell">
+          <div class="stat-value">36.5 s</div>
+          <div class="stat-label">1,000,000 patients on full Tier-1 Athena (27,421 pts/s)</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-value">100.0%</div>
+          <div class="stat-label">10,376 / 10,376 OHDSI DQD 2.9.1 checks (CDM v5.4 &amp; v5.5)</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-value">1.06 GB</div>
+          <div class="stat-label">Bounded streaming Parquet Peak RSS at 1M patients (171M rows)</div>
+        </div>
+        <div class="stat-cell">
+          <div class="stat-value">8 Endpoints</div>
+          <div class="stat-label">Exact Rao-Blackwellized Oracle CIF, HR &amp; counterfactuals</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Two-Layer Architecture & Interactive Lens Explorer -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Two-Layer Causal Architecture</div>
+          <h2>Same latent patients. Four realistic healthcare lenses.</h2>
+          <p>
+            By separating <strong>Layer 1 latent biology (&Beta;)</strong> from <strong>Layer 2 site observation filters (O<sub>s</sub>)</strong> using independent per-person RNG streams, changing <code>SiteProfile</code> projects the <em>exact same biological timelines</em> into GP, US Claims, Hospital EHR, or Linked Registry databases.
+          </p>
+        </div>
+
+        <div class="lens-shell">
+          <div class="card">
+            <h3 style="margin-bottom: 14px;">D<sub>OMOP</sub><sup>(s)</sup> = O<sub>s</sub> ( B(&Theta;<sub>bio</sub>, P<sub>s</sub>) )</h3>
+            <svg class="arch-diagram" viewBox="0 0 540 325" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two-layer omopsim architecture diagram">
+              <!-- Layer 1 Box -->
+              <rect x="12" y="12" width="516" height="106" rx="14" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="1.8"/>
+              <text x="28" y="36" fill="var(--accent-strong)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700">LAYER 1 · LATENT CLINICAL BIOLOGY (RNG_bio)</text>
+              <text x="28" y="58" fill="var(--ink)" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Continuous-Time Multimorbidity, Prescribing &amp; Biomarkers (dgp_version=3)</text>
+              <text x="28" y="79" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">5-factor copula · 4D orthogonal U_unobs · 10 feature clusters · 65 RxNorm drugs</text>
+              <text x="28" y="99" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">Piecewise competing risks + Hawkes cascades · Site-invariant OU labs (40 LOINCs) · 25 NCs</text>
+
+              <!-- Arrows -->
+              <path d="M165 118 V156" stroke="var(--accent)" stroke-width="2" marker-end="url(#arrowTeal)"/>
+              <path d="M395 118 V156" stroke="var(--amber)" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowAmber)"/>
+
+              <!-- Layer 2 Box -->
+              <rect x="12" y="160" width="298" height="152" rx="14" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1.5"/>
+              <text x="28" y="184" fill="var(--accent-strong)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">LAYER 2 · SITE LENS (RNG_site)</text>
+              <text x="28" y="206" fill="var(--ink)" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Pure OMOP CDM v5.4 / v5.5 (cdm.*)</text>
+              <text x="28" y="228" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Enrollment spells, churn &amp; LTFU floor</text>
+              <text x="28" y="247" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Claims vitals sparsity, GDPR race, age cliffs</text>
+              <text x="28" y="266" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Agniel (2018) EHR acute workup lab MNAR</text>
+              <text x="28" y="285" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Inline 30d eras + Tier-0 / Tier-1 Athena</text>
+              <text x="28" y="302" fill="var(--ink-faint)" font-family="JetBrains Mono, monospace" font-size="10">Parquet · DuckDB · SQLite · PostgreSQL</text>
+
+              <!-- Oracle Box -->
+              <rect x="326" y="160" width="202" height="152" rx="14" fill="var(--surface)" stroke="var(--amber)" stroke-width="1.6"/>
+              <text x="342" y="184" fill="var(--amber)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">ISOLATED ORACLE (oracle.*)</text>
+              <text x="342" y="206" fill="var(--ink)" font-family="Plus Jakarta Sans, sans-serif" font-size="13" font-weight="600">Zero CDM Leakage</text>
+              <text x="342" y="228" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Shared Rust hazard kernels</text>
+              <text x="342" y="247" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; Strict &le; t0 forward conditioning</text>
+              <text x="342" y="266" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; predict_risk() + true_risk_se</text>
+              <text x="342" y="285" fill="var(--ink-muted)" font-family="Plus Jakarta Sans, sans-serif" font-size="11.5">&#8226; counterfactuals() &amp; true_hr()</text>
+              <text x="342" y="302" fill="var(--ink-faint)" font-family="JetBrains Mono, monospace" font-size="10">8 endpoints + death + 25 NCs</text>
+
+              <defs>
+                <marker id="arrowTeal" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+                </marker>
+                <marker id="arrowAmber" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--amber)"/>
+                </marker>
+              </defs>
+            </svg>
+          </div>
+
+          <div class="card">
+            <div class="lens-pills" role="tablist" aria-label="Site profile modality switcher">
+              <button class="lens-pill active" type="button" data-lens="gp">gp</button>
+              <button class="lens-pill" type="button" data-lens="claims">claims</button>
+              <button class="lens-pill" type="button" data-lens="ehr">ehr</button>
+              <button class="lens-pill" type="button" data-lens="linked">linked</button>
+            </div>
+            <h3 id="lens-title">EU Primary Care (gp)</h3>
+            <p id="lens-summary" class="lens-summary"></p>
+            <div id="lens-bars" class="metric-bars"></div>
+            <div id="lens-tags" class="lens-tags"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Capabilities Bento -->
+    <section class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Core Capabilities</div>
+          <h2>Engineered for real OHDSI &amp; clinical-ML methods research</h2>
+          <p>Everything needed to stress-test causal estimators, prediction pipelines, phenotype definitions, and federated networks without touching real patient records.</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="card bento-card">
+            <div class="bento-icon">01</div>
+            <h3>Unified General-Population CDM</h3>
+            <p>One coherent population holds 65 RxNorm drugs, 40 LOINC labs, 23 procedures, 100 structured background diseases, and 25 exact-null negative controls—queryable by any Circe / PhenotypeLibrary cohort definition.</p>
+          </article>
+          <article class="card bento-card">
+            <div class="bento-icon amber">02</div>
+            <h3>Rao-Blackwellized Oracle</h3>
+            <p>Evaluates exact forward-conditioned competing-risk cumulative incidence (<code>true_risk_se</code>), structural HRs, and individual counterfactuals from the exact same Rust hazard kernels used during generation.</p>
+          </article>
+          <article class="card bento-card">
+            <div class="bento-icon indigo">03</div>
+            <h3>Federated Multi-Site Networks</h3>
+            <p><code>NetworkSimulation</code> (Python) and <code>omopsimNetwork()</code> (R) generate multi-database studies with coupled or independent cohorts, site-level random effects, and cross-site transportability matrices.</p>
+          </article>
+          <article class="card bento-card">
+            <div class="bento-icon">04</div>
+            <h3>Zero-Python R Bridge (omopsimR)</h3>
+            <p>Native R package driving precompiled Rust <code>omopsim-cli</code> binaries via <code>omopsimInstallCli()</code>. Connects directly to <code>CDMConnector</code> (DARWIN EU) and <code>DatabaseConnector</code> (HADES).</p>
+          </article>
+          <article class="card bento-card">
+            <div class="bento-icon amber">05</div>
+            <h3>Clean-Room 2-Tier Vocabulary</h3>
+            <p>Bundled 80 KB offline <code>Vocab.core()</code> (513 verified Athena non-custom concepts; zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution) plus <code>Vocab.athena()</code> for full Athena leaf scattering.</p>
+          </article>
+          <article class="card bento-card">
+            <div class="bento-icon indigo">06</div>
+            <h3>Bit-Exact Rust Parallelism</h3>
+            <p>Thread-invariant across 1–64 cores, exact prefix stability (10k is an exact prefix of 1M on every table &amp; sequential int32-safe ID), streaming directly to Zstd Parquet, DuckDB, SQLite, or PostgreSQL.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1M v2 -> v3 Highlights -->
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">1,000,000-Patient OHDSI Validation</div>
+          <h2>Audited end-to-end on full Tier-1 Athena</h2>
+          <p>
+            Every <code>dgp_version=3</code> improvement was stress-tested across a <strong>4-site &times; 250,000 = 1,000,000-patient</strong> federated network running real OHDSI <code>CohortMethod</code>, <code>EmpiricalCalibration</code>, <code>PatientLevelPrediction</code>, and <code>FeatureExtraction</code>.
+          </p>
+        </div>
+
+        <div class="compare-grid">
+          <div class="card compare-card">
+            <span class="compare-delta">EHR PLP Discrimination</span>
+            <h3>GI Bleed PLP AUROC</h3>
+            <div class="compare-numbers">
+              <span class="compare-old">0.546</span>
+              <span class="compare-arrow">&rarr;</span>
+              <span class="compare-new">0.716</span>
+            </div>
+            <p>EHR GI bleed 1-code PPV climbed from 0.21 to 0.82 (IP/ER def3: 0.93&ndash;0.97); Cox E/O calibration tightened from 4.39 to <strong>1.13</strong>.</p>
+          </div>
+
+          <div class="card compare-card">
+            <span class="compare-delta">Causal Calibration</span>
+            <h3>OA Celecoxib vs NSAID CI Coverage</h3>
+            <div class="compare-numbers">
+              <span class="compare-old">0 / 4 sites</span>
+              <span class="compare-arrow">&rarr;</span>
+              <span class="compare-new">4 / 4 sites</span>
+            </div>
+            <p>Calibrated 1:1 PS-matched pooled HR moved to <strong>0.839</strong> (true 0.705); non-degenerate empirical nulls rose from 7/20 to <strong>15/20</strong> (NC Type-I error 3.2%).</p>
+          </div>
+
+          <div class="card compare-card">
+            <span class="compare-delta">Feature Geometry</span>
+            <h3>Top-300 Effective Rank Ratio</h3>
+            <div class="compare-numbers">
+              <span class="compare-old">0.970</span>
+              <span class="compare-arrow">&rarr;</span>
+              <span class="compare-new">0.768</span>
+            </div>
+            <p>10-cluster latent geometry replaces white-noise feature matrices with correlated comorbidities (top-10 eigenshare 5.2% &rarr; <strong>12.4&ndash;12.9%</strong>).</p>
+          </div>
+        </div>
+
+        <div style="margin-top: 28px;">
+          <a class="btn btn-secondary" href="benchmarks.html">View Complete 1M Scorecard &amp; Scaling Tables &rarr;</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- OHDSI Ecosystem Strip -->
+    <section class="section section-alt">
+      <div class="container">
+        <div class="section-head" style="margin-bottom: 24px;">
+          <div class="section-kicker">Ecosystem Verified</div>
+          <h2>Drop-in compatibility with OHDSI HADES, DARWIN EU &amp; Python</h2>
+        </div>
+        <div class="eco-pills">
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> DataQualityDashboard 2.9.1</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> Achilles 1.7.2</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> PatientLevelPrediction</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> CohortMethod</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> EmpiricalCalibration</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> SelfControlledCaseSeries</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> CDMConnector</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> DrugUtilisation</span>
+          <span class="eco-pill"><span class="eco-check">&#10003;</span> prognos</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div>
+        <a class="brand" href="index.html">
+          <img src="assets/logo.svg" alt="omopsim logo" />
+          <span>omopsim</span>
+        </a>
+        <p class="footer-meta">
+          <strong>Disclaimer:</strong> <code>omopsim</code> generates purely synthetic data for methods benchmarking, software verification, and educational use&mdash;never clinical evidence.
+        </p>
+        <p class="footer-meta">
+          Licensed under <a href="https://github.com/egillax/omopsim/blob/main/LICENSE" target="_blank" rel="noopener">Apache-2.0</a> · Built by Egill Fridgeirsson · <a href="docs.html">Docs</a> · <a href="benchmarks.html">Benchmarks</a> · <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
+        </p>
+      </div>
+      <div>
+        <div class="doc-code" style="margin: 0;">
+          <button class="copy-btn" type="button" data-copy-target="#bibtex-block">Copy BibTeX</button>
+          <pre id="bibtex-block"><code>@software{fridgeirsson2026omopsim,
+  author  = {Fridgeirsson, Egill},
+  title   = {omopsim: Deterministic Multi-Modality Synthetic OMOP CDM Generator with Analytical Oracle},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/egillax/omopsim}
+}</code></pre>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

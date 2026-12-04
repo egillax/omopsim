@@ -6,10 +6,12 @@ on:
     paths-ignore:
       - "**.md"
       - "design/**"
+      - "website/**"
   pull_request:
     paths-ignore:
       - "**.md"
       - "design/**"
+      - "website/**"
 
 permissions:
   contents: read
@@ -191,5 +193,5 @@ jobs:
         env:
           OMOPSIM_CLI: ${{ github.workspace }}/dist/omopsim-cli
         run: |
-          R CMD INSTALL --no-multiarch r/omopsimR
+          R CMD INSTALL --install-tests --no-multiarch r/omopsimR
           Rscript -e 'testthat::test_package("omopsimR", stop_on_failure = TRUE)'

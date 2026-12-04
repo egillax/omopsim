@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation — omopsim</title>
+  <meta name="description" content="Complete Python, R (omopsimR), CLI, two-layer DGP v3 specification, and 2-tier clean-room vocabulary documentation for omopsim." />
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="index.html">
+        <img src="assets/logo.svg" alt="omopsim logo" />
+        <span>omopsim</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="index.html">Overview</a>
+        <a href="docs.html" class="active">Documentation</a>
+        <a href="benchmarks.html">1M Benchmarks</a>
+        <a href="docs.html#r-omopsimr">R (omopsimR)</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="gh-pill" href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle theme"></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container docs-layout">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <input id="docs-search" class="docs-search" type="search" placeholder="Filter docs (e.g. oracle, athena, R)..." aria-label="Filter documentation" />
+      <nav class="docs-nav">
+        <div class="docs-nav-group">Getting Started</div>
+        <a href="#installation">Installation</a>
+        <a href="#python-api">Python API &amp; Oracle</a>
+        <a href="#multi-site">Multi-Site Networks</a>
+        <div class="docs-nav-group">R &amp; CLI</div>
+        <a href="#r-omopsimr">R Package (omopsimR)</a>
+        <a href="#cli-reference">CLI Reference</a>
+        <div class="docs-nav-group">Technical Design</div>
+        <a href="#dgp-v3">Two-Layer DGP v3</a>
+        <a href="#vocab">2-Tier Vocabulary &amp; Licensing</a>
+      </nav>
+    </aside>
+
+    <div class="docs-content">
+      <section id="installation" class="doc-section">
+        <h2>Installation</h2>
+        <p><code>omopsim</code> ships as precompiled Rust-backed Python wheels (<code>abi3-py311</code>), a zero-Python R package (<code>omopsimR</code>) backed by precompiled standalone <code>omopsim-cli</code> release binaries, and a source Cargo workspace.</p>
+
+        <h3>Python (3.11&ndash;3.14)</h3>
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-inst-py">Copy</button>
+          <pre id="code-inst-py"><code># Core package (Parquet + DuckDB + bundled 80 KB Vocab.core())
+pip install omopsim
+
+# Optional extras: PostgreSQL ADBC bulk loader &amp; Circe cohort support
+pip install "omopsim[postgresql,cohorts]"
+
+# Or from source with uv + Rust
+git clone https://github.com/egillax/omopsim.git &amp;&amp; cd omopsim
+uv sync</code></pre>
+        </div>
+
+        <h3>R (<code>omopsimR</code> — Zero Python, Zero Rust Needed)</h3>
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-inst-r">Copy</button>
+          <pre id="code-inst-r"><code># Install R wrapper from GitHub
+remotes::install_github("egillax/omopsim", subdir = "r/omopsimR")
+
+# Download SHA-256-verified precompiled omopsim-cli for Linux / macOS / Windows
+omopsimR::omopsimInstallCli()
+
+# Verify binary &amp; bundled Tier-0 vocabulary
+omopsimR::omopsimInfo()</code></pre>
+        </div>
+        <div class="callout">
+          <strong>Offline / Air-Gapped Environments:</strong> Both Python's <code>Vocab.core()</code> and <code>omopsim-cli</code> embed the clean-room 80 KB Tier-0 vocabulary directly. On restricted networks, point <code>omopsimInstallCli(baseUrl = "...")</code> to an internal mirror or set <code>OMOPSIM_CLI=/path/to/omopsim-cli</code>.
+        </div>
+      </section>
+
+      <section id="python-api" class="doc-section">
+        <h2>Python API &amp; Ground-Truth Oracle</h2>
+        <p>Every simulation is specified declaratively via four immutable building blocks: <code>Population</code>, <code>ClinicalModel</code>, <code>SiteProfile</code>, and <code>Vocab</code>. Default <code>dgp_version=3</code>.</p>
+
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-py-api">Copy</button>
+          <pre id="code-py-api"><code>import omopsim as osim
+
+sim = osim.Simulation(
+    population=osim.Population(n=50_000, calendar=("2016-01-01", "2024-12-31")),
+    clinical=osim.ClinicalModel.general_population(
+        unmeasured_confounding=0.5,          # dial 0.0 for clean unconfounded baselines
+    ),
+    site=osim.SiteProfile.preset("claims"),  # "gp" | "claims" | "ehr" | "linked"
+    vocab=osim.Vocab.core(),                 # or osim.Vocab.athena("./athena_pq")
+    cdm_version="5.5",                       # "5.4" (default) or "5.5"
+    seed=2026,
+)
+
+with sim.generate("./out_claims", oracle=True) as run:
+    # Zero-copy DuckDB or bulk PostgreSQL materialization
+    con = run.to_duckdb("./out_claims.duckdb")
+    con.close()
+
+    # Exact forward-conditioned competing-risk cumulative incidence (strictly &lt;= t0)
+    cohort = {"person_id": [1, 2, 3], "cohort_start_date": ["2019-01-01"] * 3}
+    risks = run.oracle.predict_risk(
+        cohort,
+        outcome="chf",            # ami | stroke | gi_bleed | chf | ckd | dementia | nausea | sepsis | death
+        horizon_days=1095,
+        n_trajectories=128,
+    )
+    # Exact structural HR &amp; individual counterfactuals
+    hr = run.oracle.true_hr("celecoxib", "non_selective_nsaid", outcome="gi_bleed")
+    cf = run.oracle.counterfactuals(
+        cohort, outcome="gi_bleed",
+        treat_1="celecoxib", treat_0="non_selective_nsaid", horizon_days=365,
+    )</code></pre>
+        </div>
+
+        <h3>Site Perturbations &amp; ETL-Quirk Toggles</h3>
+        <p>Every <code>SiteProfile</code> supports fluent builders for domain-shift and pipeline-robustness testing: <code>with_observation_weights(...)</code>, <code>drop_unit_concept_id</code>, <code>drop_reference_ranges</code>, <code>drop_death_table</code>, <code>truncate_lookback_days</code>, and <code>day0_outcome_leakage_prob</code>.</p>
+      </section>
+
+      <section id="multi-site" class="doc-section">
+        <h2>Multi-Site Federated Networks</h2>
+        <p>Simulate multi-database OHDSI / DARWIN EU networks with either <code>mode="independent"</code> (distinct site populations with random effects and non-overlapping person ID ranges) or <code>mode="coupled"</code> (the exact same latent patients observed through multiple healthcare systems).</p>
+
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-net">Copy</button>
+          <pre id="code-net"><code>import omopsim as osim
+
+net = osim.NetworkSimulation(
+    sites={
+        "eu_gp": osim.SiteProfile.preset("gp"),
+        "us_claims": osim.SiteProfile.preset("claims"),
+        "hospital_ehr": osim.SiteProfile.preset("ehr"),
+        "nordic_linked": osim.SiteProfile.preset("linked"),
+    },
+    n_per_site=25_000,
+    mode="independent",       # or "coupled" for matched cross-modality patients
+    random_effects=True,      # realistic cross-site baseline &amp; prescribing heterogeneity
+    seed=2026,
+)
+
+result = net.generate("./federated_study", oracle=True)
+# Access per-site runs + NetworkOracle true incidence &amp; pooled truth
+for name, site_run in result.sites.items():
+    print(name, site_run.cdm_dir)</code></pre>
+        </div>
+      </section>
+
+      <section id="r-omopsimr" class="doc-section">
+        <h2>R Package (<code>omopsimR</code>)</h2>
+        <p><code>omopsimR</code> is a thin, zero-Python R interface to the native Rust <code>omopsim-cli</code> executable, loading generated Parquet files directly into DuckDB or SQLite via native <code>DBI</code>.</p>
+
+        <div class="table-wrap" style="margin-bottom: 18px;">
+          <table>
+            <thead>
+              <tr><th>Exported Function</th><th>Purpose</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>omopsimInstallCli()</code></td><td>Download SHA-256-verified precompiled <code>omopsim-cli</code> into the R user cache</td></tr>
+              <tr><td><code>omopsimGenerate()</code></td><td>Generate single-site OMOP CDM v5.4/v5.5 in DuckDB, SQLite, or Parquet</td></tr>
+              <tr><td><code>omopsimNetwork()</code></td><td>Generate multi-site federated network (independent or coupled)</td></tr>
+              <tr><td><code>omopsimCdm()</code></td><td>Return a ready-to-use DARWIN EU <code>CDMConnector::cdmFromCon()</code> object</td></tr>
+              <tr><td><code>omopsimConnectionDetails()</code></td><td>Return an OHDSI HADES <code>DatabaseConnector</code> connection object</td></tr>
+              <tr><td><code>omopsimEvaluateOracleRisk()</code></td><td>Invoke the exact Rust Rao-Blackwellized Oracle directly from R</td></tr>
+              <tr><td><code>omopsimOracleTables()</code></td><td>Read isolated <code>oracle_person</code> / <code>oracle_disease_onset</code> tables</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-r-full">Copy</button>
+          <pre id="code-r-full"><code>library(omopsimR)
+
+ds &lt;- omopsimGenerate(
+  outDir = tempfile("omop_"),
+  n = 10000L,
+  site = "ehr",
+  cdmVersion = "5.4",
+  seed = 42L,
+  format = "duckdb"
+)
+
+# Exact forward-conditioned Oracle risk for an R data.frame cohort
+cohort &lt;- data.frame(
+  person_id = c(1L, 2L, 3L),
+  cohort_start_date = as.Date(c("2019-01-01", "2019-01-01", "2019-01-01"))
+)
+oracle_risk &lt;- omopsimEvaluateOracleRisk(
+  ds, cohort = cohort, outcome = "ami", horizonDays = 730L
+)</code></pre>
+        </div>
+      </section>
+
+      <section id="cli-reference" class="doc-section">
+        <h2>CLI Reference</h2>
+        <p>Install via Python (<code>omopsim</code>) or run the standalone Rust binary (<code>omopsim-cli</code>) directly in CI containers and HPC pipelines.</p>
+        <div class="doc-code">
+          <button class="copy-btn" type="button" data-copy-target="#code-cli">Copy</button>
+          <pre id="code-cli"><code># Generate &amp; materialize DuckDB
+omopsim generate --profile linked --n 100000 --cdm-version 5.5 --seed 1 \
+  --out ./linked_100k --duckdb ./linked_100k.duckdb
+
+# Structural OMOP CDM integrity check (keys, eras, dates, vocab closure)
+omopsim validate ./linked_100k
+
+# Compile full Athena bundle (.zip or CSV directory) to Zstd Parquet + leaf index
+omopsim vocab compile /path/to/athena_download.zip --out ~/.cache/omopsim/athena
+
+# Standalone zero-Python binary metadata
+omopsim-cli info</code></pre>
+        </div>
+      </section>
+
+      <section id="dgp-v3" class="doc-section">
+        <h2>Two-Layer DGP Specification (<code>dgp_version=3</code>)</h2>
+        <p><code>dgp_version=3</code> (the default across Rust, Python, and R) resolves every major synthetic-EHR pitfall surfaced in our 1M-patient OHDSI realism audit:</p>
+        <ul>
+          <li><strong>Correlated Latent Biology &amp; Feature Geometry:</strong> 5-factor Gaussian copula (cardiometabolic, renal-vascular, neuro-psychiatric, respiratory-inflammatory, GI/oncologic/frailty), <strong>4-dimensional orthogonal unmeasured confounding</strong> (<code>u_unobs_4</code>), and 10 latent feature clusters yielding realistic low-rank spectral geometry (<code>effective_rank_ratio ≈ 0.76&ndash;0.78</code>).</li>
+          <li><strong>Clinical Breadth:</strong> 65 verified RxNorm ingredients (including 4-class HTN and 4-class T2DM guideline prescribing), 40 LOINC lab/vital panels with exact continuous-time Ornstein-Uhlenbeck (OU) trajectories and causal drug effects, 23 procedures, 100 structured ICD-10-CM background diseases, and 25 disjoint exact-null negative controls.</li>
+          <li><strong>Realistic Site Observation Lenses:</strong> Claims vitals capture at <code>1.2&ndash;1.7%</code> (vs <code>90&ndash;94%</code> GP/EHR), US commercial 18&ndash;64 age cliff (<code>p90 = 64</code>, zero 80+), EU GP GDPR race suppression (<code>0%</code>), realistic ER visit rates (<code>0.27&ndash;0.89/py</code>), secondary IP diagnoses, calibrated GI bleed 1-code PPV (<code>0.64&ndash;0.83</code>), orthogonal LTFU floor, and prospective Agniel (2018) acute EHR lab-workup ordering.</li>
+          <li><strong>Bit-Exact Determinism:</strong> Per-person <code>SplitMix64 &rarr; PCG64</code> streams guarantee identical output across 1&ndash;64 threads and exact prefix stability (<code>N=10k</code> is a bit-for-bit prefix of <code>N=1M</code>).</li>
+        </ul>
+        <p>Read the complete mathematical derivation in <a href="https://github.com/egillax/omopsim/blob/main/design/dgp_spec.md" target="_blank" rel="noopener"><code>design/dgp_spec.md</code></a> and <a href="https://github.com/egillax/omopsim/blob/main/design/architecture.md" target="_blank" rel="noopener"><code>design/architecture.md</code></a>.</p>
+      </section>
+
+      <section id="vocab" class="doc-section">
+        <h2>2-Tier Clean-Room Vocabulary &amp; Licensing</h2>
+        <p>Generated databases always emit real standard OMOP <code>concept_id</code> integers (<code>standard_concept = 'S'</code>) without redistributing copyrighted SNOMED CT, WHO ATC, CPT-4, or MedDRA source files:</p>
+        <ul>
+          <li><strong>Tier-0 <code>Vocab.core()</code> (Default, ~80 KB bundled):</strong> 1,723 concepts (513 verified Athena non-custom concepts across OHDSI Apache-2.0 structural tables, NLM public-domain RxNorm + <code>drug_strength</code>, Regenstrief LOINC &amp; UCUM, US public-domain ICD-10-CM/9-CM, plus clean-room anchor SNOMED rows and 1,210 <code>omopsim_bg</code> concepts). Automated licensing gate verified in CI.</li>
+          <li><strong>Tier-1 <code>Vocab.athena(path)</code> (Bring Your Own Athena):</strong> Compiles your own Athena download into Zstd Parquet with granular SNOMED leaf scattering and full WHO ATC drug hierarchy support.</li>
+        </ul>
+        <div class="callout amber">
+          <strong>License &amp; Scope:</strong> <code>omopsim</code> is licensed under Apache-2.0. All generated data are purely synthetic and intended solely for methods benchmarking, pipeline verification, and education&mdash;never clinical evidence.
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p class="footer-meta" style="margin: 0;">
+        <code>omopsim</code> v0.1.0 · Apache-2.0 · <a href="index.html">Overview</a> · <a href="benchmarks.html">1M Benchmarks</a> · <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
+      </p>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

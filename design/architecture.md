@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Positioning
 
-`omopsim` is a standalone Apache-2.0 Python + Rust library and CLI that generates **realistic, multi-modality synthetic observational health data natively in OMOP CDM v5.4 and v5.5** at **100k–10M patient scale in seconds** on CPU, with:
+`omopsim` is a standalone Apache-2.0 **Python + R (`omopsimR`) + Rust CLI** library that generates **realistic, multi-modality synthetic observational health data natively in OMOP CDM v5.4 and v5.5** at **100k–10M patient scale in seconds** on CPU, with:
 
 - **Zero real patient data** (no PHI, no DUA, no GPU training, zero memorization/privacy risk).
 - **One unified general-population database** queried by standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `CohortGenerator`, `prognos`, HADES) rather than one-off per-task toy tables.
@@ -24,13 +24,13 @@
 - **Decision:** Implement the simulation, RNG, inline era builder, forward-conditioned oracle hazard kernels, and Parquet streaming writer in Rust (`rust/`, PyO3 0.30 with `abi3-py311`, `parquet 55`, `rayon`, `maturin`). Keep Python strictly for declarative configuration specs, presets, DuckDB-backed Athena vocabulary compilation (`vocab/_athena.py`), DuckDB/PostgreSQL sinks, validation, CLI, and analytical reference tests.
 - **Rationale:** Reuses the proven `prognos` build/packaging toolchain, hits the 1M-patient `~30–40s` / `<2 GB` streaming RSS target without a rewrite, and guarantees **single-source-of-truth hazard math** between event generation and oracle evaluation.
 
-### ADR-003: Unified General-Population Database + Optional Pathway Overrides
-- **Decision:** Generate a single coherent general-population database (`gp`, `claims`, `ehr`, or `linked`) in which all major chronic/acute clinical pathways coexist inside the same patients via a shared 5-factor multimorbidity copula and Zipf background code cloud. Downstream prediction/causal tasks are selected by standard OHDSI cohort definitions (Circe JSON / SQL). Support optional pathway overrides (prevalence, `true_log_hr`, `confounding_strength`) for small CI fixtures or causal stress tests.
-- **Rationale:** Mirrors real OHDSI databases and avoids the Synthea trap of brittle per-disease toy modules.
+### ADR-003: Unified General-Population Database + Multi-Site Networks
+- **Decision:** Generate a single coherent general-population database (`gp`, `claims`, `ehr`, or `linked`, defaulting to `dgp_version=3`) in which all major chronic/acute clinical pathways (65 RxNorm ingredients, 40 LOINCs, 23 procedures, 100 structured background ICD-10-CM conditions, 25 negative controls) coexist inside the same patients via a shared 5-factor multimorbidity copula, 4D orthogonal unmeasured confounding, and 10-cluster feature geometry. Support multi-site federated studies (`NetworkSimulation` / `omopsimNetwork()`) with shared or independent populations and site-level random effects, plus optional pathway overrides (`true_log_hr`, `confounding_strength`).
+- **Rationale:** Mirrors real OHDSI federated databases and avoids the Synthea trap of brittle per-disease toy modules.
 
 ### ADR-004: Zero-Friction 2-Tier BYOV Vocabulary Architecture
-- **Decision:** Default `Vocab.core()` is bundled inside the wheel (~0.3 MB Parquet) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM), and clean-room `Synthetic ...` labels + Athena-verified minimal grouping DAG for SNOMED condition/visit ancestors (zero WHO ATC, SNOMED CT, CPT-4, or MedDRA redistribution). Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
-- **Rationale:** Zero network/registration friction out of the box, 100% Apache-2.0 clean, and full compatibility with `prognos`, `FeatureExtraction`, `RiskScore`, `Circe`, `DQD`, and `Achilles`.
+- **Decision:** Default `Vocab.core()` is bundled inside the wheel and embedded directly inside `omopsim-cli` (~80 KB Parquet across 12 tables, 513 verified Athena non-custom concepts + 1,210 `omopsim_bg` concepts) using **real standard OHDSI `concept_id`s** (`standard_concept = 'S'`), verbatim open-license vocabularies (OMOP structural, NLM RxNorm Current Prescribable Content + `drug_strength`, Regenstrief LOINC + UCUM, US Public Domain ICD-10-CM/ICD-9-CM), and clean-room `Synthetic ...` labels + Athena-verified minimal grouping DAG for SNOMED condition/visit ancestors (zero WHO ATC, SNOMED CT, CPT-4, or MedDRA redistribution). Power users can optionally compile local Athena CSVs via `omopsim vocab compile athena.zip` (`Vocab.athena()`).
+- **Rationale:** Zero network/registration friction out of the box, 100% Apache-2.0 clean, and full compatibility with `prognos`, `FeatureExtraction`, `RiskScore`, `Circe`, `DQD`, `Achilles`, and `CDMConnector`.
 
 ### ADR-005: Deterministic Parallelism & `int32`-Safe Sequential Primary Keys
 - **Decision:**
@@ -54,12 +54,17 @@
 Enforced continuously via `import-linter` (`pyproject.toml`):
 
 ```text
-Layer 4 (CLI / Top-level):   omopsim._cli
+Layer 5 (CLI):               omopsim._cli
+Layer 4 (Network):           omopsim.network
 Layer 3 (Orchestration):     omopsim.simulation, omopsim.validate
-Layer 2 (Subsystems):        omopsim.oracle, omopsim.io, omopsim.vocab
+Layer 2 (Subsystems):        omopsim.oracle, omopsim.io, omopsim.vocab, omopsim.cohorts
 Layer 1 (Declarative Specs): omopsim.population, omopsim.clinical, omopsim.site
-Layer 0 (Core / Native):     omopsim._spec, omopsim._errors, omopsim._native
+Layer 0 (Core / Native):     omopsim._spec, omopsim._errors, omopsim._rust
 ```
+
+### Zero-Python R Interface (`r/omopsimR/`)
+
+`omopsimR` invokes the standalone native Rust `omopsim-cli` binary (compiled from the exact same crate with `Vocab.core()` embedded and auto-installed via `omopsimInstallCli()` from SHA-256-verified GitHub Releases). It loads Parquet directly into DuckDB or SQLite via native `DBI`/`duckdb`/`RSQLite`, exposing `omopsimCdm()` for DARWIN EU `CDMConnector`, `omopsimConnectionDetails()` for OHDSI HADES `DatabaseConnector`, `omopsimNetwork()` for federated multi-site studies, and `omopsimEvaluateOracleRisk()` for exact Rust Oracle parity without requiring Python or a Rust compiler.
 
 ### Python / Rust Seam
 
