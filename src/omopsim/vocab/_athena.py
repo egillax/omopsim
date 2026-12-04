@@ -191,12 +191,276 @@ _SEX_PREGNANCY_REGEX: str = (
     "'(pregnan|childbirth|obstetric|mother|maternal|puerper|postpartum|antenatal|"
     "perinatal|neonat|fetal|foetal|fetus|placenta|amniot|umbilic|breech|cephalic|"
     "malpresentation|uterus|uterine|ovary|ovarian|cervix|cervicitis|uterine cervix|"
-    "endocervic|vagina|vaginal|vulva|vulvar|endometri|menstrua|menopaus|lactat|"
-    "galactorrhea|breast|fallopian|hymen|salping|oophor|prostat|testis|testic|scrot|"
-    "penis|penile|epididym|spermat|hydrocele|varicocele|balanit|phimosis|erectile|"
+    "endocervic|vagina|vaginal|vulva|vulvar|vulvovag|endometri|menstrua|menopaus|"
+    "dysmenorr|amenorr|menorrhag|metrorrhag|dyspareun|lactat|galactorrhea|breast|"
+    "mastit|mastodyn|fibroadenoma|leiomyoma|fibroid|fallopian|hymen|salping|oophor|"
+    "prostat|testis|testic|scrot|penis|penile|epididym|sperm|azoosperm|oligosperm|"
+    "asperm|seminal|ejaculat|orchit|hydrocele|varicocele|balanit|phimosis|erectile|"
     "cryptorchid|genital|gyneco|female|male|ectopic|miscarriage|abortion|gestational|"
-    "cesarean|congenital|childhood|infant|newborn|(^|[^a-z])labou?r([^a-z]|$)|"
-    "(^|[^a-z])delivery([^a-z]|$))'"
+    "cesarean|preeclamps|eclamps|trimester|gravida|multipara|nullipara|ovulat|"
+    "infertilit|sterilit|congenital|childhood|infant|newborn|juvenile|"
+    "(^|[^a-z])labou?r([^a-z]|$)|(^|[^a-z])delivery([^a-z]|$))'"
+)
+_BG_EXCLUDE_REGEX: str = (
+    "'(transplant|graft|fistula|myotonic|chlamydial|syphilis|gonococc|leprosy|"
+    "anthrax|cholera|plague|ebola|malaria|rabies|tetanus|chromosom|trisomy|"
+    "hereditary|familial|postprocedural|postoperative|postsurgical|after .* surgery|"
+    "complication of|poisoning|assault|homicide|suicide|self-harm|firearm|sequela|"
+    "burn of|corrosion of|frostbite|foreign body|labyrinth)'"
+)
+_BG_FORBIDDEN_ICD10_REGEX: str = (
+    "'^(T86|V|W|X|Y|Z3[3-9]|N4[0-9]|N5[0-3]|N6[0-9]|N7[0-9]|N8[0-9]|N9[0-8]|"
+    "C5[0-9]|C6[0-3]|D0[5-7]|D2[4-9]|D39|D40)'"
+)
+
+# Priority Tier 0: curated common adult outpatient ICD-10-CM diagnoses across all 9
+# background organ clusters so high-prevalence cluster slots (pos 0..3) contain
+# realistic everyday primary-care/outpatient conditions rather than rare low-ID SNOMED terms.
+_BG_TIER0_COMMON_ICD10: tuple[str, ...] = (
+    # L: Dermatology (4 clusters)
+    "L20.9",
+    "L21.9",
+    "L40.9",
+    "L03.90",
+    "L02.91",
+    "L70.0",
+    "L71.9",
+    "L72.0",
+    "L57.0",
+    "L84",
+    "L85.3",
+    "L29.9",
+    "L60.1",
+    "L60.3",
+    "L63.9",
+    "L65.9",
+    "L81.4",
+    "L90.5",
+    "L28.0",
+    "L43.9",
+    # M/S: Musculoskeletal / Orthopedics (4 clusters)
+    "M54.2",
+    "M54.6",
+    "M25.50",
+    "M25.569",
+    "M25.519",
+    "M25.559",
+    "M79.10",
+    "M79.7",
+    "M75.100",
+    "M75.40",
+    "M77.10",
+    "M65.9",
+    "M10.9",
+    "M81.0",
+    "M47.812",
+    "M47.816",
+    "M48.061",
+    "M51.26",
+    "M54.16",
+    "M62.81",
+    "M62.830",
+    "S39.012A",
+    # J: ENT / Upper Respiratory (3 clusters)
+    "J06.9",
+    "J01.90",
+    "J32.9",
+    "J02.9",
+    "J03.90",
+    "J04.0",
+    "J00",
+    "J31.0",
+    "J30.0",
+    "J34.2",
+    "J33.9",
+    "J35.01",
+    "J35.1",
+    "J98.01",
+    "J31.2",
+    "J34.89",
+    # H: Ophthalmology / Ear (3 clusters)
+    "H25.9",
+    "H26.9",
+    "H40.9",
+    "H40.1190",
+    "H04.129",
+    "H01.009",
+    "H00.019",
+    "H00.19",
+    "H52.10",
+    "H52.00",
+    "H52.209",
+    "H35.30",
+    "H53.9",
+    "H60.90",
+    "H91.90",
+    "H91.10",
+    "H92.09",
+    "H69.80",
+    # K: Benign GI / Dental (3 clusters)
+    "K29.70",
+    "K29.50",
+    "K30",
+    "K58.9",
+    "K57.30",
+    "K80.20",
+    "K44.9",
+    "K40.90",
+    "K42.9",
+    "K52.9",
+    "K60.2",
+    "K63.5",
+    "K20.90",
+    "K22.2",
+    "K12.0",
+    "K02.9",
+    "K05.10",
+    "K11.7",
+    # N: Non-sex-specific Urology / Renal (3 clusters)
+    "N20.0",
+    "N20.1",
+    "N30.00",
+    "N30.90",
+    "N39.41",
+    "N39.46",
+    "N32.81",
+    "N39.498",
+    "N28.1",
+    "N13.30",
+    "N23",
+    "N34.2",
+    "N32.0",
+    "N31.9",
+    "N21.0",
+    "N35.9",
+    # D/E: Endocrine / Anemia / Metabolic (2 clusters)
+    "D50.9",
+    "D64.9",
+    "D51.9",
+    "D52.9",
+    "D22.9",
+    "D12.6",
+    "E66.9",
+    "E66.01",
+    "E66.3",
+    "E04.1",
+    "E04.2",
+    "E04.9",
+    "E79.0",
+    "E53.8",
+    "E83.52",
+    "E83.42",
+    "E86.0",
+    "E87.6",
+    # G/F: Benign Neuro / Sleep / Behavioral (2 clusters)
+    "G47.33",
+    "G47.30",
+    "G25.0",
+    "G25.81",
+    "G62.9",
+    "G57.00",
+    "G56.20",
+    "G89.29",
+    "F17.210",
+    "F10.10",
+    "F43.20",
+    "F90.9",
+    "F45.9",
+    "F42.9",
+    "G47.10",
+    "G47.20",
+    # R/I/A/B: Common Symptoms / Vascular / Minor Infections (8 clusters)
+    "R05",
+    "R06.02",
+    "R07.9",
+    "R10.9",
+    "R10.13",
+    "R19.7",
+    "R11.10",
+    "R12",
+    "R42",
+    "R53.83",
+    "R50.9",
+    "R00.2",
+    "R00.1",
+    "R60.0",
+    "R21",
+    "R20.2",
+    "R55",
+    "R30.0",
+    "R31.9",
+    "R35.1",
+    "R63.4",
+    "R63.5",
+    "R73.03",
+    "R04.0",
+    "R41.3",
+    "R59.0",
+    "I83.90",
+    "I87.2",
+    "I95.1",
+    "I95.9",
+    "I49.3",
+    "I34.0",
+    "I35.0",
+    "B35.1",
+    "B35.4",
+    "B37.0",
+    "B02.9",
+    "B00.1",
+    "B07.9",
+    "A09",
+)
+
+# Priority Tier 1: moderate-prevalence adult acute/chronic conditions placed in the
+# Zipf tail (pos 4..10) so they appear at realistic ~0.2-1.5% 9-year prevalences.
+_BG_TIER1_MODERATE_ICD10: tuple[str, ...] = (
+    "G45.9",
+    "I82.409",
+    "I26.99",
+    "N17.9",
+    "I61.9",
+    "I60.9",
+    "I20.9",
+    "I20.0",
+    "I44.1",
+    "I44.2",
+    "I71.4",
+    "G40.909",
+    "G20",
+    "G35",
+    "G51.0",
+    "G50.0",
+    "D69.6",
+    "D70.9",
+    "E05.90",
+    "E87.1",
+    "E87.5",
+    "E87.2",
+    "K85.90",
+    "K81.0",
+    "K57.32",
+    "K35.80",
+    "K56.609",
+    "K50.90",
+    "K51.90",
+    "K90.0",
+    "M32.9",
+    "M35.00",
+    "M45.9",
+    "M35.3",
+    "M31.6",
+    "J84.10",
+    "J90",
+    "J93.9",
+    "J96.00",
+    "F31.9",
+    "F20.9",
+    "L97.909",
+    "L98.499",
+    "N04.9",
+    "N11.9",
+    "H34.8190",
 )
 
 
@@ -732,6 +996,10 @@ def _build_athena_compile_statements(
                                       AND NOT regexp_matches(
                                           lower(leaf.concept_name), {_SEX_PREGNANCY_REGEX}
                                       )
+                                      AND NOT regexp_matches(
+                                          lower(leaf.concept_name),
+                                          '(transplant|graft|postprocedural|postoperative)'
+                                      )
                                   )
                               )
                         )
@@ -755,9 +1023,15 @@ def _build_athena_compile_statements(
 
     # 14. Background condition cloud (with active 1:1 non-obstetric ICD-10-CM & ICD-9-CM codes)
     # Exclude ALL descendants AND ancestors of pathway anchors & negative controls plus
-    # obstetric/sex-specific/congenital subtrees & lexical terms so random background codes
-    # never contaminate target outcomes, risk scores, negative controls, or DQD checks.
+    # obstetric/sex-specific/congenital/transplant/external-cause subtrees, ICD-10 chapters,
+    # and lexical terms so random background codes never contaminate target outcomes, risk
+    # scores, negative controls, sex-concordance checks, or DQD checks. Order clinically:
+    # Tier 0 (common adult outpatient diagnoses -> core cluster slots pos 0..3),
+    # Tier 1 (moderate-prevalence adult conditions -> Zipf tail pos 4..10),
+    # Tier 2 (remaining clean adult ICD-10-mapped SNOMED conditions).
     bg_out = dst_dir / BACKGROUND_CLOUD_FILENAME
+    bg_tier0_sql = ", ".join(f"'{code}'" for code in _BG_TIER0_COMMON_ICD10)
+    bg_tier1_sql = ", ".join(f"'{code}'" for code in _BG_TIER1_MODERATE_ICD10)
     stmts.append(
         "\n".join(
             [
@@ -781,6 +1055,37 @@ def _build_athena_compile_statements(
                             SELECT UNNEST(
                                 [{excluded_roots_sql}, {_RESTRICTED_ROOTS_SQL}, 441840]
                             )::INTEGER AS cid
+                        ),
+                        bg_forbidden_icd10 AS (
+                            SELECT DISTINCT cr.concept_id_2 AS cid
+                            FROM read_parquet({_sql_path(cr_out)}) cr
+                            JOIN read_parquet({_sql_path(c_out)}) src
+                              ON src.concept_id = cr.concept_id_1
+                            WHERE cr.relationship_id = 'Maps to'
+                              AND cr.invalid_reason IS NULL
+                              AND src.vocabulary_id = 'ICD10CM'
+                              AND src.invalid_reason IS NULL
+                              AND regexp_matches(src.concept_code, {_BG_FORBIDDEN_ICD10_REGEX})
+                        ),
+                        bg_priority AS (
+                            SELECT
+                                cr.concept_id_2 AS cid,
+                                MIN(
+                                    CASE
+                                        WHEN src.concept_code IN ({bg_tier0_sql}) THEN 0
+                                        WHEN src.concept_code IN ({bg_tier1_sql}) THEN 1
+                                        ELSE 2
+                                    END
+                                ) AS tier
+                            FROM read_parquet({_sql_path(cr_out)}) cr
+                            JOIN read_parquet({_sql_path(c_out)}) src
+                              ON src.concept_id = cr.concept_id_1
+                            WHERE cr.relationship_id = 'Maps to'
+                              AND cr.invalid_reason IS NULL
+                              AND src.vocabulary_id = 'ICD10CM'
+                              AND src.invalid_reason IS NULL
+                              AND src.concept_code IN ({bg_tier0_sql}, {bg_tier1_sql})
+                            GROUP BY cr.concept_id_2
                         )
                         SELECT
                             c.concept_id::INTEGER AS concept_id,
@@ -792,13 +1097,27 @@ def _build_athena_compile_statements(
                         LEFT JOIN src_icd10 i10 ON i10.target_id = c.concept_id
                         LEFT JOIN src_icd9 i9 ON i9.target_id = c.concept_id
                         LEFT JOIN excluded_concepts ex ON ex.cid = c.concept_id
+                        LEFT JOIN bg_forbidden_icd10 fb ON fb.cid = c.concept_id
+                        LEFT JOIN bg_priority bp ON bp.cid = c.concept_id
                         WHERE c.standard_concept = 'S'
                           AND c.domain_id = 'Condition'
                           AND c.vocabulary_id = 'SNOMED'
                           AND c.invalid_reason IS NULL
                           AND ex.cid IS NULL
+                          AND fb.cid IS NULL
                           AND NOT regexp_matches(lower(c.concept_name), {_SEX_PREGNANCY_REGEX})
-                        ORDER BY c.concept_id
+                          AND NOT regexp_matches(lower(c.concept_name), {_BG_EXCLUDE_REGEX})
+                        ORDER BY
+                            COALESCE(bp.tier, 2) ASC,
+                            CASE
+                                WHEN i10.icd10_code IS NOT NULL AND i10.icd10_code != ''
+                                THEN 0 ELSE 1
+                            END ASC,
+                            CASE
+                                WHEN COALESCE(bp.tier, 2) < 2
+                                THEN length(c.concept_name) ELSE 0
+                            END ASC,
+                            c.concept_id ASC
                         LIMIT {int(max_background_concepts)}"""
                 ),
                 f") TO {_sql_path(bg_out)} (FORMAT PARQUET, COMPRESSION ZSTD)",

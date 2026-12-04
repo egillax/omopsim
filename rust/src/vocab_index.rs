@@ -131,6 +131,7 @@ impl VocabIndex {
         };
         let mut clusters: Vec<Vec<usize>> = vec![Vec::new(); 32];
         let mut eligible: Vec<usize> = Vec::with_capacity(usable);
+        let mut grp_counts = [0usize; 9];
         for (slot, bg) in self.background_cloud.iter().take(usable).enumerate() {
             if self.pathway_excluded.contains(&bg.concept_id)
                 || self.nc_sources.contains_key(&bg.concept_id)
@@ -145,18 +146,22 @@ impl VocabIndex {
                 .copied()
                 .map(|b| b.to_ascii_uppercase())
                 .unwrap_or(b'R');
-            let cid_mix = (bg.concept_id as u32).wrapping_mul(0x9E37_79B1) as usize;
-            let k = match ch {
-                b'L' => cid_mix % 4,             // 0..4: Dermatology
-                b'M' | b'S' | b'T' => 4 + (cid_mix % 4), // 4..8: Ortho/MSK
-                b'J' => 8 + (cid_mix % 3),       // 8..11: ENT / Upper Resp
-                b'H' => 11 + (cid_mix % 3),      // 11..14: Ophth / Ear
-                b'K' => 14 + (cid_mix % 3),      // 14..17: Benign GI
-                b'N' => 17 + (cid_mix % 3),      // 17..20: Urology / GU
-                b'D' | b'E' => 20 + (cid_mix % 2), // 20..22: Endocrine / Anemia / Gyn
-                b'G' | b'F' => 22 + (cid_mix % 2), // 22..24: Benign Neuro / Headache / Sleep
-                _ => 24 + (cid_mix % 8),         // 24..32: Mildly-coupled specialty/symptom/prev
+            let (grp, base, width) = match ch {
+                b'L' => (0, 0, 4),             // 0..4: Dermatology
+                b'M' | b'S' | b'T' => (1, 4, 4), // 4..8: Ortho/MSK
+                b'J' => (2, 8, 3),             // 8..11: ENT / Upper Resp
+                b'H' => (3, 11, 3),            // 11..14: Ophth / Ear
+                b'K' => (4, 14, 3),            // 14..17: Benign GI
+                b'N' => (5, 17, 3),            // 17..20: Urology / GU
+                b'D' | b'E' => (6, 20, 2),     // 20..22: Endocrine / Anemia
+                b'G' | b'F' => (7, 22, 2),     // 22..24: Benign Neuro / Sleep
+                _ => (8, 24, 8),               // 24..32: Symptoms / Vascular / Minor Inf
             };
+            // Deterministic round-robin per chapter preserves priority ordering from
+            // `_omopsim_background_cloud.parquet` so every cluster's core slots (0..3)
+            // receive an even share of common outpatient conditions.
+            let k = base + (grp_counts[grp] % width);
+            grp_counts[grp] += 1;
             clusters[k].push(slot);
         }
         // Guarantee no cluster is starved on tiny custom Athena subsets

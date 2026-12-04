@@ -938,3 +938,50 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
         osim.OracleHandle.open(mixed)
     with pytest.raises(osim.SpecificationError):
         load_parquet_into_duckdb(mixed, ":memory:")
+
+
+def test_antidepressant_switching_generates_multi_line_eras(tmp_path: Path) -> None:
+    """MDD patients exhibit realistic 2nd/3rd-line SSRI/SNRI switching across distinct drug eras."""
+    sim = osim.Simulation(
+        population=osim.Population(n=8_000, calendar=("2016-01-01", "2024-12-31")),
+        clinical=osim.ClinicalModel.general_population(background_cloud_size=0),
+        site=osim.SiteProfile.preset("ehr"),
+        seed=707,
+    )
+    with sim.generate(tmp_path / "ad_switch", oracle=True) as run:
+        con = run.to_duckdb(":memory:", materialize=False)
+        try:
+            dist = dict(
+                con.execute(
+                    """
+                    WITH per_p AS (
+                        SELECT person_id, COUNT(DISTINCT drug_concept_id) AS n_ads
+                        FROM drug_era
+                        WHERE drug_concept_id IN (739138, 755695, 797617, 743670)
+                        GROUP BY person_id
+                    )
+                    SELECT n_ads, COUNT(*) FROM per_p GROUP BY n_ads
+                    """
+                ).fetchall()
+            )
+            assert dist.get(1, 0) > 500
+            assert dist.get(2, 0) >= 60
+            assert dist.get(3, 0) >= 25
+
+            # Every nausea event remains strictly within an active antidepressant span
+            nausea_outside = con.execute(
+                """
+                SELECT COUNT(*) FROM oracle.oracle_disease_onset d
+                WHERE d.condition_concept_id = 31967
+                  AND NOT EXISTS (
+                      SELECT 1 FROM oracle.oracle_treatment t
+                      WHERE t.person_id = d.person_id
+                        AND t.pathway = 'depression_mental_health'
+                        AND d.true_onset_date > t.index_date
+                        AND d.true_onset_date <= t.stop_date
+                  )
+                """
+            ).fetchone()
+            assert nausea_outside is not None and nausea_outside[0] == 0
+        finally:
+            con.close()

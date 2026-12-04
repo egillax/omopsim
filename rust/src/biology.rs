@@ -1254,12 +1254,14 @@ pub fn simulate_latent_person(
     if let Some(d) = find_rec_day(&conditions, COND_DEPRESSION) {
         let ad_start = d + 3;
         if ad_start <= cal_end {
-            let ad = match rng.next_u64() % 4 {
-                0 => DRUG_SERTRALINE,
-                1 => DRUG_FLUOXETINE,
-                2 => DRUG_CITALOPRAM,
-                _ => DRUG_VENLAFAXINE,
-            };
+            const AD_POOL: [(i32, i32); 4] = [
+                DRUG_SERTRALINE,
+                DRUG_FLUOXETINE,
+                DRUG_CITALOPRAM,
+                DRUG_VENLAFAXINE,
+            ];
+            let ad_idx = (rng.next_u64() % 4) as usize;
+            let ad = AD_POOL[ad_idx];
             let ad_stop = sample_piecewise_exp(
                 rng,
                 &[HazardInterval {
@@ -1270,17 +1272,58 @@ pub fn simulate_latent_person(
             )
             .unwrap_or(cal_end)
             .max(ad_start);
-            treatments.push(LatentTreatment {
-                pathway: Cow::Borrowed("depression_mental_health"),
-                drug_concept_id: ad.0,
-                ingredient_concept_id: ad.1,
-                start_day: ad_start,
-                stop_day: ad_stop,
-                stop_exclusive: false,
-                days_supply: 30,
-                true_propensity: Some(0.25),
-                true_log_hr: 0.0,
-            });
+
+            // Realistic 2nd/3rd-line antidepressant switching on an isolated RNG substream.
+            // Switch times are sampled strictly forward and independent of `ad_stop`, preserving
+            // the exact total exposure span, memoryless remaining-duration law, and nausea hazard.
+            let mut sw_rng = Pcg64::for_person_feature(
+                spec.seed,
+                person_id as u64,
+                StreamDomain::Biology,
+                FeatureTag::BioAdSwitch,
+            );
+            let mut ad_spans: [((i32, i32), i32, i32); 3] = [(ad, ad_start, ad_stop); 3];
+            let mut n_spans = 1usize;
+            let sw1_p = sw_rng.next_bernoulli(0.28);
+            let sw1_delta = 45 + (sw_rng.next_u64() % 76) as i32;
+            let sw1_day = ad_start.saturating_add(sw1_delta);
+            if sw1_p && sw1_day < ad_stop {
+                let idx2 = (ad_idx + 1 + (sw_rng.next_u64() % 3) as usize) % 4;
+                ad_spans[0].2 = sw1_day;
+                ad_spans[1] = (AD_POOL[idx2], sw1_day, ad_stop);
+                n_spans = 2;
+
+                let sw2_p = sw_rng.next_bernoulli(0.40);
+                let sw2_delta = 45 + (sw_rng.next_u64() % 76) as i32;
+                let sw2_day = sw1_day.saturating_add(sw2_delta);
+                if sw2_p && sw2_day < ad_stop {
+                    let mut rem = [0usize; 2];
+                    let mut ri = 0usize;
+                    for c in 0..4 {
+                        if c != ad_idx && c != idx2 {
+                            rem[ri] = c;
+                            ri += 1;
+                        }
+                    }
+                    let idx3 = rem[(sw_rng.next_u64() % 2) as usize];
+                    ad_spans[1].2 = sw2_day;
+                    ad_spans[2] = (AD_POOL[idx3], sw2_day, ad_stop);
+                    n_spans = 3;
+                }
+            }
+            for &(span_ad, span_start, span_stop) in &ad_spans[..n_spans] {
+                treatments.push(LatentTreatment {
+                    pathway: Cow::Borrowed("depression_mental_health"),
+                    drug_concept_id: span_ad.0,
+                    ingredient_concept_id: span_ad.1,
+                    start_day: span_start,
+                    stop_day: span_stop,
+                    stop_exclusive: false,
+                    days_supply: 30,
+                    true_propensity: Some(0.25),
+                    true_log_hr: 0.0,
+                });
+            }
             let nausea_rate = 0.11 * (0.25 * female_f + 0.25 * u[2] + 0.20 * u[4]).exp();
             if let Some(nd) = sample_piecewise_exp(
                 rng,
