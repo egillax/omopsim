@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
-import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,7 +18,8 @@ from scipy.special import expit
 import omopsim as osim
 from omopsim._cli import main as cli_main
 from omopsim._errors import SpecificationError
-from omopsim.io import ACHILLES_TABLES, ORACLE_TABLES
+from omopsim._native import derive_site_seed as _derive_site_seed
+from omopsim.io import ACHILLES_TABLES
 from omopsim.network import (
     SITE_ARCHETYPES,
     NetworkRun,
@@ -27,7 +27,6 @@ from omopsim.network import (
     NetworkSite,
     ShapleyDecomposition,
     TransportabilityReport,
-    _derive_site_seed,
 )
 from omopsim.validate import validate_parquet
 
@@ -205,10 +204,13 @@ def test_archetype_definitions_misclassification_and_icd_override() -> None:
 
     comm = NetworkSite.archetype("us_commercial_claims", n=250)
     assert comm.population.age_dist == "us_commercial"
-    assert (
-        NetworkSite.archetype("us_commercial_claims", n=250, dgp_version=2).population.age_dist
-        == "us_adult"
-    )
+    for legacy_v in (1, 2):
+        with pytest.raises(SpecificationError, match="only dgp_version=3 is supported"):
+            NetworkSite.archetype(
+                "us_commercial_claims",
+                n=250,
+                dgp_version=legacy_v,  # type: ignore[arg-type]
+            )
     assert comm.population.latent_shift == (-0.20, -0.15, 0.0, 0.0, -0.25)
     assert comm.site.cdm_source_name == "omopsim_us_commercial_claims"
     assert comm.site.icd_transition_date == "2015-10-01"
@@ -277,7 +279,6 @@ def test_all_five_archetypes_pass_dqd_v54_and_v55(
         background_cloud_size=50,
         negative_control_count=5,
         cdm_version=cdm_version,  # type: ignore[arg-type]
-        dgp_version=2,
         seed=1001,
     )
     out = tmp_path / f"net_v{cdm_version}"
@@ -474,13 +475,21 @@ def test_random_effects_network_and_manifest_persistence(tmp_path: Path) -> None
 
 def test_hybrid_and_shapley_transportability_decomposition_logistic_model(tmp_path: Path) -> None:
     """Fit logistic regression on eu_gp and verify exact 3-player Shapley efficiency to < 1e-12."""
-    net = NetworkSimulation.default_network(
+    net_raw = NetworkSimulation.default_network(
         n_per_site=1_200,
         archetypes=("eu_gp", "hospital_ehr"),
         calendar=("2016-01-01", "2024-12-31"),
         background_cloud_size=40,
         negative_control_count=0,
-        dgp_version=2,
+        seed=314,
+    )
+    # Align ClinicalModel across both sites to test the exact zero-biology-shift Shapley axiom
+    shared_clin = net_raw.sites[0].clinical
+    net = NetworkSimulation(
+        sites=(
+            net_raw.sites[0],
+            replace(net_raw.sites[1], clinical=shared_clin),
+        ),
         seed=314,
     )
 
@@ -641,11 +650,11 @@ def test_network_config_roundtrip_json_and_toml(tmp_path: Path) -> None:
     assert loaded_short.sites[1].site.misclassification.enabled is True
 
 
-def test_cli_network_generate_with_duckdb_and_sqlite(
+def test_cli_network_generate_with_duckdb(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """CLI `omopsim network generate` emits Parquet, DuckDB, SQLite, Achilles, and JSON summary."""
+    """CLI `omopsim network generate` emits Parquet, DuckDB, Achilles, and JSON summary."""
     out_dir = tmp_path / "cli_net"
     rc = cli_main(
         [
@@ -665,13 +674,10 @@ def test_cli_network_generate_with_duckdb_and_sqlite(
             "2022-12-31",
             "--cdm-version",
             "5.4",
-            "--dgp-version",
-            "2",
             "--seed",
             "123",
             "--misclassification",
             "--duckdb",
-            "--sqlite",
             "--achilles",
         ]
     )
@@ -692,12 +698,9 @@ def test_cli_network_generate_with_duckdb_and_sqlite(
         assert manifest["sites"][sid]["n_persons"] == 100
         assert 0 < expected_cdm_n <= 100
         assert site_info["n_persons"] == expected_cdm_n
+        assert "sqlite_path" not in site_info
         ddb_path = Path(site_info["duckdb_path"])
-        sq_path = Path(site_info["sqlite_path"])
-        orc_sq_path = out_dir / sid / f"{sid}_oracle.sqlite"
         assert ddb_path.is_file()
-        assert sq_path.is_file()
-        assert orc_sq_path.is_file()
 
         con_ddb = duckdb.connect(str(ddb_path), read_only=True)
         try:
@@ -709,21 +712,6 @@ def test_cli_network_generate_with_duckdb_and_sqlite(
             assert set(ACHILLES_TABLES).issubset({row[0] for row in ach})
         finally:
             con_ddb.close()
-
-        con_sq = sqlite3.connect(str(sq_path))
-        try:
-            sq_tables = {
-                row[0]
-                for row in con_sq.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            assert set(ACHILLES_TABLES).issubset(sq_tables)
-            assert sq_tables.isdisjoint(set(ORACLE_TABLES))
-            sq_cnt = con_sq.execute("SELECT COUNT(*) FROM person").fetchone()
-            assert sq_cnt is not None and sq_cnt[0] == expected_cdm_n
-        finally:
-            con_sq.close()
 
     # Also test --config TOML + --no-oracle via CLI
     cfg_net = NetworkSimulation.default_network(

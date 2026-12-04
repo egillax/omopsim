@@ -64,7 +64,7 @@ def _write_synthetic_oracle(
         {
             "spec_sha256": pa.array(["0" * 64], type=pa.string()),
             "spec_json": pa.array([json.dumps(spec_payload)], type=pa.string()),
-            "dgp_version": pa.array([2], type=pa.int32()),
+            "dgp_version": pa.array([3], type=pa.int32()),
         }
     )
     pq.write_table(meta_tbl, oracle_dir / "oracle_metadata.parquet")

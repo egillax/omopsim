@@ -3,7 +3,7 @@
 Covers all fixed P0, P1, P2, and P3 invariants across the Rust simulation engine,
 standalone ``omopsim-cli``, Python specification & CLI layers, analytical Oracle,
 phenotype/DUS/SCCS/network evaluators, Tier-1 Athena compiler, OHDSI DQD validator,
-and ``dgp_version=1`` golden freeze.
+and single-DGP (`dgp_version=3`) determinism & legacy-version rejection.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ import pyarrow.parquet as pq
 import pytest
 from scipy.optimize import brentq
 
-import omopsim as osim
 from omopsim._cli import main as cli_main
 from omopsim._errors import SpecificationError, VocabularyError
 from omopsim.clinical import (
@@ -773,7 +772,6 @@ def test_inpatient_gp_no_phantom_chf_sepsis_no_overlap_mar_dedup_and_gp_v2_lag(
         site=SiteProfile.preset("gp").with_inpatient(
             InpatientConfig.realistic(readmission_30d_rate_multiplier=2.5)
         ),
-        dgp_version=2,
         seed=801,
     )
     with sim.generate(tmp_path / "gp_ip", oracle=True) as run:
@@ -982,41 +980,6 @@ def test_specs_tco_isolation_nc_len_precedence_dead_chr_and_legacy_guard(tmp_pat
         )
         assert math.isnan(float(chr_dead["conditional_hr"].to_numpy()[0]))
         assert math.isnan(float(chr_dead["conditional_log_hr"].to_numpy()[0]))
-
-        # P2-16: Legacy oracle_evaluate_risk rejects M4b-enabled specs loudly
-        with pytest.raises(ValueError, match="oracle_evaluate_from_parquet"):
-            osim._native.oracle_evaluate_risk(
-                run.oracle.spec_json(),
-                "gi_bleed",
-                365.0,
-                "observed",
-                np.array([alive_pid], dtype=np.int64),
-                np.array([0], dtype=np.int32),
-                np.array([18000], dtype=np.int32),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.ones(1),
-                np.zeros(1),
-                np.zeros(1),
-                np.zeros(1, dtype=np.uint32),
-                np.zeros(1, dtype=np.int32),
-                np.zeros(1, dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.full(1, -(2**31), dtype=np.int32),
-                np.zeros(1, dtype=np.uint32),
-                np.zeros(1),
-            )
 
     # P2-7: bio_spec_sha256 distinguishes negative_control_count 25 vs 35
     s25 = Simulation(
@@ -1433,7 +1396,6 @@ def test_tier1_athena_nc_index_strict_era_gating_and_no_mimic_collision(tmp_path
             }
         ).with_misclassification(MisclassificationProfile.realistic("claims")),
         vocab=Vocab.athena(compiled),
-        dgp_version=2,
         seed=1101,
     )
     with sim.generate(tmp_path / "athena_era", oracle=True) as run:
@@ -1476,83 +1438,34 @@ def test_tier1_athena_nc_index_strict_era_gating_and_no_mimic_collision(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# 10. P3: dgp_version=1 freeze & person_id_offset + M4b full integration
+# 10. P3: dgp_version=3 determinism, legacy rejection & person_id_offset + M4b
 # ---------------------------------------------------------------------------
 
 
-def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path) -> None:
-    """Verify dgp_version=1 determinism and person_id_offset > 0 across all M4b modules + CLI."""
-    # A. Pinned golden dgp_version=1 freeze (hashes + exact row counts + thread invariance)
-    sim_v1 = Simulation(
-        population=Population(n=64, calendar=("2016-01-01", "2024-12-31")),
-        clinical=ClinicalModel.general_population(),
-        site=SiteProfile.preset("gp"),
-        cdm_version="5.4",
-        dgp_version=1,
-        seed=42,
-    )
-    assert sim_v1.bio_spec_sha256() == (
-        "701d0cc1c0f5a7f6c936d54fee8bad5737869552e9ce9de4e7b4c7f85d8c7a5c"
-    )
-    with (
-        sim_v1.generate(tmp_path / "v1_t1", oracle=True, num_threads=1) as r1,
-        sim_v1.generate(tmp_path / "v1_t4", oracle=True, num_threads=4) as r4,
-    ):
-        assert (
-            r1.fingerprint
-            == r4.fingerprint
-            == ("94bcf442742844d7c594d16df1707a6726522c1489c640ad7bfe55e88aa7992a")
-        )
-        assert (
-            r1.row_counts
-            == r4.row_counts
-            == {
-                "person": 64,
-                "observation_period": 64,
-                "visit_occurrence": 1026,
-                "visit_detail": 14,
-                "condition_occurrence": 941,
-                "condition_era": 926,
-                "drug_exposure": 3897,
-                "drug_era": 609,
-                "measurement": 2194,
-                "observation": 128,
-                "procedure_occurrence": 77,
-                "death": 9,
-                "payer_plan_period": 0,
-            }
-        )
-        # Cross-OS golden freeze of oracle_person logical content (raw Parquet Zstd bytes and
-        # 1-ULP libm floats vary across glibc/macOS/MSVC while logical records stay frozen).
-        orc_p = pq.read_table(r1.parquet_dir / "oracle" / "oracle_person.parquet")
-        assert orc_p.num_rows == 64
-        exact_cols = [
-            "person_id",
-            "gender_concept_id",
-            "true_birth_date",
-            "true_death_date",
-            "provider_id",
-        ]
-        exact_payload = {c: [str(v) for v in orc_p[c].to_pylist()] for c in exact_cols}
-        assert hashlib.sha256(
-            json.dumps(exact_payload, sort_keys=True).encode("utf-8")
-        ).hexdigest() == ("19bd1cd953503a1a082d475fceef6da472c9e44fe4402487acc306e1ee6e7d4a")
-        assert float(orc_p["u1"].to_numpy().sum()) == pytest.approx(-1.526371502170, abs=1e-10)
-        assert float(orc_p["u5"].to_numpy().sum()) == pytest.approx(-6.773946287500, abs=1e-10)
-        assert float(orc_p["adherence_pdc"].to_numpy().sum()) == pytest.approx(
-            46.587130245602, abs=1e-10
-        )
-        for fname in ("person.parquet", "condition_occurrence.parquet", "drug_exposure.parquet"):
-            assert _sha256_file(r1.parquet_dir / "cdm" / fname) == _sha256_file(
-                r4.parquet_dir / "cdm" / fname
+def test_dgp_v3_determinism_legacy_rejection_and_person_id_offset_m4b_integration(
+    tmp_path: Path,
+) -> None:
+    """Verify legacy dgp_version rejection, v3 determinism, and person_id_offset + M4b + CLI."""
+    # A. Legacy dgp_version=1 and dgp_version=2 are rejected cleanly across Python & Rust CLI
+    for legacy_ver in (1, 2):
+        with pytest.raises(SpecificationError, match="only dgp_version=3 is supported"):
+            Simulation(
+                population=Population(n=16),
+                dgp_version=legacy_ver,  # type: ignore[arg-type]
+                seed=42,
             )
-        assert _sha256_file(r1.parquet_dir / "oracle" / "oracle_person.parquet") == _sha256_file(
-            r4.parquet_dir / "oracle" / "oracle_person.parquet"
-        )
-        assert validate_parquet(r1.parquet_dir).passed
+        legacy_cfg = Simulation(population=Population(n=16), seed=42).to_config_dict()
+        legacy_cfg["dgp_version"] = legacy_ver
+        with pytest.raises(SpecificationError, match="only dgp_version=3 is supported"):
+            Simulation.from_config(legacy_cfg)
+        cfg_file = tmp_path / f"legacy_v{legacy_ver}.json"
+        cfg_file.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        r_leg = _run_cli(["generate", "--config", str(cfg_file), "--out", str(tmp_path / "nope")])
+        assert r_leg.returncode != 0
+        assert "only dgp_version=3 is supported" in r_leg.stderr
 
-    # A2. Pinned golden dgp_version=2 freeze (must remain bit-for-bit frozen across dgp_version=3+)
-    sim_v2 = Simulation(
+    # A2. dgp_version=3 full-feature thread invariance (1 vs 4 threads) and DQD compliance
+    sim_v3 = Simulation(
         population=Population(n=64, calendar=("2016-01-01", "2024-12-31")),
         clinical=ClinicalModel.general_population(
             nonlinear_hazards=NonlinearHazardConfig.default_coupled(),
@@ -1562,48 +1475,14 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
         .with_misclassification(MisclassificationProfile.realistic("ehr"))
         .with_inpatient(InpatientConfig.realistic()),
         cdm_version="5.4",
-        dgp_version=2,
         seed=42,
     )
-    assert sim_v2.bio_spec_sha256() == (
-        "a5de27f4e8249d9257437477f65539daba0919b0f48779b204516729be7a0851"
-    )
     with (
-        sim_v2.generate(tmp_path / "v2_t1", oracle=True, num_threads=1) as r2_1,
-        sim_v2.generate(tmp_path / "v2_t4", oracle=True, num_threads=4) as r2_4,
+        sim_v3.generate(tmp_path / "v3_t1", oracle=True, num_threads=1) as r3_1,
+        sim_v3.generate(tmp_path / "v3_t4", oracle=True, num_threads=4) as r3_4,
     ):
-        assert (
-            r2_1.fingerprint
-            == r2_4.fingerprint
-            == ("ffadc85079cbe9695f077a4461b55e23cae0578fa4bc551bdad6efc18050bcb2")
-        )
-        assert (
-            r2_1.row_counts
-            == r2_4.row_counts
-            == {
-                "person": 64,
-                "observation_period": 64,
-                "visit_occurrence": 961,
-                "visit_detail": 14,
-                "condition_occurrence": 727,
-                "condition_era": 705,
-                "drug_exposure": 3150,
-                "drug_era": 618,
-                "measurement": 2145,
-                "observation": 124,
-                "procedure_occurrence": 70,
-                "death": 3,
-                "payer_plan_period": 0,
-            }
-        )
-        orc_p2 = pq.read_table(r2_1.parquet_dir / "oracle" / "oracle_person.parquet")
-        assert orc_p2.num_rows == 64
-        exact_payload2 = {c: [str(v) for v in orc_p2[c].to_pylist()] for c in exact_cols}
-        assert hashlib.sha256(
-            json.dumps(exact_payload2, sort_keys=True).encode("utf-8")
-        ).hexdigest() == ("55cfe8179a5260fc157487c7863b55d4529377092431dd852968e6e80055f159")
-        assert float(orc_p2["u1"].to_numpy().sum()) == pytest.approx(1.944287177429, abs=1e-10)
-        assert float(orc_p2["u5"].to_numpy().sum()) == pytest.approx(21.299667557208, abs=1e-10)
+        assert r3_1.fingerprint == r3_4.fingerprint
+        assert r3_1.row_counts == r3_4.row_counts
         for fname in (
             "person.parquet",
             "condition_occurrence.parquet",
@@ -1611,13 +1490,13 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
             "measurement.parquet",
             "visit_occurrence.parquet",
         ):
-            assert _sha256_file(r2_1.parquet_dir / "cdm" / fname) == _sha256_file(
-                r2_4.parquet_dir / "cdm" / fname
+            assert _sha256_file(r3_1.parquet_dir / "cdm" / fname) == _sha256_file(
+                r3_4.parquet_dir / "cdm" / fname
             )
-        assert _sha256_file(r2_1.parquet_dir / "oracle" / "oracle_person.parquet") == _sha256_file(
-            r2_4.parquet_dir / "oracle" / "oracle_person.parquet"
+        assert _sha256_file(r3_1.parquet_dir / "oracle" / "oracle_person.parquet") == _sha256_file(
+            r3_4.parquet_dir / "oracle" / "oracle_person.parquet"
         )
-        assert validate_parquet(r2_1.parquet_dir).passed
+        assert validate_parquet(r3_1.parquet_dir).passed
 
     # B. person_id_offset > 0 combined with nonlinear_hazards + custom_tcos + sccs + omopsim-cli
     sim_off = Simulation(
@@ -1631,7 +1510,6 @@ def test_dgp_v1_determinism_and_person_id_offset_m4b_integration(tmp_path: Path)
             custom_tcos=(CustomTcoPathway.positive_control("pc_off", true_hr=1.7),),
         ),
         site=SiteProfile.preset("ehr").with_inpatient(InpatientConfig.realistic()),
-        dgp_version=2,
         seed=1201,
     )
     with sim_off.generate(tmp_path / "m4b_off", oracle=True) as run_off:

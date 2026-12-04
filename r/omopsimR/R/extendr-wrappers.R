@@ -5,14 +5,17 @@
 #' @useDynLib omopsimR, .registration = TRUE
 NULL
 
-# Return version, presets, CDM versions, and Tier-0 core vocabulary digest as JSON.
-rust_info_json <- function() .Call(wrap__rust_info_json)
+# Return version, presets, CDM versions, and Tier-0 core vocabulary digest.
+rust_info <- function() .Call(wrap__rust_info)
 
 # Generate a synthetic OMOP CDM Parquet dataset directly from preset arguments.
-rust_generate_from_preset <- function(out_dir, n_str, site, cdm_version, dgp_version_str, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud_str, athena_dir, write_oracle, allow_int64_keys, threads) .Call(wrap__rust_generate_from_preset, out_dir, n_str, site, cdm_version, dgp_version_str, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud_str, athena_dir, write_oracle, allow_int64_keys, threads)
+rust_generate_from_preset <- function(out_dir, n, site, cdm_version, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud, athena_dir, write_oracle, allow_int64_keys, threads) .Call(wrap__rust_generate_from_preset, out_dir, n, site, cdm_version, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud, athena_dir, write_oracle, allow_int64_keys, threads)
 
 # Generate a synthetic OMOP CDM Parquet dataset directly from a canonical JSON spec file.
 rust_generate_from_config <- function(config_path, out_dir, write_oracle, threads) .Call(wrap__rust_generate_from_config, config_path, out_dir, write_oracle, threads)
+
+# Generate a multi-site federated synthetic OMOP CDM network directly in-process.
+rust_generate_network <- function(root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads) .Call(wrap__rust_generate_network, root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads)
 
 # Evaluate forward-conditioned Rao-Blackwellized Oracle risk in-process (zero CSV I/O).
 rust_evaluate_oracle_risk <- function(oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads) .Call(wrap__rust_evaluate_oracle_risk, oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads)

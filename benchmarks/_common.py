@@ -1,8 +1,8 @@
 """Shared statistical helpers, report dataclasses, and renderers for M5-B benchmarks.
 
-All benchmark suites are pinned to ``PINNED_DGP_VERSION = 2`` (keyed per-feature RNG
-substreams) and report repeated-seed point estimates, 95% confidence intervals,
-calibration diagnostics, and Oracle regret using pure ``numpy`` and ``scipy``.
+All benchmark suites are pinned to ``PINNED_DGP_VERSION = 3`` and report
+repeated-seed point estimates, 95% confidence intervals, calibration diagnostics,
+and Oracle regret using pure ``numpy`` and ``scipy``.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from scipy.special import expit
 from scipy.stats import norm, rankdata
 from scipy.stats import t as student_t
 
-PINNED_DGP_VERSION: Literal[2] = 2
+PINNED_DGP_VERSION: Literal[3] = 3
 _Z_95: float = float(norm.ppf(0.975))
 
 __all__ = [

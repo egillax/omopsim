@@ -45,7 +45,7 @@ def _build_three_site_network(
                 name="eu_gp",
                 staggered_entry_fraction=0.15,
             ),
-            dgp_version=2,
+            dgp_version=3,
             seed=101,
         ),
         "us_medicare": osim.Simulation(
@@ -64,7 +64,7 @@ def _build_three_site_network(
                 name="us_medicare",
                 staggered_entry_fraction=0.25,
             ),
-            dgp_version=2,
+            dgp_version=3,
             seed=202,
         ),
         "hospital_ehr": osim.Simulation(
@@ -83,7 +83,7 @@ def _build_three_site_network(
                 name="hospital_ehr",
                 staggered_entry_fraction=0.30,
             ),
-            dgp_version=2,
+            dgp_version=3,
             seed=303,
         ),
     }
@@ -343,7 +343,7 @@ def test_network_oracle_from_directory_manifest_and_autodiscovery(tmp_path: Path
                 background_cloud_size=0, negative_control_count=0
             ).with_override("oa_nsaid_gibleed", true_log_hr=lhr),
             site=SiteProfile.preset("gp", cdm_source_name=f"src_{sid}"),
-            dgp_version=2,
+            dgp_version=3,
             seed=500 + idx,
         ).generate(net_dir / sid, oracle=True).close()
 
@@ -450,7 +450,7 @@ def test_ten_site_random_effects_superpopulation_recovery(tmp_path: Path) -> Non
                 background_cloud_size=0, negative_control_count=0
             ).with_override("oa_nsaid_gibleed", true_log_hr=theta_s),
             site=SiteProfile.preset("gp", cdm_source_name=f"omopsim_{sid}"),
-            dgp_version=2,
+            dgp_version=3,
             seed=9000 + idx,
         ).generate(site_dir, oracle=True).close()
         manifest_sites[sid] = {"path": sid}
@@ -512,7 +512,7 @@ def test_network_oracle_validation_errors(tmp_path: Path) -> None:
                 background_cloud_size=0, negative_control_count=0
             ),
             site=SiteProfile.preset("gp", cdm_source_name=f"src_{sid}"),
-            dgp_version=2,
+            dgp_version=3,
             seed=700 + idx,
         ).generate(d, oracle=True).close()
         handles[sid] = OracleHandle.open(d)

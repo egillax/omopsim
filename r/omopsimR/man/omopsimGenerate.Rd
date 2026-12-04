@@ -9,7 +9,6 @@ omopsimGenerate(
   n = 10000L,
   site = c("gp", "claims", "ehr", "linked"),
   cdmVersion = c("5.4", "5.5"),
-  dgpVersion = 3L,
   seed = 42L,
   calendarStart = "2016-01-01",
   calendarEnd = "2024-12-31",
@@ -21,9 +20,8 @@ omopsimGenerate(
   oracle = TRUE,
   threads = NULL,
   configPath = NULL,
-  format = c("duckdb", "parquet", "sqlite"),
-  dbPath = NULL,
-  initAchillesTables = TRUE
+  format = c("duckdb", "parquet"),
+  dbPath = NULL
 )
 }
 \arguments{
@@ -35,49 +33,44 @@ omopsimGenerate(
 
 \item{cdmVersion}{Target OMOP CDM version: \code{"5.4"} or \code{"5.5"}.}
 
-\item{dgpVersion}{Data generating process reproducibility version (\code{1}, \code{2}, or \code{3}).}
-
-\item{seed}{Deterministic 64-bit master seed (numeric up to \code{2^53 - 1}, \code{bit64::integer64},
+\item{seed}{Deterministic 64-bit master seed (numeric up to \code{2^53 - 1}, \code{integer64},
 or non-negative base-10 digit string up to \code{2^64 - 1}).}
 
 \item{calendarStart}{Study start date (\code{YYYY-MM-DD}).}
 
 \item{calendarEnd}{Study end date (\code{YYYY-MM-DD}).}
 
-\item{ageDist}{Age pyramid preset (\code{"general_adult"}, \code{"us_adult"}, \code{"us_commercial"}, \code{"eu_gp"}, \code{"elderly_medicare"}, \code{"all_ages"}).}
+\item{ageDist}{Age pyramid preset (\code{"general_adult"}, \code{"us_adult"}, \code{"us_commercial"},
+\code{"eu_gp"}, \code{"elderly_medicare"}, \code{"all_ages"}).}
 
-\item{personIdOffset}{Non-negative writer-only additive offset on emitted \code{person_id}s
-(numeric up to \code{2^53 - 1}, \code{bit64::integer64}, or base-10 digit string up to \code{2^63 - 1}).}
+\item{personIdOffset}{Non-negative additive offset on emitted \code{person_id}s
+(numeric up to \code{2^53 - 1}, \code{integer64}, or base-10 digit string up to \code{2^63 - 1}).}
 
 \item{allowInt64Keys}{Logical flag; when \code{TRUE}, allows emitted \code{person_id} and
-event primary keys to exceed signed 32-bit \code{INT32_MAX} (\code{2147483647}). Cannot be
-combined with \code{configPath} (set \code{allow_int64_keys} inside the JSON spec instead).}
+event primary keys to exceed \code{2147483647}. Cannot be combined with \code{configPath}.}
 
 \item{backgroundCloud}{Zipf background concept cloud size.}
 
 \item{athenaDir}{Optional compiled Tier-1 Athena Parquet directory (cannot be combined
-with \code{configPath}; set \code{vocab.tier} and \code{vocab.path} inside the JSON spec instead).}
+with \code{configPath}).}
 
 \item{oracle}{Whether to generate the isolated \verb{oracle/} sidecar.}
 
 \item{threads}{Optional Rayon worker thread count (automatically capped at 2 under
 \verb{R CMD check} core limits).}
 
-\item{configPath}{Optional path to a shareable \code{study.json} config file.}
+\item{configPath}{Optional path to a canonical \code{study.json} config file.}
 
-\item{format}{Output format: \code{"duckdb"} (default), \code{"parquet"}, or \code{"sqlite"}.}
+\item{format}{Output format: \code{"duckdb"} (default) or \code{"parquet"}.}
 
-\item{dbPath}{Optional destination path for \code{.duckdb} or \code{.sqlite} file.}
-
-\item{initAchillesTables}{Pre-create lowercase \verb{achilles_*} tables for OHDSI results schemas.}
+\item{dbPath}{Optional destination path for the \code{.duckdb} file.}
 }
 \value{
 An S3 \code{omopsim_dataset} object.
 }
 \description{
 Calls the embedded native Rust engine directly via \code{extendr} and optionally
-materializes the Parquet output into a HADES- and \code{CDMConnector}-ready
-DuckDB or SQLite file.
+materializes the Parquet output into a DuckDB database.
 }
 \examples{
 out <- tempfile("omopsim_gen_")

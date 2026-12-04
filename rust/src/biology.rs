@@ -17,9 +17,9 @@ use crate::hazards::{
     custom_tco_effective_log_hr, death_linear_predictor, dementia_annual_rate, dm2_class_probs_v3,
     dm2_escalation_annual_rate_v3, effective_causal_log_hr, gi_bleed_annual_rate,
     gi_bleed_celecoxib_log_hr, gi_bleed_unobs_extra_v3, htn_annual_rate, htn_class_probs_v3,
-    is_in_acuity_window, lipid_annual_rate, malignancy_annual_rate, negative_control_annual_rate,
-    negative_control_annual_rate_v3, nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn,
-    p_afib_doac_fn_v3, p_afib_treat_fn, p_celecoxib_fn, p_celecoxib_fn_v3, p_ppi_fn,
+    is_in_acuity_window, lipid_annual_rate, malignancy_annual_rate,
+    negative_control_annual_rate_v3, nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn_v3,
+    p_afib_treat_fn, p_celecoxib_fn_v3, p_ppi_fn,
     pathway_override, pneumonia_alpha_daily, pneumonia_base_daily_rate, push_clinical_shock_cuts,
     pvd_annual_rate, sample_hawkes_events_piecewise, sample_piecewise_exp,
     sample_piecewise_gompertz, sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid,
@@ -132,24 +132,15 @@ pub const DRUG_HCTZ: (i32, i32) = (19078106, 974166);
 pub const DRUG_SITAGLIPTIN: (i32, i32) = (1465913, 1580747);
 pub const DRUG_SEMAGLUTIDE: (i32, i32) = (37496844, 793143);
 
-pub const BACKGROUND_DRUGS: [(i32, i32); 6] = [
-    (19020053, 1125315), // acetaminophen 500 MG
-    (40175210, 1501700), // levothyroxine 0.05 MG
-    (19077548, 797399),  // gabapentin 300 MG
-    (19078106, 974166),  // hydrochlorothiazide 25 MG
-    (40185304, 1367500), // losartan 50 MG
-    (19080217, 948078),  // pantoprazole 40 MG
-];
-
-/// `dgp_version >= 3` non-hypertensive background drugs (HCTZ and Losartan moved to native HTN).
-pub const BACKGROUND_DRUGS_V3: [(i32, i32); 4] = [
+/// Non-hypertensive background drugs (HCTZ and Losartan are modeled in native HTN).
+pub const BACKGROUND_DRUGS: [(i32, i32); 4] = [
     (19020053, 1125315), // acetaminophen 500 MG
     (40175210, 1501700), // levothyroxine 0.05 MG
     (19077548, 797399),  // gabapentin 300 MG
     (19080217, 948078),  // pantoprazole 40 MG
 ];
 
-// 27 disjoint short/intermittent companion RxNorm drugs for K=32 syndrome clusters (dgp_version >= 3)
+// 27 disjoint short/intermittent companion RxNorm drugs for K=32 syndrome clusters
 const COMP_HYDROCORTISONE: (i32, i32) = (975168, 975125);
 const COMP_TRIAMCINOLONE: (i32, i32) = (19019893, 903963);
 const COMP_CLOTRIMAZOLE: (i32, i32) = (1000733, 1000632);
@@ -282,8 +273,7 @@ pub struct LatentPerson {
     pub terminal_inpatient: bool,
     pub u: [f64; 5],
     pub u_unobs: f64,
-    /// Additional 3D independent unmeasured confounders (`[CV/vascular, GI/pain, SES]`),
-    /// populated strictly when `spec.dgp_version >= 3` (`[0.0; 3]` in v1/v2).
+    /// Additional 3D independent unmeasured confounders (`[CV/vascular, GI/pain, SES]`).
     pub u_unobs_extra: [f64; 3],
     pub deprivation: f64,
     pub care_seeking: f64,
@@ -299,7 +289,7 @@ pub struct LatentPerson {
     pub provider_iv_dm: f64,
     pub conditions: Vec<LatentCondition>,
     pub treatments: Vec<LatentTreatment>,
-    /// Strictly adapted Layer-1 prodromal acuity episode start days (`dgp_version >= 3`).
+    /// Strictly adapted Layer-1 prodromal acuity episode start days.
     pub acuity_starts: Vec<i32>,
     /// Optional Layer-1 adapted left-knot OU biomarker chain (populated when
     /// `clinical.nonlinear_hazards.enabled == true`).
@@ -451,9 +441,7 @@ pub fn simulate_latent_person(
     rng: &mut Pcg64,
 ) -> LatentPerson {
     let rebind_bio = |r: &mut Pcg64, tag: FeatureTag| {
-        if spec.dgp_version >= 2 {
-            *r = Pcg64::for_person_feature(spec.seed, person_id as u64, StreamDomain::Biology, tag);
-        }
+        *r = Pcg64::for_person_feature(spec.seed, person_id as u64, StreamDomain::Biology, tag);
     };
     rebind_bio(rng, FeatureTag::BioDemographics);
     // -----------------------------------------------------------------------
@@ -537,31 +525,26 @@ pub fn simulate_latent_person(
     // Horizon bounds: inclusive calendar `[cal_start, cal_end]` uses exclusive upper bound
     // `cal_end_excl = cal_end + 1` in continuous-time samplers so `cal_end` itself has full 1-day mass.
     // Mortality is sampled LAST in Stage 5 over `[cal_start + 1, cal_end_excl)` — zero survival-selection collider!
-    let v3 = spec.dgp_version >= 3;
     let cal_end_excl = cal_end.saturating_add(1);
     let lookback_start = (cal_start - 1_825).max(birth_day + 365);
     let adult_start = lookback_start.max(age_gate_day(birth_day, 18.0));
     let age25_start = cal_start.max(age_gate_day(birth_day, 25.0));
     let age55_start = cal_start.max(age_gate_day(birth_day, 55.0));
 
-    // dgp_version >= 3: 4D independent unmeasured confounders & strictly adapted prodromal acuity W_i(t)
-    let u_unobs_extra: [f64; 3] = if v3 {
-        rebind_bio(rng, FeatureTag::BioUnobsExtra);
-        [
-            rng.next_standard_normal(),
-            rng.next_standard_normal(),
-            rng.next_standard_normal(),
-        ]
-    } else {
-        [0.0; 3]
-    };
+    // 4D independent unmeasured confounders & strictly adapted prodromal acuity W_i(t)
+    rebind_bio(rng, FeatureTag::BioUnobsExtra);
+    let u_unobs_extra: [f64; 3] = [
+        rng.next_standard_normal(),
+        rng.next_standard_normal(),
+        rng.next_standard_normal(),
+    ];
     let u_unobs_4 = [
         u_unobs,
         u_unobs_extra[0],
         u_unobs_extra[1],
         u_unobs_extra[2],
     ];
-    let mut acuity_starts: Vec<i32> = if v3 && cal_end_excl > cal_start {
+    let mut acuity_starts: Vec<i32> = if cal_end_excl > cal_start {
         rebind_bio(rng, FeatureTag::BioProdromalAcuity);
         let ac_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &[]);
         let mut ac_intervals = Vec::with_capacity(ac_pts.len());
@@ -883,40 +866,30 @@ pub fn simulate_latent_person(
         let tx_start = d + 7;
         if tx_start <= cal_end {
             bp_drug_start = Some(tx_start);
-            let (is_acei, drug, prop) = if v3 {
-                let age_init = ((i64::from(tx_start) - i64::from(birth_day)) as f64
-                    / DAYS_PER_YEAR)
-                    .max(18.0);
-                let probs = htn_class_probs_v3(
-                    tx_start,
-                    age_init,
-                    is_female,
-                    race_concept_id == RACE_BLACK,
-                    t2dm_day.is_some_and(|td| td <= tx_start),
-                    ckd_day.is_some_and(|cd| cd <= tx_start),
-                    cad_day.is_some_and(|cd| cd <= tx_start),
-                    u,
-                    u_unobs_4,
-                    provider_iv_dm,
-                    spec,
-                );
-                let r_htn = rng.next_uniform_open01();
-                if r_htn < probs[0] {
-                    (true, DRUG_LISINOPRIL, probs[0])
-                } else if r_htn < probs[0] + probs[1] {
-                    (false, DRUG_LOSARTAN, probs[1])
-                } else if r_htn < probs[0] + probs[1] + probs[2] {
-                    (false, DRUG_AMLODIPINE, probs[2])
-                } else {
-                    (false, DRUG_HCTZ, probs[3])
-                }
+            let age_init =
+                ((i64::from(tx_start) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR).max(18.0);
+            let probs = htn_class_probs_v3(
+                tx_start,
+                age_init,
+                is_female,
+                race_concept_id == RACE_BLACK,
+                t2dm_day.is_some_and(|td| td <= tx_start),
+                ckd_day.is_some_and(|cd| cd <= tx_start),
+                cad_day.is_some_and(|cd| cd <= tx_start),
+                u,
+                u_unobs_4,
+                provider_iv_dm,
+                spec,
+            );
+            let r_htn = rng.next_uniform_open01();
+            let (is_acei, drug, prop) = if r_htn < probs[0] {
+                (true, DRUG_LISINOPRIL, probs[0])
+            } else if r_htn < probs[0] + probs[1] {
+                (false, DRUG_LOSARTAN, probs[1])
+            } else if r_htn < probs[0] + probs[1] + probs[2] {
+                (false, DRUG_AMLODIPINE, probs[2])
             } else {
-                let acei = rng.next_bernoulli(0.62);
-                if acei {
-                    (true, DRUG_LISINOPRIL, 0.62)
-                } else {
-                    (false, DRUG_AMLODIPINE, 0.38)
-                }
+                (false, DRUG_HCTZ, probs[3])
             };
             let mut htn_stop = cal_end;
             let mut arb_switch: Option<i32> = None;
@@ -993,111 +966,71 @@ pub fn simulate_latent_person(
                 true_log_hr: 0.0,
             });
         }
-        if v3 {
-            let esc_start = d.saturating_add(60);
-            if esc_start < cal_end_excl {
-                let mut esc_cuts = Vec::with_capacity(2);
-                if let Some(hd) = htn_day {
-                    esc_cuts.push(hd);
-                }
-                if let Some(cd) = cad_day {
-                    esc_cuts.push(cd);
-                }
-                if let Some(second_start) = sample_pw(
-                    rng,
-                    esc_start,
-                    cal_end_excl,
-                    cal_start,
-                    birth_day,
-                    18.0,
-                    &esc_cuts,
-                    |s, _| {
-                        dm2_escalation_annual_rate_v3(
-                            u,
-                            htn_day.is_some_and(|hd| s >= hd),
-                            cad_day.is_some_and(|cd| s >= cd),
-                            u_unobs_4,
-                            spec,
-                        )
-                    },
-                ) {
-                    dm2_start_day = Some(second_start);
-                    let age_sec = ((i64::from(second_start) - i64::from(birth_day)) as f64
-                        / DAYS_PER_YEAR)
-                        .max(18.0);
-                    let probs = dm2_class_probs_v3(
-                        second_start,
-                        age_sec,
-                        is_female,
-                        cad_day.is_some_and(|cd| cd <= second_start),
-                        afib_day.is_some_and(|ad| ad <= second_start),
-                        ckd_day.is_some_and(|cd| cd <= second_start),
-                        deprivation,
-                        u,
-                        u_unobs_4,
-                        provider_iv_dm,
-                        spec,
-                    );
-                    let r_dm = rng.next_uniform_open01();
-                    let (drug2, prop) = if r_dm < probs[0] {
-                        (DRUG_EMPAGLIFLOZIN, probs[0])
-                    } else if r_dm < probs[0] + probs[1] {
-                        (DRUG_SEMAGLUTIDE, probs[1])
-                    } else if r_dm < probs[0] + probs[1] + probs[2] {
-                        (DRUG_SITAGLIPTIN, probs[2])
-                    } else {
-                        (DRUG_GLIPIZIDE, probs[3])
-                    };
-                    treatments.push(LatentTreatment {
-                        pathway: Cow::Borrowed("cardiometabolic_renal"),
-                        drug_concept_id: drug2.0,
-                        ingredient_concept_id: drug2.1,
-                        start_day: second_start,
-                        stop_day: cal_end,
-                        stop_exclusive: false,
-                        days_supply: 30,
-                        true_propensity: Some(prop),
-                        true_log_hr: 0.0,
-                    });
-                }
+        let esc_start = d.saturating_add(60);
+        if esc_start < cal_end_excl {
+            let mut esc_cuts = Vec::with_capacity(2);
+            if let Some(hd) = htn_day {
+                esc_cuts.push(hd);
             }
-        } else {
-            let second_start = d + 180;
-            if second_start <= cal_end {
-                let prior_htn = htn_day.is_some_and(|hd| hd <= second_start);
-                let p_second = sigmoid(
-                    -1.25
-                        + if prior_htn { 0.35 } else { 0.0 }
-                        + 0.40 * spec.clinical.unmeasured_confounding * u_unobs,
+            if let Some(cd) = cad_day {
+                esc_cuts.push(cd);
+            }
+            if let Some(second_start) = sample_pw(
+                rng,
+                esc_start,
+                cal_end_excl,
+                cal_start,
+                birth_day,
+                18.0,
+                &esc_cuts,
+                |s, _| {
+                    dm2_escalation_annual_rate_v3(
+                        u,
+                        htn_day.is_some_and(|hd| s >= hd),
+                        cad_day.is_some_and(|cd| s >= cd),
+                        u_unobs_4,
+                        spec,
+                    )
+                },
+            ) {
+                dm2_start_day = Some(second_start);
+                let age_sec = ((i64::from(second_start) - i64::from(birth_day)) as f64
+                    / DAYS_PER_YEAR)
+                    .max(18.0);
+                let probs = dm2_class_probs_v3(
+                    second_start,
+                    age_sec,
+                    is_female,
+                    cad_day.is_some_and(|cd| cd <= second_start),
+                    afib_day.is_some_and(|ad| ad <= second_start),
+                    ckd_day.is_some_and(|cd| cd <= second_start),
+                    deprivation,
+                    u,
+                    u_unobs_4,
+                    provider_iv_dm,
+                    spec,
                 );
-                if rng.next_bernoulli(p_second) {
-                    dm2_start_day = Some(second_start);
-                    let sglt2_p = sigmoid(
-                        -0.4 + 0.45 * provider_iv_dm
-                            + if second_start > ymd_to_days(2020, 1, 1) {
-                                0.8
-                            } else {
-                                0.0
-                            },
-                    );
-                    let is_sglt2 = rng.next_bernoulli(sglt2_p);
-                    let drug2 = if is_sglt2 {
-                        DRUG_EMPAGLIFLOZIN
-                    } else {
-                        DRUG_GLIPIZIDE
-                    };
-                    treatments.push(LatentTreatment {
-                        pathway: Cow::Borrowed("cardiometabolic_renal"),
-                        drug_concept_id: drug2.0,
-                        ingredient_concept_id: drug2.1,
-                        start_day: second_start,
-                        stop_day: cal_end,
-                        stop_exclusive: false,
-                        days_supply: 30,
-                        true_propensity: Some(if is_sglt2 { sglt2_p } else { 1.0 - sglt2_p }),
-                        true_log_hr: 0.0,
-                    });
-                }
+                let r_dm = rng.next_uniform_open01();
+                let (drug2, prop) = if r_dm < probs[0] {
+                    (DRUG_EMPAGLIFLOZIN, probs[0])
+                } else if r_dm < probs[0] + probs[1] {
+                    (DRUG_SEMAGLUTIDE, probs[1])
+                } else if r_dm < probs[0] + probs[1] + probs[2] {
+                    (DRUG_SITAGLIPTIN, probs[2])
+                } else {
+                    (DRUG_GLIPIZIDE, probs[3])
+                };
+                treatments.push(LatentTreatment {
+                    pathway: Cow::Borrowed("cardiometabolic_renal"),
+                    drug_concept_id: drug2.0,
+                    ingredient_concept_id: drug2.1,
+                    start_day: second_start,
+                    stop_day: cal_end,
+                    stop_exclusive: false,
+                    days_supply: 30,
+                    true_propensity: Some(prop),
+                    true_log_hr: 0.0,
+                });
             }
         }
     }
@@ -1136,20 +1069,16 @@ pub fn simulate_latent_person(
             spec,
         );
         if rng.next_bernoulli(p_treat) {
-            let p_doac = if v3 {
-                p_afib_doac_fn_v3(
-                    init_day,
-                    age_init,
-                    ckd_day.is_some_and(|cd| cd <= init_day),
-                    ulcer_day.is_some_and(|ud| ud <= init_day),
-                    deprivation,
-                    u_unobs_4,
-                    provider_iv_anticoag,
-                    spec,
-                )
-            } else {
-                p_afib_doac_fn(init_day, provider_iv_anticoag)
-            };
+            let p_doac = p_afib_doac_fn_v3(
+                init_day,
+                age_init,
+                ckd_day.is_some_and(|cd| cd <= init_day),
+                ulcer_day.is_some_and(|ud| ud <= init_day),
+                deprivation,
+                u_unobs_4,
+                provider_iv_anticoag,
+                spec,
+            );
             let is_doac = rng.next_bernoulli(p_doac);
             let drug = if is_doac {
                 if rng.next_bernoulli(0.60) {
@@ -1246,27 +1175,15 @@ pub fn simulate_latent_person(
             let prior_ulcer = ulcer_day.is_some_and(|ud| ud <= init_day);
             let prior_htn = htn_day.is_some_and(|hd| hd <= init_day);
             let prior_cad = cad_day.is_some_and(|cd| cd <= init_day);
-            let p_celecoxib = if v3 {
-                p_celecoxib_fn_v3(
-                    age_init,
-                    prior_ulcer,
-                    prior_htn,
-                    prior_cad,
-                    u_unobs_4,
-                    provider_iv_nsaid,
-                    spec,
-                )
-            } else {
-                p_celecoxib_fn(
-                    age_init,
-                    prior_ulcer,
-                    prior_htn,
-                    prior_cad,
-                    u_unobs,
-                    provider_iv_nsaid,
-                    spec,
-                )
-            };
+            let p_celecoxib = p_celecoxib_fn_v3(
+                age_init,
+                prior_ulcer,
+                prior_htn,
+                prior_cad,
+                u_unobs_4,
+                provider_iv_nsaid,
+                spec,
+            );
             let is_celecoxib = rng.next_bernoulli(p_celecoxib);
             let drug = if is_celecoxib {
                 DRUG_CELECOXIB
@@ -1539,11 +1456,9 @@ pub fn simulate_latent_person(
         }
     };
     let push_acuity_cuts = |cuts: &mut Vec<i32>| {
-        if v3 {
-            for &a in &acuity_starts {
-                cuts.push(a);
-                cuts.push(a.saturating_add(ACUITY_DURATION_DAYS));
-            }
+        for &a in &acuity_starts {
+            cuts.push(a);
+            cuts.push(a.saturating_add(ACUITY_DURATION_DAYS));
         }
     };
     let ami_unobs_mult = ami_unobs_extra_v3(u_unobs_4, spec).exp();
@@ -1584,7 +1499,7 @@ pub fn simulate_latent_person(
                 * ami_unobs_mult
                 * acuity_hazard_multiplier(
                     AcuityTarget::Ami,
-                    v3 && is_in_acuity_window(&acuity_starts, s),
+                    is_in_acuity_window(&acuity_starts, s),
                 )
         },
     );
@@ -1621,7 +1536,7 @@ pub fn simulate_latent_person(
             chf_annual_rate(u, age, ami_day.is_some_and(|ad| s >= ad), spec)
                 * acuity_hazard_multiplier(
                     AcuityTarget::Chf,
-                    v3 && is_in_acuity_window(&acuity_starts, s),
+                    is_in_acuity_window(&acuity_starts, s),
                 )
         },
     );
@@ -1742,7 +1657,7 @@ pub fn simulate_latent_person(
                 * stroke_unobs_mult
                 * acuity_hazard_multiplier(
                     AcuityTarget::Stroke,
-                    v3 && is_in_acuity_window(&acuity_starts, s),
+                    is_in_acuity_window(&acuity_starts, s),
                 )
         },
     );
@@ -1822,7 +1737,7 @@ pub fn simulate_latent_person(
                 * gi_unobs_mult
                 * acuity_hazard_multiplier(
                     AcuityTarget::GiBleed,
-                    v3 && is_in_acuity_window(&acuity_starts, s),
+                    is_in_acuity_window(&acuity_starts, s),
                 ),
         });
     }
@@ -1879,7 +1794,7 @@ pub fn simulate_latent_person(
             ) * clinical_shock_multiplier(spec, "respiratory_infection", s)
                 * acuity_hazard_multiplier(
                     AcuityTarget::Pneumonia,
-                    v3 && is_in_acuity_window(&acuity_starts, s),
+                    is_in_acuity_window(&acuity_starts, s),
                 ),
         });
     }
@@ -1943,11 +1858,14 @@ pub fn simulate_latent_person(
             nc_intervals.push(HazardInterval {
                 start_day: s,
                 end_day: e,
-                annual_rate: if v3 {
-                    negative_control_annual_rate_v3(idx, age, care_seeking, u, u_unobs_4, spec)
-                } else {
-                    negative_control_annual_rate(idx, age, care_seeking, u[4], u_unobs, spec)
-                },
+                annual_rate: negative_control_annual_rate_v3(
+                    idx,
+                    age,
+                    care_seeking,
+                    u,
+                    u_unobs_4,
+                    spec,
+                ),
             });
         }
         if let Some(d) = sample_piecewise_exp(rng, &nc_intervals) {
@@ -1955,9 +1873,9 @@ pub fn simulate_latent_person(
         }
     }
 
-    // 4g. Background Condition Cloud (v3 orthogonal-domain K=32 clusters or v1/v2 Zipf) & Background Drugs
+    // 4g. Background Condition Cloud (orthogonal-domain K=32 clusters or Zipf fallback when cluster_str == 0) & Background Drugs
     let cluster_str = spec.clinical.background_cluster_strength.unwrap_or(1.0);
-    if v3 && bg_cloud_size > 0 && cal_end_excl > cal_start && cluster_str > 1e-12 {
+    if bg_cloud_size > 0 && cal_end_excl > cal_start && cluster_str > 1e-12 {
         rebind_bio(rng, FeatureTag::BioSyndromeClusters);
         const K_CLUSTERS: usize = 32;
         let mut z_dom = [0.0_f64; K_CLUSTERS];
@@ -2129,12 +2047,12 @@ pub fn simulate_latent_person(
                 let bg_cid = BG_COND_BASE_ID + idx as i32;
                 let resolved_cid = vocab.background_concept_id(idx).unwrap_or(bg_cid);
                 if nc_pool_set.contains(&resolved_cid)
-                    || (v3 && vocab.is_pathway_or_descendant(resolved_cid))
+                    || vocab.is_pathway_or_descendant(resolved_cid)
                 {
                     continue;
                 }
-                // In Tier-0 dgp_version >= 2, never collide background draws with mimic slots 1190..=1193
-                if !vocab.is_external() && spec.dgp_version >= 2 && (1190..=1193).contains(&idx) {
+                // In Tier-0, never collide background draws with mimic slots 1190..=1193
+                if !vocab.is_external() && (1190..=1193).contains(&idx) {
                     continue;
                 }
                 add_cond(
@@ -2154,12 +2072,7 @@ pub fn simulate_latent_person(
 
     rebind_bio(rng, FeatureTag::BioBackgroundDrugs);
     let bg_scale = (0.20 * age_std_start + 0.25 * care_seeking).exp();
-    let bg_drugs: &[(i32, i32)] = if v3 {
-        &BACKGROUND_DRUGS_V3
-    } else {
-        &BACKGROUND_DRUGS
-    };
-    for (idx, &bg_drug) in bg_drugs.iter().enumerate() {
+    for (idx, &bg_drug) in BACKGROUND_DRUGS.iter().enumerate() {
         let rate = (0.025 / ((idx as f64) + 1.2)) * bg_scale;
         if let Some(d) = sample_piecewise_exp(
             rng,

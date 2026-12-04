@@ -29,15 +29,10 @@ omopsimMarginalEffect(
 
 \item{horizonDays}{Positive numeric forward horizon in days (default \code{365}).}
 
-\item{threads}{Optional Rayon worker thread count (automatically capped at 2 under
-\verb{R CMD check} core limits).}
+\item{threads}{Optional Rayon worker thread count (capped at 2 under \verb{R CMD check}).}
 }
 \value{
-Named list of marginal causal effect summaries including \code{outcome},
-\code{treat_1}, \code{treat_0}, \code{n_alive_at_index}, \code{horizon_days}, \code{mean_risk_treated},
-\code{mean_risk_comparator}, \code{marginal_rd}, \code{marginal_rr}, \code{marginal_log_rr},
-\code{rmst_treated}, \code{rmst_comparator}, \code{rmst_diff}, \code{pseudo_true_marginal_cox_hr},
-and \code{pseudo_true_marginal_log_hr}.
+Named list of marginal causal effect summaries.
 }
 \description{
 Computes counterfactual cohort-level marginal risk difference (\code{marginal_rd}),
@@ -47,17 +42,11 @@ and pseudo-true marginal Cox hazard ratio directly in-process via \code{extendr}
 \examples{
 out <- tempfile("omopsim_me_")
 ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
-cohort <- data.frame(
-  person_id = 1:20,
-  cohort_start_date = as.Date("2018-01-01")
-)
+cohort <- data.frame(person_id = 1:20, cohort_start_date = as.Date("2018-01-01"))
 me <- omopsimMarginalEffect(
-  ds, cohort,
-  outcome = "gi_bleed",
-  treat1 = "celecoxib",
-  treat0 = "non_selective_nsaid",
-  horizonDays = 365,
-  threads = 1L
+  ds, cohort, outcome = "gi_bleed",
+  treat1 = "celecoxib", treat0 = "non_selective_nsaid",
+  horizonDays = 365, threads = 1L
 )
 me$marginal_rd
 unlink(out, recursive = TRUE)

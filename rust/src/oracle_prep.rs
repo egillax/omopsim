@@ -22,11 +22,11 @@ use crate::biology::{
     DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::oracle::{
-    OracleCohortView, FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID,
-    FLAG_FEMALE, FLAG_HAS_AFIB, FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD,
-    FLAG_HAS_COPD, FLAG_HAS_DEMENTIA, FLAG_HAS_DEPRESSION, FLAG_HAS_HTN, FLAG_HAS_LIPID,
-    FLAG_HAS_MALIG, FLAG_HAS_NAUSEA, FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC, FLAG_HAS_STROKE,
-    FLAG_HAS_T2DM, FLAG_HAS_ULCER, FLAG_ON_PPI, NO_DAY,
+    FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID, FLAG_FEMALE, FLAG_HAS_AFIB,
+    FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD, FLAG_HAS_COPD, FLAG_HAS_DEMENTIA,
+    FLAG_HAS_DEPRESSION, FLAG_HAS_HTN, FLAG_HAS_LIPID, FLAG_HAS_MALIG, FLAG_HAS_NAUSEA,
+    FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC, FLAG_HAS_STROKE, FLAG_HAS_T2DM, FLAG_HAS_ULCER,
+    FLAG_ON_PPI, NO_DAY,
 };
 use crate::spec::SimulationSpec;
 
@@ -87,59 +87,14 @@ pub struct OwnedOracleCohort {
 }
 
 impl OwnedOracleCohort {
-    pub fn as_view(&self) -> OracleCohortView<'_> {
-        OracleCohortView {
-            person_ids: &self.person_ids,
-            birth_days: &self.birth_days,
-            index_days: &self.index_days,
-            u1: &self.u1,
-            u2: &self.u2,
-            u3: &self.u3,
-            u4: &self.u4,
-            u5: &self.u5,
-            u_unobs: &self.u_unobs,
-            u_unobs_2: Some(&self.u_unobs_2),
-            u_unobs_3: Some(&self.u_unobs_3),
-            u_unobs_4: Some(&self.u_unobs_4),
-            deprivation: &self.deprivation,
-            care_seeking: &self.care_seeking,
-            adherence_pdc: &self.adherence_pdc,
-            provider_iv_nsaid: &self.provider_iv_nsaid,
-            provider_iv_anticoag: &self.provider_iv_anticoag,
-            state_flags: &self.state_flags,
-            nsaid_arm: &self.nsaid_arm,
-            anticoag_arm: &self.anticoag_arm,
-            last_gi_days: &self.last_gi_days,
-            last_ami_days: &self.last_ami_days,
-            last_stroke_days: &self.last_stroke_days,
-            last_sepsis_days: &self.last_sepsis_days,
-            last_covid_days: &self.last_covid_days,
-            last_flu_days: &self.last_flu_days,
-            last_pneum_days: &self.last_pneum_days,
-            prior_counts: &self.prior_counts,
-            hawkes_trigger_sum: &self.hawkes_trigger_sum,
-            htn_onset_days: Some(&self.htn_onset_days),
-            t2dm_onset_days: Some(&self.t2dm_onset_days),
-            ckd_onset_days: Some(&self.ckd_onset_days),
-            afib_onset_days: Some(&self.afib_onset_days),
-            oa_onset_days: Some(&self.oa_onset_days),
-            htn_rec_days: Some(&self.htn_rec_days),
-            t2dm_rec_days: Some(&self.t2dm_rec_days),
-            afib_rec_days: Some(&self.afib_rec_days),
-            oa_rec_days: Some(&self.oa_rec_days),
-            dep_onset_days: Some(&self.dep_onset_days),
-            dep_rec_days: Some(&self.dep_rec_days),
-            last_sccs_ev_days: Some(&self.last_sccs_ev_days),
-            sccs_recent_ev_days: Some(&self.sccs_recent_ev_days),
-            sccs_recent_exp_days: Some(&self.sccs_recent_exp_days),
-            bp_drug_start_days: Some(&self.bp_drug_start_days),
-            met_start_days: Some(&self.met_start_days),
-            dm2_start_days: Some(&self.dm2_start_days),
-            nsaid_start_days: Some(&self.nsaid_start_days),
-            anticoag_start_days: Some(&self.anticoag_start_days),
-            custom_tco_arm: Some(&self.custom_tco_arm),
-            custom_tco_start_days: Some(&self.custom_tco_start_days),
-        }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.person_ids.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.person_ids.is_empty()
     }
 }
 
@@ -173,17 +128,7 @@ pub fn read_oracle_metadata(oracle_dir: &Path) -> Result<OracleParquetMeta, Stri
         .and_then(|c| c.as_any().downcast_ref::<StringArray>())
         .ok_or("missing Utf8 column spec_json in oracle_metadata.parquet")?;
     let spec_json = spec_col.value(0).to_string();
-    let mut spec = SimulationSpec::parse_and_validate(&spec_json)?;
-    // Preserve legacy v0.1 metadata parity: pre-v0.2 oracle_metadata.parquet files lack both the
-    // `dgp_version` column and the `"dgp_version"` key inside `spec_json` -> treat as v1.
-    if batch.column_by_name("dgp_version").is_none()
-        && serde_json::from_str::<serde_json::Value>(&spec_json)
-            .ok()
-            .and_then(|v| v.as_object().map(|m| !m.contains_key("dgp_version")))
-            .unwrap_or(false)
-    {
-        spec.dgp_version = 1;
-    }
+    let spec = SimulationSpec::parse_and_validate(&spec_json)?;
 
     let nc_concepts: Vec<i32> = if let Some(nc_col) = batch
         .column_by_name("negative_control_concepts_json")
@@ -389,13 +334,16 @@ pub fn prepare_oracle_cohort_from_parquet(
                 .ok_or("missing u_unobs")?;
             let col_uu2 = batch
                 .column_by_name("u_unobs_2")
-                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .ok_or("missing u_unobs_2")?;
             let col_uu3 = batch
                 .column_by_name("u_unobs_3")
-                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .ok_or("missing u_unobs_3")?;
             let col_uu4 = batch
                 .column_by_name("u_unobs_4")
-                .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .ok_or("missing u_unobs_4")?;
             let col_dep = batch
                 .column_by_name("deprivation")
                 .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
@@ -438,15 +386,9 @@ pub fn prepare_oracle_cohort_from_parquet(
                     cohort.u4[r] = col_u4.value(i);
                     cohort.u5[r] = col_u5.value(i);
                     cohort.u_unobs[r] = col_uu.value(i);
-                    if let Some(c) = col_uu2 {
-                        cohort.u_unobs_2[r] = c.value(i);
-                    }
-                    if let Some(c) = col_uu3 {
-                        cohort.u_unobs_3[r] = c.value(i);
-                    }
-                    if let Some(c) = col_uu4 {
-                        cohort.u_unobs_4[r] = c.value(i);
-                    }
+                    cohort.u_unobs_2[r] = col_uu2.value(i);
+                    cohort.u_unobs_3[r] = col_uu3.value(i);
+                    cohort.u_unobs_4[r] = col_uu4.value(i);
                     cohort.deprivation[r] = col_dep.value(i);
                     cohort.care_seeking[r] = col_cs.value(i);
                     cohort.adherence_pdc[r] = col_pdc.value(i);

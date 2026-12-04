@@ -2,7 +2,7 @@
 
 Generates realistic longitudinal drug-utilization dynamics (class switching, dose
 titration, stockpiling, and refill-gap noise) on a ``claims`` site pinned to
-``dgp_version = 2``, and benchmarks observed OMOP CDM estimators against exact
+``dgp_version = 3``, and benchmarks observed OMOP CDM estimators against exact
 ``OracleHandle.true_drug_utilization()`` Layer-1 ground truth:
 
 1. 30-day vs 90-day permissible refill-gap persistence estimators at 180d and 365d
@@ -268,7 +268,7 @@ def run_dus_bench(
         n: Synthetic claims population size per seed.
 
     Returns:
-        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
+        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 3``.
     """
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()

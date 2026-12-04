@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
 import tempfile
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -14,23 +12,25 @@ from typing import Any, Self
 
 import duckdb
 
-from omopsim import _rust
 from omopsim._errors import SpecificationError, VocabularyError
 from omopsim._spec import (
     DEFAULT_DGP_VERSION,
     SPEC_SCHEMA_VERSION,
     DgpVersion,
     canonical_spec_json,
-    dump_toml,
+    read_config_file,
+    require_bool,
+    validate_dgp_version,
+    validate_u64_seed,
+    write_config_file,
 )
+from omopsim._spec import native as _native
 from omopsim.clinical import ClinicalModel
 from omopsim.io import (
     CdmVersion,
-    SqliteDateFormat,
     copy_vocab_to_cdm,
     load_parquet_into_duckdb,
     load_parquet_into_postgresql,
-    load_parquet_into_sqlite,
 )
 from omopsim.oracle import OracleHandle
 from omopsim.population import Population
@@ -131,31 +131,6 @@ class SimulationRun:
             overwrite=overwrite,
         )
 
-    def to_sqlite(
-        self,
-        path: str | Path = ":memory:",
-        *,
-        oracle_path: str | Path | None = None,
-        include_vocab: bool = True,
-        init_achilles_tables: bool = False,
-        create_indexes: bool = True,
-        date_format: SqliteDateFormat = "unix_epoch",
-        overwrite: bool = True,
-        batch_size: int = 65_536,
-    ) -> sqlite3.Connection:
-        """Materialize the generated pure-OMOP CDM into an Eunomia-compatible SQLite database."""
-        return load_parquet_into_sqlite(
-            self.parquet_dir,
-            path,
-            oracle_path=oracle_path,
-            include_vocab=include_vocab,
-            init_achilles_tables=init_achilles_tables,
-            create_indexes=create_indexes,
-            date_format=date_format,
-            overwrite=overwrite,
-            batch_size=batch_size,
-        )
-
     def to_postgresql(
         self,
         url: str,
@@ -200,9 +175,7 @@ class Simulation:
         site: Layer-2 healthcare-system observation lens (``gp``, ``claims``, ``ehr``, ``linked``).
         vocab: Vocabulary tier (defaults to zero-download ``Vocab.core()``).
         cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
-        dgp_version: DGP reproducibility version (``1`` = frozen v0.1 single-stream RNG;
-            ``2`` = keyed per-feature RNG substreams; ``3`` = current default with expanded
-            clinical breadth, informative lab ordering, and site demographic profiles).
+        dgp_version: DGP reproducibility version (only ``3`` is supported).
         seed: Master deterministic 64-bit RNG seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
         allow_int64_keys: If ``False`` (default), enforce ``int32``-safe sequential primary keys
@@ -224,21 +197,8 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if (
-            isinstance(self.dgp_version, bool)
-            or not isinstance(self.dgp_version, int)
-            or self.dgp_version not in (1, 2, 3)
-        ):
-            raise SpecificationError(
-                f"Simulation.dgp_version must be 1, 2, or 3, got {self.dgp_version!r}"
-            )
-        if (
-            isinstance(self.seed, bool)
-            or not isinstance(self.seed, int)
-            or self.seed < 0
-            or self.seed >= (1 << 64)
-        ):
-            raise SpecificationError(f"Simulation.seed must be a u64 integer, got {self.seed!r}")
+        validate_dgp_version(self.dgp_version, "Simulation.dgp_version")
+        validate_u64_seed(self.seed, "Simulation.seed")
         if (
             isinstance(self.chunk_size, bool)
             or not isinstance(self.chunk_size, int)
@@ -248,10 +208,7 @@ class Simulation:
             raise SpecificationError(
                 f"Simulation.chunk_size must be in 1..={_MAX_CHUNK_SIZE}, got {self.chunk_size!r}"
             )
-        if not isinstance(self.allow_int64_keys, bool):
-            raise SpecificationError(
-                f"Simulation.allow_int64_keys must be a bool, got {self.allow_int64_keys!r}"
-            )
+        require_bool(self.allow_int64_keys, "Simulation.allow_int64_keys")
         if not self.allow_int64_keys and self.population.person_id_offset + self.population.n > (
             (1 << 31) - 1
         ):
@@ -290,7 +247,7 @@ class Simulation:
         """Serialize and validate the canonical JSON specification through Rust."""
         raw = canonical_spec_json(self.to_spec_dict())
         try:
-            canon, _ = _rust.canonical_spec_and_sha256(raw)
+            canon, _ = _native.canonical_spec_and_sha256(raw)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
         return canon
@@ -299,7 +256,7 @@ class Simulation:
         """Return the deterministic SHA-256 hex digest of this simulation spec."""
         raw = canonical_spec_json(self.to_spec_dict())
         try:
-            _, digest = _rust.canonical_spec_and_sha256(raw)
+            _, digest = _native.canonical_spec_and_sha256(raw)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
         return digest
@@ -309,7 +266,7 @@ class Simulation:
         spec_json = self.to_spec_json()
         vocab_dir = None if self.vocab.tier == "core" else str(self._resolve_vocab_dir())
         try:
-            return _rust.compute_bio_spec_sha256(spec_json, vocab_dir)
+            return _native.compute_bio_spec_sha256(spec_json, vocab_dir)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
 
@@ -319,53 +276,12 @@ class Simulation:
 
     def to_config(self, path: str | Path) -> Path:
         """Write this simulation configuration to a shareable ``.json`` or ``.toml`` file."""
-        dst = Path(path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.to_config_dict()
-        suffix = dst.suffix.lower()
-        if suffix == ".json":
-            dst.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        elif suffix == ".toml":
-            dst.write_text(dump_toml(payload), encoding="utf-8")
-        else:
-            raise SpecificationError(
-                f"Unsupported config file extension {dst.suffix!r}; expected '.json' or '.toml'"
-            )
-        return dst
+        return write_config_file(path, self.to_config_dict())
 
     @classmethod
     def from_config(cls, source: str | Path | dict[str, Any]) -> Simulation:
         """Load and validate a ``Simulation`` from a ``.json`` / ``.toml`` file or dictionary."""
-        if isinstance(source, dict):
-            data = source
-        else:
-            src_path = Path(source)
-            if not src_path.is_file():
-                raise FileNotFoundError(f"Simulation config file not found: {src_path}")
-            suffix = src_path.suffix.lower()
-            raw_bytes = src_path.read_bytes()
-            if suffix == ".json":
-                try:
-                    loaded = json.loads(raw_bytes.decode("utf-8"))
-                except Exception as exc:
-                    raise SpecificationError(
-                        f"Invalid JSON simulation config {src_path}: {exc}"
-                    ) from exc
-            elif suffix == ".toml":
-                try:
-                    loaded = tomllib.loads(raw_bytes.decode("utf-8"))
-                except Exception as exc:
-                    raise SpecificationError(
-                        f"Invalid TOML simulation config {src_path}: {exc}"
-                    ) from exc
-            else:
-                raise SpecificationError(
-                    f"Unsupported config file extension {src_path.suffix!r}; "
-                    "expected '.json' or '.toml'"
-                )
-            if not isinstance(loaded, dict):
-                raise SpecificationError(f"Simulation config in {src_path} must be a mapping")
-            data = loaded
+        data = read_config_file(source, kind="Simulation")
 
         if "schema_version" in data:
             sv = data["schema_version"]
@@ -403,12 +319,12 @@ class Simulation:
         else:
             raise SpecificationError("config 'vocab' must be a mapping")
 
-        raw_dgp = data.get("dgp_version", DEFAULT_DGP_VERSION)
-        raw_allow_i64 = data.get("allow_int64_keys", False)
-        if not isinstance(raw_allow_i64, bool):
-            raise SpecificationError(
-                f"config 'allow_int64_keys' must be a boolean, got {raw_allow_i64!r}"
-            )
+        raw_dgp = validate_dgp_version(
+            data.get("dgp_version", DEFAULT_DGP_VERSION), "Simulation.dgp_version"
+        )
+        raw_allow_i64 = require_bool(
+            data.get("allow_int64_keys", False), "config 'allow_int64_keys'"
+        )
         return cls(
             population=pop,
             clinical=clin,
@@ -430,6 +346,41 @@ class Simulation:
                 f"{self.vocab.path}"
             )
         return self.vocab.path
+
+    def _run_native_into(
+        self,
+        target_dir: Path,
+        *,
+        spec_json: str,
+        digest: str,
+        vocab_dir: Path,
+        native_vocab_dir: str | None,
+        oracle: bool,
+        num_threads: int | None,
+    ) -> dict[str, int]:
+        try:
+            row_counts = _native.generate_parquet(
+                spec_json,
+                digest,
+                str(target_dir),
+                vocab_dir=native_vocab_dir,
+                oracle=oracle,
+                num_threads=num_threads,
+            )
+        except ValueError as exc:
+            raise SpecificationError(str(exc)) from exc
+        if self.vocab.tier == "core":
+            _native.write_core_vocab_parquet(
+                str(target_dir / "cdm"), is_v55=(self.cdm_version == "5.5")
+            )
+        else:
+            copy_vocab_to_cdm(
+                vocab_dir,
+                target_dir / "cdm",
+                cdm_version=self.cdm_version,
+                allow_hardlink=True,
+            )
+        return row_counts
 
     def generate(
         self,
@@ -460,7 +411,7 @@ class Simulation:
         native_vocab_dir = None if self.vocab.tier == "core" else str(vocab_dir)
         raw_spec = canonical_spec_json(self.to_spec_dict())
         try:
-            spec_json, digest = _rust.canonical_spec_and_sha256(raw_spec)
+            spec_json, digest = _native.canonical_spec_and_sha256(raw_spec)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
 
@@ -469,28 +420,15 @@ class Simulation:
             temp_dir = tempfile.TemporaryDirectory(prefix="omopsim_")
             target_dir = Path(temp_dir.name)
             try:
-                try:
-                    row_counts = _rust.generate_parquet(
-                        spec_json,
-                        digest,
-                        str(target_dir),
-                        vocab_dir=native_vocab_dir,
-                        oracle=oracle,
-                        num_threads=num_threads,
-                    )
-                except ValueError as exc:
-                    raise SpecificationError(str(exc)) from exc
-                if self.vocab.tier == "core":
-                    _rust.write_core_vocab_parquet(
-                        str(target_dir / "cdm"), is_v55=(self.cdm_version == "5.5")
-                    )
-                else:
-                    copy_vocab_to_cdm(
-                        vocab_dir,
-                        target_dir / "cdm",
-                        cdm_version=self.cdm_version,
-                        allow_hardlink=True,
-                    )
+                row_counts = self._run_native_into(
+                    target_dir,
+                    spec_json=spec_json,
+                    digest=digest,
+                    vocab_dir=vocab_dir,
+                    native_vocab_dir=native_vocab_dir,
+                    oracle=oracle,
+                    num_threads=num_threads,
+                )
             except Exception:
                 temp_dir.cleanup()
                 raise
@@ -519,28 +457,15 @@ class Simulation:
                 tempfile.mkdtemp(prefix=f".{target_dir.name}_stage_", dir=target_dir.parent)
             )
             try:
-                try:
-                    row_counts = _rust.generate_parquet(
-                        spec_json,
-                        digest,
-                        str(stage_dir),
-                        vocab_dir=native_vocab_dir,
-                        oracle=oracle,
-                        num_threads=num_threads,
-                    )
-                except ValueError as exc:
-                    raise SpecificationError(str(exc)) from exc
-                if self.vocab.tier == "core":
-                    _rust.write_core_vocab_parquet(
-                        str(stage_dir / "cdm"), is_v55=(self.cdm_version == "5.5")
-                    )
-                else:
-                    copy_vocab_to_cdm(
-                        vocab_dir,
-                        stage_dir / "cdm",
-                        cdm_version=self.cdm_version,
-                        allow_hardlink=True,
-                    )
+                row_counts = self._run_native_into(
+                    stage_dir,
+                    spec_json=spec_json,
+                    digest=digest,
+                    vocab_dir=vocab_dir,
+                    native_vocab_dir=native_vocab_dir,
+                    oracle=oracle,
+                    num_threads=num_threads,
+                )
 
                 if not target_dir.exists():
                     stage_dir.rename(target_dir)

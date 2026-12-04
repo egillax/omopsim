@@ -20,6 +20,7 @@ from pathlib import Path
 import duckdb
 
 from omopsim._errors import VocabularyError
+from omopsim._spec import sql_path as _sql_path
 
 # Required and optional standard Athena vocabulary CSVs (case-insensitive matching)
 _REQUIRED_ATHENA_TABLES: tuple[str, ...] = (
@@ -210,10 +211,6 @@ class CompiledAthenaSummary:
     leaf_mappings_count: int
     background_concepts_count: int
     drug_leaf_mappings_count: int = 0
-
-
-def _sql_path(path: Path) -> str:
-    return "'" + str(path.resolve()).replace("'", "''") + "'"
 
 
 def _validate_compile_limits(

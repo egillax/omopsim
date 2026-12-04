@@ -7,8 +7,12 @@ All notable changes to `omopsim` are documented in this file.
 ### R Package (`omopsimR`) & CRAN Readiness
 - **In-Process Native Rust Engine (`extendr`):** `omopsimR` now embeds `omopsim-native` directly inside the R shared library via `extendr` (removing subprocess calls, temp CSV marshaling, and external binary downloads).
 - **New R Oracle Exports:** Added `omopsimTrueHr()` (closed-form structural hazard ratio) and `omopsimMarginalEffect()` (counterfactual marginal risk difference, risk ratio, RMST difference, and marginal Cox HR), plus `threads` and `athenaDir` support on `omopsimNetwork()`.
-- **CRAN Hygiene:** Trimmed `Suggests:` to CRAN-only used packages, added `tools/stage_cran_tarball.py` (offline vendored tarball < 5 MB with `inst/AUTHORS` attribution), isolated DuckDB storage (`shared_home = FALSE`), respected `_R_CHECK_LIMIT_CORES_` thread caps, and added runnable `\examples{}` across all exported Rd pages.
-- **Rust & Python Cleanup:** Deduplicated generation/info orchestration into `rust/src/pipeline.rs`, added `rust/build.rs` for zero-patch Tier-0 vocabulary discovery, dropped unused `flate2`/`lz4`/`bytes` Rust dependencies, and consolidated TOML dumping in `omopsim._spec`.
+- **CRAN Hygiene & Lean R Dependencies:** Trimmed `omopsimR` dependencies to `Imports: DBI, duckdb` and `Suggests: DatabaseConnector, testthat` (removing `omopsimCdm()`, `jsonlite`, `RSQLite`, `bit64`, and `dplyr` dependencies), added `tools/stage_cran_tarball.py` (offline vendored tarball < 5 MB with `inst/AUTHORS` attribution), isolated DuckDB storage (`shared_home = FALSE`), respected `_R_CHECK_LIMIT_CORES_` thread caps, and added runnable `\examples{}` across all exported Rd pages.
+- **SQLite, Legacy DGP & Runtime Simplification:**
+  - Dropped SQLite export (`load_parquet_into_sqlite()`, `SimulationRun.to_sqlite()`, `--sqlite`) and the `omopsim fixture build` CLI subcommand in favor of native Parquet + DuckDB + PostgreSQL sinks.
+  - Dropped legacy `dgp_version=1` and `dgp_version=2` replay paths (enforcing single-DGP `dgp_version=3` across Rust, Python, and R) and removed the superseded DuckDB-SQL oracle path.
+  - Relocated the 2,897-line clean-room vocabulary generator out of the runtime package (`src/omopsim/vocab/_core_data.py` -> `tools/build_core_vocab.py`).
+  - Deduplicated Rust orchestration (`rust/src/pipeline.rs`, `rust/src/network.rs`, `rust/build.rs`), dropped unused `flate2`/`lz4`/`bytes` Rust dependencies, removed the `omopsim._rust` shim, and consolidated shared Python spec validators, SQL path/identifier helpers, and JSON/TOML config I/O in `omopsim._spec`.
 
 ## [0.1.0] - 2026-12-04
 

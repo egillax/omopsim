@@ -5,6 +5,7 @@ pub mod calendar;
 pub mod core_vocab;
 pub mod hazards;
 pub mod lens;
+pub mod network;
 pub mod oracle;
 pub mod oracle_prep;
 pub mod ou_labs;
@@ -30,9 +31,10 @@ mod pybindings {
     use crate::core_vocab::{
         athena_dir_content_sha256, core_vocab_content_sha256, write_embedded_core_vocab,
     };
+    use crate::network::derive_site_seed as rust_derive_site_seed;
     use crate::oracle::{
         evaluate_conditional_hr_batch, evaluate_marginal_effect, evaluate_risk_batch,
-        true_structural_hr, OracleCohortView,
+        true_structural_hr,
     };
     use crate::oracle_prep::{
         normalize_outcome_name, prepare_oracle_cohort_from_parquet, read_oracle_metadata,
@@ -66,9 +68,8 @@ mod pybindings {
     }
 
     #[pyfunction]
-    fn validate_spec_json(spec_json: &str) -> PyResult<String> {
-        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
-        canonical_json_string(&spec).map_err(PyValueError::new_err)
+    fn derive_site_seed(master_seed: u64, site_id: &str) -> u64 {
+        rust_derive_site_seed(master_seed, site_id)
     }
 
     #[pyfunction]
@@ -165,193 +166,6 @@ mod pybindings {
         Ok(map)
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    #[pyfunction]
-    #[pyo3(signature = (
-        spec_json,
-        outcome,
-        horizon_days,
-        intervention,
-        person_ids,
-        birth_days,
-        index_days,
-        u1,
-        u2,
-        u3,
-        u4,
-        u5,
-        u_unobs,
-        deprivation,
-        care_seeking,
-        adherence_pdc,
-        provider_iv_nsaid,
-        provider_iv_anticoag,
-        state_flags,
-        nsaid_arm,
-        anticoag_arm,
-        last_gi_days,
-        last_ami_days,
-        last_stroke_days,
-        last_sepsis_days,
-        last_covid_days,
-        last_flu_days,
-        last_pneum_days,
-        prior_counts,
-        hawkes_trigger_sum,
-        peer_intervention=None
-    ))]
-    fn oracle_evaluate_risk<'py>(
-        py: Python<'py>,
-        spec_json: &str,
-        outcome: &str,
-        horizon_days: f64,
-        intervention: &str,
-        person_ids: PyReadonlyArray1<'py, i64>,
-        birth_days: PyReadonlyArray1<'py, i32>,
-        index_days: PyReadonlyArray1<'py, i32>,
-        u1: PyReadonlyArray1<'py, f64>,
-        u2: PyReadonlyArray1<'py, f64>,
-        u3: PyReadonlyArray1<'py, f64>,
-        u4: PyReadonlyArray1<'py, f64>,
-        u5: PyReadonlyArray1<'py, f64>,
-        u_unobs: PyReadonlyArray1<'py, f64>,
-        deprivation: PyReadonlyArray1<'py, f64>,
-        care_seeking: PyReadonlyArray1<'py, f64>,
-        adherence_pdc: PyReadonlyArray1<'py, f64>,
-        provider_iv_nsaid: PyReadonlyArray1<'py, f64>,
-        provider_iv_anticoag: PyReadonlyArray1<'py, f64>,
-        state_flags: PyReadonlyArray1<'py, u32>,
-        nsaid_arm: PyReadonlyArray1<'py, i32>,
-        anticoag_arm: PyReadonlyArray1<'py, i32>,
-        last_gi_days: PyReadonlyArray1<'py, i32>,
-        last_ami_days: PyReadonlyArray1<'py, i32>,
-        last_stroke_days: PyReadonlyArray1<'py, i32>,
-        last_sepsis_days: PyReadonlyArray1<'py, i32>,
-        last_covid_days: PyReadonlyArray1<'py, i32>,
-        last_flu_days: PyReadonlyArray1<'py, i32>,
-        last_pneum_days: PyReadonlyArray1<'py, i32>,
-        prior_counts: PyReadonlyArray1<'py, u32>,
-        hawkes_trigger_sum: PyReadonlyArray1<'py, f64>,
-        peer_intervention: Option<&str>,
-    ) -> PyResult<(
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-        Bound<'py, PyArray1<f64>>,
-    )> {
-        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
-        if matches!(
-            outcome.trim().to_ascii_lowercase().as_str(),
-            "nausea" | "31967"
-        ) {
-            return Err(PyValueError::new_err(
-                "legacy oracle_evaluate_risk does not accept depression/antidepressant arrays \
-                 required for 'nausea'; use oracle_evaluate_from_parquet instead",
-            ));
-        }
-        if spec.dgp_version >= 3
-            || spec.clinical.nonlinear_hazards.enabled
-            || spec.clinical.causal_scenario.enabled
-            || !spec.clinical.custom_tcos.is_empty()
-            || spec.clinical.chronic_recognition_lag_days > 0.0
-            || (spec.clinical.drug_utilization.enabled
-                && spec.clinical.drug_utilization.warfarin_to_doac_switch_prob > 0.0)
-            || (spec.clinical.sccs.enabled
-                && spec.clinical.sccs.post_event_mortality_log_hr.abs() > 1e-12)
-        {
-            return Err(PyValueError::new_err(
-                "legacy oracle_evaluate_risk does not accept dgp_version>=3 or M4b/M4a extended \
-                 arrays (nonlinear_hazards, causal_scenario, custom_tcos, \
-                 chronic_recognition_lag_days, warfarin_to_doac_switch_prob, or SCCS mortality \
-                 coupling); use oracle_evaluate_from_parquet instead",
-            ));
-        }
-        let view = OracleCohortView {
-            person_ids: person_ids.as_slice()?,
-            birth_days: birth_days.as_slice()?,
-            index_days: index_days.as_slice()?,
-            u1: u1.as_slice()?,
-            u2: u2.as_slice()?,
-            u3: u3.as_slice()?,
-            u4: u4.as_slice()?,
-            u5: u5.as_slice()?,
-            u_unobs: u_unobs.as_slice()?,
-            u_unobs_2: None,
-            u_unobs_3: None,
-            u_unobs_4: None,
-            deprivation: deprivation.as_slice()?,
-            care_seeking: care_seeking.as_slice()?,
-            adherence_pdc: adherence_pdc.as_slice()?,
-            provider_iv_nsaid: provider_iv_nsaid.as_slice()?,
-            provider_iv_anticoag: provider_iv_anticoag.as_slice()?,
-            state_flags: state_flags.as_slice()?,
-            nsaid_arm: nsaid_arm.as_slice()?,
-            anticoag_arm: anticoag_arm.as_slice()?,
-            last_gi_days: last_gi_days.as_slice()?,
-            last_ami_days: last_ami_days.as_slice()?,
-            last_stroke_days: last_stroke_days.as_slice()?,
-            last_sepsis_days: last_sepsis_days.as_slice()?,
-            last_covid_days: last_covid_days.as_slice()?,
-            last_flu_days: last_flu_days.as_slice()?,
-            last_pneum_days: last_pneum_days.as_slice()?,
-            prior_counts: prior_counts.as_slice()?,
-            hawkes_trigger_sum: hawkes_trigger_sum.as_slice()?,
-            htn_onset_days: None,
-            t2dm_onset_days: None,
-            ckd_onset_days: None,
-            afib_onset_days: None,
-            oa_onset_days: None,
-            htn_rec_days: None,
-            t2dm_rec_days: None,
-            afib_rec_days: None,
-            oa_rec_days: None,
-            dep_onset_days: None,
-            dep_rec_days: None,
-            last_sccs_ev_days: None,
-            sccs_recent_ev_days: None,
-            sccs_recent_exp_days: None,
-            bp_drug_start_days: None,
-            met_start_days: None,
-            dm2_start_days: None,
-            nsaid_start_days: None,
-            anticoag_start_days: None,
-            custom_tco_arm: None,
-            custom_tco_start_days: None,
-        };
-        let res = py
-            .detach(|| {
-                evaluate_risk_batch(
-                    &spec,
-                    &view,
-                    outcome,
-                    horizon_days,
-                    intervention,
-                    peer_intervention,
-                )
-            })
-            .map_err(PyValueError::new_err)?;
-
-        Ok((
-            PyArray1::from_vec(py, res.true_risk),
-            PyArray1::from_vec(py, res.true_risk_se),
-            PyArray1::from_vec(py, res.true_survival),
-            PyArray1::from_vec(py, res.true_competing_death_risk),
-            PyArray1::from_vec(py, res.true_annual_hazard),
-        ))
-    }
-
-    #[pyfunction]
-    fn oracle_structural_hr(
-        spec_json: &str,
-        outcome: &str,
-        treat_1: &str,
-        treat_0: &str,
-    ) -> PyResult<f64> {
-        let spec = SimulationSpec::parse_and_validate(spec_json).map_err(PyValueError::new_err)?;
-        true_structural_hr(&spec, outcome, treat_1, treat_0).map_err(PyValueError::new_err)
-    }
-
     #[pyfunction]
     fn oracle_structural_hr_from_parquet(
         oracle_dir: &str,
@@ -407,10 +221,9 @@ mod pybindings {
                     &idxs,
                     &outcome_owned,
                 )?;
-                let view = cohort.as_view();
                 evaluate_risk_batch(
                     &meta.spec,
-                    &view,
+                    &cohort,
                     &norm_outcome,
                     horizon_days,
                     &interv_owned,
@@ -464,10 +277,9 @@ mod pybindings {
                     &idxs,
                     &outcome_owned,
                 )?;
-                let view = cohort.as_view();
                 evaluate_conditional_hr_batch(
                     &meta.spec,
-                    &view,
+                    &cohort,
                     &norm_outcome,
                     &t1_owned,
                     &t0_owned,
@@ -518,10 +330,9 @@ mod pybindings {
                     &idxs,
                     &outcome_owned,
                 )?;
-                let view = cohort.as_view();
                 evaluate_marginal_effect(
                     &meta.spec,
-                    &view,
+                    &cohort,
                     &norm_outcome,
                     &t1_owned,
                     &t0_owned,
@@ -556,7 +367,7 @@ mod pybindings {
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(native_version, m)?)?;
         m.add_function(wrap_pyfunction!(rng_smoke_sample, m)?)?;
-        m.add_function(wrap_pyfunction!(validate_spec_json, m)?)?;
+        m.add_function(wrap_pyfunction!(derive_site_seed, m)?)?;
         m.add_function(wrap_pyfunction!(canonical_spec_and_sha256, m)?)?;
         m.add_function(wrap_pyfunction!(compute_bio_spec_sha256, m)?)?;
         m.add_function(wrap_pyfunction!(site_preset_json, m)?)?;
@@ -564,8 +375,6 @@ mod pybindings {
         m.add_function(wrap_pyfunction!(athena_vocab_sha256, m)?)?;
         m.add_function(wrap_pyfunction!(write_core_vocab_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(generate_parquet, m)?)?;
-        m.add_function(wrap_pyfunction!(oracle_evaluate_risk, m)?)?;
-        m.add_function(wrap_pyfunction!(oracle_structural_hr, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_structural_hr_from_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_evaluate_from_parquet, m)?)?;
         m.add_function(wrap_pyfunction!(oracle_conditional_hr_from_parquet, m)?)?;

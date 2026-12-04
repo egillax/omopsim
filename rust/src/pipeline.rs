@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::core_vocab::{
     athena_dir_content_sha256, copy_or_link_athena_vocab, core_vocab_content_sha256,
-    is_legacy_core_vocab_sha256, write_embedded_core_vocab,
+    write_embedded_core_vocab,
 };
 use crate::presets::spec_canonical_json_and_sha256;
 use crate::spec::{SimulationSpec, DEFAULT_DGP_VERSION};
@@ -118,13 +118,9 @@ pub fn finalize_and_generate(
         let computed = core_vocab_content_sha256();
         if let Some(ref expected) = spec.vocab.content_sha256 {
             if expected != &computed {
-                if is_legacy_core_vocab_sha256(expected) {
-                    spec.vocab.content_sha256 = Some(computed);
-                } else {
-                    return Err(format!(
-                        "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
-                    ));
-                }
+                return Err(format!(
+                    "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
+                ));
             }
         } else {
             spec.vocab.content_sha256 = Some(computed);

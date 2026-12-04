@@ -893,7 +893,7 @@ def run_causal_bench(
         ps_strata: Number of PS quantile strata for ``stratifyByPs`` Cox PH (default ``10``).
 
     Returns:
-        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
+        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 3``.
     """
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()

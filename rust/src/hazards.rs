@@ -40,12 +40,12 @@ pub const GI_BLEED_ANTICOAG_LOG_HR: f64 = 0.55;
 pub const GI_BLEED_PPI_LOG_HR: f64 = -0.40;
 pub const OA_NSAID_INIT_ANNUAL_RATE: f64 = 12.0;
 
-// Layer-1 adapted prodromal acuity process W_i(t) constants (dgp_version >= 3).
+// Layer-1 adapted prodromal acuity process W_i(t) constants.
 pub const ACUITY_DURATION_DAYS: i32 = 45;
 pub const ACUITY_REFRACTORY_DAYS: i32 = 75;
 pub const ACUITY_MAX_EVENTS: usize = 6;
 
-/// Acute outcome category modulated by Layer-1 prodromal acuity `W_i(t)` in `dgp_version >= 3`.
+/// Acute outcome category modulated by Layer-1 prodromal acuity `W_i(t)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcuityTarget {
     Ami,
@@ -55,7 +55,7 @@ pub enum AcuityTarget {
     Pneumonia,
 }
 
-/// Annual initiation rate of strictly adapted prodromal acuity episodes `W_i(t)` (`dgp_version >= 3`).
+/// Annual initiation rate of strictly adapted prodromal acuity episodes `W_i(t)`.
 /// Depends ONLY on baseline `(birth_day, u)` so `oracle.rs` can replay `[cal_start, t0]` exactly.
 #[inline]
 pub fn acuity_annual_rate(u: [f64; 5], age_years: f64) -> f64 {
@@ -64,7 +64,7 @@ pub fn acuity_annual_rate(u: [f64; 5], age_years: f64) -> f64 {
         .clamp(0.005, 3.0)
 }
 
-/// Forward multiplicative hazard elevation while `W_i(t) == 1` (`dgp_version >= 3`).
+/// Forward multiplicative hazard elevation while `W_i(t) == 1`.
 #[inline]
 pub fn acuity_hazard_multiplier(target: AcuityTarget, in_acuity: bool) -> f64 {
     if !in_acuity {
@@ -336,36 +336,6 @@ pub fn anticoag_stop_annual_rate(adherence_pdc: f64) -> f64 {
     (0.26 * (1.45 - adherence_pdc.clamp(0.25, 0.98))).max(0.06)
 }
 
-/// Propensity `P(Celecoxib | OA initiator, observed covariates, U_unobs, provider_iv_nsaid)`.
-///
-/// Crucially depends ONLY on observed baseline covariates (`age`, `prior_ulcer`, `prior_htn`,
-/// `prior_cad`) + independent `provider_iv_nsaid` when `unmeasured_confounding == 0.0` (no
-/// hardcoded latent `u[4]`), guaranteeing clean d-separation at `gamma_u = 0`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn p_celecoxib_fn(
-    age_years: f64,
-    prior_ulcer: bool,
-    prior_htn: bool,
-    prior_cad: bool,
-    u_unobs: f64,
-    provider_iv_nsaid: f64,
-    spec: &SimulationSpec,
-) -> f64 {
-    let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
-    let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
-    let age_std = (age_years - 50.0) / 18.0;
-    sigmoid(
-        -0.35
-            + 0.50 * age_std
-            + if prior_ulcer { 0.90 } else { 0.0 }
-            + if prior_htn { 0.30 } else { 0.0 }
-            + if prior_cad { 0.25 } else { 0.0 }
-            + 0.75 * gamma_u * u_unobs
-            + provider_iv_nsaid,
-    )
-}
-
 /// Propensity `P(Omeprazole PPI co-prescription | OA NSAID initiator, observed covariates)`.
 #[inline]
 pub fn p_ppi_fn(age_years: f64, prior_ulcer: bool) -> f64 {
@@ -399,20 +369,8 @@ pub fn p_afib_treat_fn(
     )
 }
 
-/// Conditional probability `P(DOAC | treated AFib, init_day, provider_iv_anticoag)`.
-#[inline]
-pub fn p_afib_doac_fn(init_day: i32, provider_iv_anticoag: f64) -> f64 {
-    let era_shift = if init_day >= ymd_to_days(2019, 1, 1) {
-        0.80
-    } else {
-        -0.40
-    };
-    sigmoid(0.20 + era_shift + 0.45 * provider_iv_anticoag)
-}
-
-/// `dgp_version >= 3` propensity `P(Celecoxib | OA NSAID initiator)` incorporating
-/// 4D unmeasured confounding (`u_unobs[0]` frailty + `u_unobs[2]` GI/pain) and
-/// Layer-1 `prescribing_shift[0]`.
+/// Propensity `P(Celecoxib | OA NSAID initiator)` incorporating 4D unmeasured confounding
+/// (`u_unobs[0]` frailty + `u_unobs[2]` GI/pain) and Layer-1 `prescribing_shift[0]`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn p_celecoxib_fn_v3(
@@ -441,9 +399,9 @@ pub fn p_celecoxib_fn_v3(
     )
 }
 
-/// `dgp_version >= 3` conditional probability `P(DOAC | treated AFib)` with realistic
-/// renal/bleeding/SES/era channeling, 4D unmeasured confounding (`u_unobs[1]` CV + `u_unobs[3]` SES),
-/// and Layer-1 `prescribing_shift[1]`.
+/// Conditional probability `P(DOAC | treated AFib)` with realistic renal/bleeding/SES/era
+/// channeling, 4D unmeasured confounding (`u_unobs[1]` CV + `u_unobs[3]` SES), and Layer-1
+/// `prescribing_shift[1]`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn p_afib_doac_fn_v3(
@@ -494,7 +452,7 @@ fn softmax4(logits: [f64; 4]) -> [f64; 4] {
     [e[0] / s, e[1] / s, e[2] / s, e[3] / s]
 }
 
-/// `dgp_version >= 3` native 4-class guideline-channeled LEGEND-HTN probabilities:
+/// Native 4-class guideline-channeled LEGEND-HTN probabilities:
 /// `[0: Lisinopril (ACEi), 1: Losartan (ARB), 2: Amlodipine (CCB), 3: HCTZ (Thiazide)]`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -565,8 +523,7 @@ pub fn htn_class_probs_v3(
     softmax4([l_acei, l_arb, l_ccb, l_hctz])
 }
 
-/// `dgp_version >= 3` continuous time-to-escalation annual rate for 2nd-line T2DM therapy
-/// (replaces the v1/v2 fixed `d + 180` cliff).
+/// Continuous time-to-escalation annual rate for 2nd-line T2DM therapy.
 #[inline]
 pub fn dm2_escalation_annual_rate_v3(
     u: [f64; 5],
@@ -583,7 +540,7 @@ pub fn dm2_escalation_annual_rate_v3(
         .exp()
 }
 
-/// `dgp_version >= 3` native 4-class guideline-channeled LEGEND-T2DM probabilities:
+/// Native 4-class guideline-channeled LEGEND-T2DM probabilities:
 /// `[0: Empagliflozin (SGLT2i), 1: Semaglutide (GLP-1RA), 2: Sitagliptin (DPP-4i), 3: Glipizide (SU)]`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -646,37 +603,28 @@ pub fn dm2_class_probs_v3(
     softmax4([l_sglt2, l_glp1, l_dpp4, l_su])
 }
 
-/// Extra 4D unmeasured-confounder log-HR shift on GI bleed in `dgp_version >= 3`
-/// (adds GI/pain dimension `u_unobs_4[2]` on top of legacy `u_unobs_4[0]`).
+/// Extra 4D unmeasured-confounder log-HR shift on GI bleed
+/// (adds GI/pain dimension `u_unobs_4[2]` on top of `u_unobs_4[0]`).
 #[inline]
 pub fn gi_bleed_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
-    if spec.dgp_version < 3 {
-        return 0.0;
-    }
     let (_, _, gi_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
     let gamma_u = gi_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
     0.50 * gamma_u * u_unobs_4[2]
 }
 
-/// Extra 4D unmeasured-confounder log-HR shift on ischemic stroke in `dgp_version >= 3`
-/// (adds CV/vascular dimension `u_unobs_4[1]` on top of legacy `u_unobs_4[0]`).
+/// Extra 4D unmeasured-confounder log-HR shift on ischemic stroke
+/// (adds CV/vascular dimension `u_unobs_4[1]` on top of `u_unobs_4[0]`).
 #[inline]
 pub fn stroke_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
-    if spec.dgp_version < 3 {
-        return 0.0;
-    }
     let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
     let gamma_u = afib_u_ov.unwrap_or(spec.clinical.unmeasured_confounding);
     0.45 * gamma_u * u_unobs_4[1]
 }
 
-/// Extra 4D unmeasured-confounder log-HR shift on AMI in `dgp_version >= 3`
+/// Extra 4D unmeasured-confounder log-HR shift on AMI
 /// (couples AMI to CV/vascular unmeasured severity `u_unobs_4[1]`).
 #[inline]
 pub fn ami_unobs_extra_v3(u_unobs_4: [f64; 4], spec: &SimulationSpec) -> f64 {
-    if spec.dgp_version < 3 {
-        return 0.0;
-    }
     0.40 * spec.clinical.unmeasured_confounding * u_unobs_4[1]
 }
 
@@ -1101,34 +1049,7 @@ pub fn ami_annual_rate(
     0.0040 * cm_mult * eta.exp()
 }
 
-/// Exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug),
-/// influenced by `u_unobs` (when `unmeasured_confounding > 0`) and `care_seeking`
-/// so `EmpiricalCalibration` genuinely detects residual unmeasured confounding.
-#[inline]
-pub fn negative_control_annual_rate(
-    nc_idx: usize,
-    age_years: f64,
-    care_seeking: f64,
-    u5: f64,
-    u_unobs: f64,
-    spec: &SimulationSpec,
-) -> f64 {
-    let (_, _, oa_u_ov) = pathway_override(spec, "oa_nsaid_gibleed");
-    let (_, _, afib_u_ov) = pathway_override(spec, "afib_stroke");
-    let gamma_u = match (oa_u_ov, afib_u_ov) {
-        (Some(a), Some(b)) => a.max(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => spec.clinical.unmeasured_confounding,
-    };
-    let age_std = (age_years - 50.0) / 18.0;
-    let base_rate =
-        (0.018 / ((nc_idx as f64) + 1.5).powf(0.65)) * spec.clinical.negative_control_rate_scale;
-    base_rate
-        * (0.20 * age_std + 0.25 * care_seeking + 0.15 * u5 + 0.45 * gamma_u * u_unobs).exp()
-}
-
-/// Deterministic SplitMix64 helper for mixed-sign 4D negative-control loadings (`dgp_version >= 3`).
+/// Deterministic SplitMix64 helper for mixed-sign 4D negative-control loadings.
 #[inline]
 fn splitmix64_step(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1144,7 +1065,7 @@ fn u64_to_signed_unit(v: u64) -> f64 {
     2.0 * u - 1.0
 }
 
-/// `dgp_version >= 3` exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug).
+/// Exact-null Negative Control annual hazard (`HR == 1.00` wrt every drug).
 ///
 /// Uses deterministic `SplitMix64` mixed-sign loadings over the 4D unmeasured confounder
 /// vector `u_unobs_4` (scaled strictly by `gamma_u`, guaranteeing exact d-separation at

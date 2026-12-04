@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import re
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +10,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from omopsim._errors import OmopsimError, SpecificationError
-
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+from omopsim._spec import (
+    quote_sql_ident as _quote_ident,
+)
+from omopsim._spec import (
+    validate_sql_ident as _validate_ident,
+)
 
 # Key OHDSI analytical indexes applied after bulk COPY when create_indexes=True
 _CDM_INDEX_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -35,17 +38,6 @@ _CDM_INDEX_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("idx_cr_c1", "concept_relationship", ("concept_id_1", "relationship_id")),
     ("idx_cr_c2", "concept_relationship", ("concept_id_2", "relationship_id")),
 )
-
-
-def _validate_ident(name: str, label: str) -> str:
-    if not _IDENT_RE.match(name):
-        raise SpecificationError(f"Invalid PostgreSQL identifier for {label}: {name!r}")
-    return name
-
-
-def _quote_ident(name: str, label: str = "identifier") -> str:
-    validated = _validate_ident(name, label)
-    return f'"{validated}"'
 
 
 def arrow_type_to_pg(dtype: pa.DataType) -> str:

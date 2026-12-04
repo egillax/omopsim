@@ -1,4 +1,4 @@
-"""Export canonical ``dgp_version=2`` SimulationSpec JSON configs for R OHDSI/DARWIN EU runs.
+"""Export canonical ``dgp_version=3`` SimulationSpec JSON configs for R OHDSI/DARWIN EU runs.
 
 The exported JSON files match the Python benchmark suites (``causal``, ``plp``, ``sccs``,
 ``dus``) and are consumed directly by ``omopsimR::omopsimGenerate(configPath = ...)`` with
@@ -108,7 +108,7 @@ def export_ohdsi_configs(out_dir: Path, *, n: int = 25_000, seed: int = 1) -> di
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point to export canonical SimulationSpec JSON files."""
     parser = argparse.ArgumentParser(
-        description="Export canonical dgp_version=2 SimulationSpec JSON configs for R OHDSI runs."
+        description="Export canonical dgp_version=3 SimulationSpec JSON configs for R OHDSI runs."
     )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSONs.")
     parser.add_argument(

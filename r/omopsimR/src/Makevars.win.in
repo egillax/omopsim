@@ -12,31 +12,20 @@ all: $(SHLIB) rust_clean
 $(SHLIB): $(STATLIB)
 
 CARGOTMP = $(CURDIR)/.cargo
-VENDOR_DIR = vendor
+VENDOR_DIR = $(CURDIR)/vendor
 
 $(STATLIB):
 	mkdir -p $(CARGOTMP)/libgcc_mock
 	touch $(CARGOTMP)/libgcc_mock/libgcc_eh.a
-
-	if [ -d ./vendor ]; then \
-		echo "=== Using offline vendor directory ==="; \
-		mkdir -p $(CARGOTMP) && \
-		cp rust/vendor-config.toml $(CARGOTMP)/config.toml; \
-	elif [ -f ./rust/vendor.tar.xz ]; then \
-		echo "=== Using offline vendor tarball ==="; \
-		tar xf rust/vendor.tar.xz && \
-		mkdir -p $(CARGOTMP) && \
+	if [ -d ./vendor ] && [ ! -f "$(CARGOTMP)/config.toml" ]; then \
 		cp rust/vendor-config.toml $(CARGOTMP)/config.toml; \
 	fi
-
 	if [ -f "$(CARGOTMP)/config.toml" ] || [ -z "$$NOT_CRAN" ]; then \
 		export CARGO_HOME=$(CARGOTMP); \
 	fi; \
 	export PATH="$(PATH):$(USERPROFILE)/.cargo/bin:$(HOME)/.cargo/bin" && \
 	export LIBRARY_PATH="$(LIBRARY_PATH);$(CARGOTMP)/libgcc_mock" && \
 	cargo build @CRAN_FLAGS@ --target=$(TARGET) --lib @PROFILE@ --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR)
-
-	rm -Rf $(CARGOTMP)
 
 rust_clean: $(SHLIB)
 	rm -Rf $(CARGOTMP) $(VENDOR_DIR) @CLEAN_TARGET@

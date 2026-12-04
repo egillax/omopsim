@@ -4,7 +4,7 @@ import dataclasses
 import importlib.util
 import math
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
@@ -855,14 +855,12 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
         population=pop_cross,
         clinical=clin_cross,
         site=osim.SiteProfile.preset("gp"),
-        dgp_version=2,
         seed=314,
     ).generate(gp_dir, oracle=True).close()
     osim.Simulation(
         population=pop_cross,
         clinical=clin_cross,
         site=osim.SiteProfile.preset("ehr"),
-        dgp_version=2,
         seed=314,
     ).generate(ehr_dir, oracle=True).close()
 
@@ -899,23 +897,37 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
     assert np.all(p_pre["true_risk"].to_numpy() == 0.0)
 
     # Pre-index pneumonia on t0 strictly elevates 4-day death risk vs pneumonia 5 days ago
-    _, feat = orc_gp._prepare_cohort_features(
-        {"person_id": [1], "cohort_start_date": ["2020-06-01"]}, "death"
+    onsets_tbl = orc_gp.disease_onset_table()
+    deaths_by_pid = dict(
+        zip(
+            orc_gp.person_table()["person_id"].to_pylist(),
+            orc_gp.person_table()["true_death_date"].to_pylist(),
+            strict=True,
+        )
     )
-    t0_val = int(feat["index_days"][0])
-    feat_now = {k: v.copy() for k, v in feat.items()}
-    feat_now["prior_counts"][0] = 1 << 24
-    feat_now["last_pneum_days"][0] = t0_val
-    feat_old = {k: v.copy() for k, v in feat.items()}
-    feat_old["prior_counts"][0] = 1 << 24
-    feat_old["last_pneum_days"][0] = t0_val - 5
-    r_now = float(
-        orc_gp._call_native_risk(orc_gp.spec_json(), "death", 4.0, "observed", feat_now)[0][0]
-    )
-    r_old = float(
-        orc_gp._call_native_risk(orc_gp.spec_json(), "death", 4.0, "observed", feat_old)[0][0]
-    )
-    assert r_now > r_old
+    pneum_case: tuple[int, date] | None = None
+    for pid_d, cid_d, onset_d in zip(
+        onsets_tbl["person_id"].to_pylist(),
+        onsets_tbl["condition_concept_id"].to_pylist(),
+        onsets_tbl["true_onset_date"].to_pylist(),
+        strict=True,
+    ):
+        if int(cid_d) == 255848 and onset_d < date(2024, 12, 1):
+            d_dt = deaths_by_pid.get(int(pid_d))
+            if d_dt is None or d_dt > onset_d + timedelta(days=10):
+                pneum_case = (int(pid_d), onset_d)
+                break
+    assert pneum_case is not None
+    p_pid, p_onset = pneum_case
+    p_risks = orc_gp.predict_risk(
+        {
+            "person_id": [p_pid, p_pid],
+            "cohort_start_date": [p_onset.isoformat(), (p_onset + timedelta(days=5)).isoformat()],
+        },
+        "death",
+        horizon_days=4.0,
+    )["true_risk"].to_numpy()
+    assert float(p_risks[0]) > float(p_risks[1])
 
     # Both OracleHandle.open and load_parquet_into_duckdb reject mismatched cdm/ vs oracle/
     mixed = tmp_path / "mixed_root"

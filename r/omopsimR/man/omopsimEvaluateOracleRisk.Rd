@@ -15,29 +15,21 @@ omopsimEvaluateOracleRisk(
 )
 }
 \arguments{
-\item{x}{An \code{omopsim_dataset} returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}, or a character
-path to an \verb{oracle/} directory or dataset root containing \verb{oracle/}.}
+\item{x}{An \code{omopsim_dataset} returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}, or a path to an
+\verb{oracle/} directory or dataset root.}
 
 \item{cohort}{A \code{data.frame} containing \code{person_id} (or \code{subject_id}) and
 \code{cohort_start_date} (or \code{index_date}) as \code{Date}, \code{POSIXt}, or ISO \code{YYYY-MM-DD} strings.}
 
-\item{outcome}{Target outcome name or standard OMOP \code{concept_id}
-(e.g., \code{"gi_bleed"}, \code{"stroke"}, \code{"ami"}, \code{"chf"}, \code{"ckd"}, \code{"dementia"},
-\code{"sepsis"}, \code{"nausea"}, \code{"death"}, \code{"negative_control:0"},
-or \code{"custom_tco:<name>"}).}
+\item{outcome}{Target outcome name or standard OMOP \code{concept_id}.}
 
 \item{horizonDays}{Positive numeric forward prediction horizon in days (default \code{365}).}
 
-\item{intervention}{\code{"observed"} (default) or a sustained counterfactual
-intervention (e.g., \code{"celecoxib"}, \code{"non_selective_nsaid"}, \code{"no_nsaid"},
-\code{"doac"}, \code{"warfarin"}, \code{"no_anticoag"}, \code{"omeprazole"}, \code{"no_ppi"},
-\code{"custom_target"}, \code{"custom_comparator"}, or \code{"none"}).}
+\item{intervention}{\code{"observed"} (default) or a sustained counterfactual intervention.}
 
-\item{peerIntervention}{Optional peer intervention string used to disambiguate
-\code{intervention = "none"}.}
+\item{peerIntervention}{Optional peer intervention string used to disambiguate \code{"none"}.}
 
-\item{threads}{Optional Rayon worker thread count (automatically capped at 2 under
-\verb{R CMD check} core limits).}
+\item{threads}{Optional Rayon worker thread count (capped at 2 under \verb{R CMD check}).}
 }
 \value{
 A \code{data.frame} with columns \code{person_id}, \code{cohort_start_date} (\code{Date}),
@@ -49,21 +41,12 @@ Evaluates cause-specific cumulative incidence (\code{true_risk}), Monte Carlo
 standard error (\code{true_risk_se}), event-free survival (\code{true_survival}),
 competing mortality risk (\code{true_competing_death_risk}), and annual hazard
 (\code{true_annual_hazard}) conditioned strictly on history \verb{<= cohort_start_date}
-directly in-process via the embedded native Rust engine (zero temporary CSVs).
-}
-\details{
-Preserves timezone-local calendar dates for \code{POSIXt} inputs and lossless 64-bit
-\code{person_id} precision (returning \code{integer} when numeric/integer inputs fit in
-32-bit integers, \code{bit64::integer64} for \code{integer64} inputs, and exact \code{character}
-for \code{character} inputs or values exceeding \code{2^53 - 1}).
+directly in-process via the embedded native Rust engine.
 }
 \examples{
 out <- tempfile("omopsim_risk_")
 ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
-cohort <- data.frame(
-  person_id = 1:5,
-  cohort_start_date = as.Date("2018-01-01")
-)
+cohort <- data.frame(person_id = 1:5, cohort_start_date = as.Date("2018-01-01"))
 risk <- omopsimEvaluateOracleRisk(ds, cohort, outcome = "gi_bleed", horizonDays = 365, threads = 1L)
 head(risk)
 unlink(out, recursive = TRUE)

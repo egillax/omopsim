@@ -306,7 +306,7 @@ impl VocabIndex {
         Ok(())
     }
 
-    fn load_background(&mut self, path: &Path) -> Result<(), String> {
+    fn read_bg_targets(path: &Path) -> Result<Vec<BgTarget>, String> {
         let file = File::open(path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -314,20 +314,23 @@ impl VocabIndex {
             .build()
             .map_err(|e| format!("failed to build reader {}: {e}", path.display()))?;
 
+        let mut targets = Vec::new();
         for batch_res in reader {
             let batch = batch_res.map_err(|e| format!("parquet batch error: {e}"))?;
             let cids = batch
                 .column_by_name("concept_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-                .ok_or("missing Int32 column concept_id in background cloud")?;
+                .ok_or_else(|| format!("missing Int32 column concept_id in {}", path.display()))?;
             let icd10_ids = batch
                 .column_by_name("icd10_concept_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-                .ok_or("missing Int32 column icd10_concept_id in background cloud")?;
+                .ok_or_else(|| {
+                    format!("missing Int32 column icd10_concept_id in {}", path.display())
+                })?;
             let icd10_codes = batch
                 .column_by_name("icd10_code")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("missing Utf8 column icd10_code in background cloud")?;
+                .ok_or_else(|| format!("missing Utf8 column icd10_code in {}", path.display()))?;
             let icd9_ids = batch
                 .column_by_name("icd9_concept_id")
                 .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
@@ -339,11 +342,8 @@ impl VocabIndex {
                 if cids.is_null(i) {
                     continue;
                 }
-                let cid = cids.value(i);
-                let slot = self.background_cloud.len();
-                self.bg_by_concept.entry(cid).or_insert(slot);
-                self.background_cloud.push(BgTarget {
-                    concept_id: cid,
+                targets.push(BgTarget {
+                    concept_id: cids.value(i),
                     icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
                     icd10_code: if icd10_codes.is_null(i) {
                         String::new()
@@ -361,64 +361,21 @@ impl VocabIndex {
                 });
             }
         }
+        Ok(targets)
+    }
+
+    fn load_background(&mut self, path: &Path) -> Result<(), String> {
+        for target in Self::read_bg_targets(path)? {
+            let slot = self.background_cloud.len();
+            self.bg_by_concept.entry(target.concept_id).or_insert(slot);
+            self.background_cloud.push(target);
+        }
         Ok(())
     }
 
     fn load_nc_sources(&mut self, path: &Path) -> Result<(), String> {
-        let file = File::open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?
-            .build()
-            .map_err(|e| format!("failed to build reader {}: {e}", path.display()))?;
-
-        for batch_res in reader {
-            let batch = batch_res.map_err(|e| format!("parquet batch error: {e}"))?;
-            let cids = batch
-                .column_by_name("concept_id")
-                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-                .ok_or("missing Int32 column concept_id in nc index")?;
-            let icd10_ids = batch
-                .column_by_name("icd10_concept_id")
-                .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-                .ok_or("missing Int32 column icd10_concept_id in nc index")?;
-            let icd10_codes = batch
-                .column_by_name("icd10_code")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                .ok_or("missing Utf8 column icd10_code in nc index")?;
-            let icd9_ids = batch
-                .column_by_name("icd9_concept_id")
-                .and_then(|c| c.as_any().downcast_ref::<Int32Array>());
-            let icd9_codes = batch
-                .column_by_name("icd9_code")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-
-            for i in 0..batch.num_rows() {
-                if cids.is_null(i) {
-                    continue;
-                }
-                let cid = cids.value(i);
-                self.nc_sources.insert(
-                    cid,
-                    BgTarget {
-                        concept_id: cid,
-                        icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
-                        icd10_code: if icd10_codes.is_null(i) {
-                            String::new()
-                        } else {
-                            icd10_codes.value(i).to_string()
-                        },
-                        icd9_id: match icd9_ids {
-                            Some(col) if !col.is_null(i) => col.value(i),
-                            _ => 0,
-                        },
-                        icd9_code: match icd9_codes {
-                            Some(col) if !col.is_null(i) => col.value(i).to_string(),
-                            _ => String::new(),
-                        },
-                    },
-                );
-            }
+        for target in Self::read_bg_targets(path)? {
+            self.nc_sources.insert(target.concept_id, target);
         }
         Ok(())
     }
@@ -506,7 +463,7 @@ impl VocabIndex {
     }
 
     /// Return `true` when `cid` is a Layer-1 pathway anchor condition or any of its loaded Athena
-    /// descendants (enforces `(Pathway + Descendants) ∩ (BG/Clusters) = ∅` in `dgp_version >= 3`).
+    /// descendants (enforces `(Pathway + Descendants) ∩ (BG/Clusters) = ∅`).
     #[inline]
     pub fn is_pathway_or_descendant(&self, cid: i32) -> bool {
         if self.pathway_excluded.contains(&cid) {
@@ -599,8 +556,7 @@ impl VocabIndex {
                     if pool.len() >= target_n {
                         break;
                     }
-                    if !pool.contains(&bg.concept_id)
-                        && (spec.dgp_version < 3 || !self.is_pathway_or_descendant(bg.concept_id))
+                    if !pool.contains(&bg.concept_id) && !self.is_pathway_or_descendant(bg.concept_id)
                     {
                         pool.push(bg.concept_id);
                     }

@@ -546,9 +546,9 @@ impl SimulationSpec {
                 self.schema_version, SPEC_SCHEMA_VERSION
             ));
         }
-        if !matches!(self.dgp_version, 1..=3) {
+        if self.dgp_version != DEFAULT_DGP_VERSION {
             return Err(format!(
-                "unsupported dgp_version {} (expected 1, 2, or 3)",
+                "unsupported dgp_version {}; only dgp_version={DEFAULT_DGP_VERSION} is supported",
                 self.dgp_version
             ));
         }
@@ -1321,5 +1321,15 @@ mod tests {
 
         spec.cdm_version = "5.3".to_string();
         assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_legacy_dgp_versions() {
+        for legacy in [0, 1, 2, 4] {
+            let mut spec = sample_spec();
+            spec.dgp_version = legacy;
+            let err = spec.validate().unwrap_err();
+            assert!(err.contains("only dgp_version=3 is supported"), "unexpected err: {err}");
+        }
     }
 }

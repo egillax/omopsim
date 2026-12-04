@@ -1,6 +1,6 @@
 """Export (and optionally generate) the 4-site federated network for the LEGEND & DGP audit.
 
-Builds four canonical OHDSI healthcare-system archetypes on ``dgp_version=2`` with
+Builds four canonical OHDSI healthcare-system archetypes on ``dgp_version=3`` with
 realistic Layer-2 misclassification and unmodified Layer-1 general-population biology
 (default ``unmeasured_confounding=0.5``, 25 exact-null negative controls, nonlinear
 biomarker hazards, realistic drug-utilization switching/titration, plus one disjoint
@@ -28,7 +28,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from benchmarks._common import PINNED_DGP_VERSION
 
@@ -123,7 +123,7 @@ def build_legend_audit_network(
     athena_dir: Path | None = None,
     background_cloud_size: int = 1_500,
     negative_control_count: int = 25,
-    dgp_version: int = PINNED_DGP_VERSION,
+    dgp_version: Literal[3] = PINNED_DGP_VERSION,
 ) -> osim.NetworkSimulation:
     """Build the canonical 4-site federated ``NetworkSimulation`` for the audit."""
     vocab = osim.Vocab.athena(athena_dir) if athena_dir is not None else osim.Vocab.core()
@@ -170,13 +170,11 @@ def build_legend_audit_network(
         site_prof = base_ns.site
         if archetype == "hospital_ehr":
             site_prof = replace(site_prof, inpatient=osim.InpatientConfig.realistic())
-        site_clinical = base_clinical
-        if dgp_version >= 3:
-            site_clinical = replace(
-                base_clinical,
-                unmeasured_confounding=base_ns.clinical.unmeasured_confounding,
-                prescribing_shift=base_ns.clinical.prescribing_shift,
-            )
+        site_clinical = replace(
+            base_clinical,
+            unmeasured_confounding=base_ns.clinical.unmeasured_confounding,
+            prescribing_shift=base_ns.clinical.prescribing_shift,
+        )
         sites.append(
             osim.NetworkSite(
                 site_id=base_ns.site_id,
@@ -205,7 +203,7 @@ def export_audit_network(
     athena_dir: Path | None = None,
     background_cloud_size: int = 1_500,
     negative_control_count: int = 25,
-    dgp_version: int = PINNED_DGP_VERSION,
+    dgp_version: Literal[3] = PINNED_DGP_VERSION,
     generate_data_dir: Path | None = None,
     num_threads: int | None = None,
 ) -> dict[str, Any]:
@@ -339,7 +337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dgp-version",
         type=int,
         default=PINNED_DGP_VERSION,
-        choices=(1, 2, 3),
+        choices=(3,),
         help=f"DGP version to generate (default {PINNED_DGP_VERSION}).",
     )
     parser.add_argument(

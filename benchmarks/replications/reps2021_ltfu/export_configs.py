@@ -1,4 +1,4 @@
-"""Export canonical Tier-1 Athena ``dgp_version=2`` configs for the Reps et al. (2021) LTFU study.
+"""Export canonical Tier-1 Athena ``dgp_version=3`` configs for the Reps et al. (2021) LTFU study.
 
 Generates three paired Layer-2 censoring regimes over the EXACT same Layer-1 biological
 population (identical ``bio_spec_sha256``):
@@ -102,7 +102,7 @@ def export_reps2021_configs(
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point to export Tier-1 Athena configs for Reps et al. (2021)."""
     parser = argparse.ArgumentParser(
-        description="Export paired Tier-1 Athena dgp_version=2 configs for Reps et al. (2021) LTFU."
+        description="Export paired Tier-1 Athena dgp_version=3 configs for Reps et al. (2021) LTFU."
     )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSONs.")
     parser.add_argument(

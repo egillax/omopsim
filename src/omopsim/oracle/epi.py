@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -26,10 +25,15 @@ from numpy.typing import NDArray
 from scipy.stats import chi2, norm
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import (
+    parse_strict_iso_date as _parse_strict_iso_date,
+)
+from omopsim._spec import (
+    sql_path as _sql_path,
+)
 
 DAYS_PER_YEAR: float = 365.25
 _MAX_INT32: int = 2_147_483_647
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _Z_95: float = float(norm.ppf(0.975))
 _POISSON_ZERO_UPPER: float = -math.log(0.025)
 
@@ -148,34 +152,12 @@ class ResolvedCondition:
     label: str
 
 
-def _sql_path(path: Path) -> str:
-    return "'" + str(path.resolve()).replace("'", "''") + "'"
-
-
-def _parse_strict_iso_date(raw: str, *, field_name: str) -> date:
-    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
-        raise SpecificationError(
-            f"{field_name} must be a strict YYYY-MM-DD date string, got {raw!r}"
-        )
-    try:
-        parsed = date.fromisoformat(raw)
-    except ValueError as exc:
-        raise SpecificationError(f"Invalid {field_name} date {raw!r}: {exc}") from exc
-    if not (1900 <= parsed.year <= 2100):
-        raise SpecificationError(
-            f"{field_name} year must be in 1900..=2100, got {parsed.isoformat()}"
-        )
-    return parsed
-
-
 def _parse_spec_calendar(spec_json: str) -> tuple[date, date]:
     try:
         payload = json.loads(spec_json)
         pop = payload["population"]
-        start = _parse_strict_iso_date(
-            str(pop["calendar_start"]), field_name="population.calendar_start"
-        )
-        end = _parse_strict_iso_date(str(pop["calendar_end"]), field_name="population.calendar_end")
+        start = _parse_strict_iso_date(str(pop["calendar_start"]), "population.calendar_start")
+        end = _parse_strict_iso_date(str(pop["calendar_end"]), "population.calendar_end")
     except SpecificationError:
         raise
     except Exception as exc:
@@ -514,8 +496,8 @@ def compute_true_incidence(
     else:
         if isinstance(calendar, (str, bytes)) or len(calendar) != 2:
             raise SpecificationError("calendar must be a (start_date, end_date) 2-tuple")
-        cal_start = _parse_strict_iso_date(calendar[0], field_name="calendar[0]")
-        cal_end = _parse_strict_iso_date(calendar[1], field_name="calendar[1]")
+        cal_start = _parse_strict_iso_date(calendar[0], "calendar[0]")
+        cal_end = _parse_strict_iso_date(calendar[1], "calendar[1]")
         if cal_start > cal_end:
             raise SpecificationError(
                 f"calendar start ({cal_start}) must not follow calendar end ({cal_end})"
@@ -836,8 +818,7 @@ def compute_true_prevalence(
         if len(dates) == 0:
             raise SpecificationError("dates must contain at least one ISO date string")
         parsed_dates = [
-            _parse_strict_iso_date(raw_d, field_name=f"dates[{idx}]")
-            for idx, raw_d in enumerate(dates)
+            _parse_strict_iso_date(raw_d, f"dates[{idx}]") for idx, raw_d in enumerate(dates)
         ]
         if len(set(parsed_dates)) != len(parsed_dates):
             raise SpecificationError("dates cannot contain duplicate dates")

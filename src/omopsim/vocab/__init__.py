@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from omopsim import _rust
 from omopsim._errors import SpecificationError, VocabularyError
+from omopsim._spec import native as _native
 from omopsim.vocab._athena import (
     BACKGROUND_CLOUD_FILENAME,
     DRUG_LEAF_INDEX_FILENAME,
@@ -38,12 +38,6 @@ __all__ = [
 VocabTier = Literal["core", "athena"]
 
 _CORE_VOCAB_DIR: Path = Path(__file__).resolve().parent / "_core"
-# Previously shipped Tier-0 core vocabulary digests accepted when loading legacy study.json configs
-LEGACY_CORE_VOCAB_SHA256S: frozenset[str] = frozenset(
-    {
-        "5c730930c584c55bbabc1b6e27e8df60734fe346e1c91544e6aad029fb9cbc94",
-    }
-)
 
 
 def core_vocab_dir() -> Path:
@@ -51,7 +45,7 @@ def core_vocab_dir() -> Path:
     if not (_CORE_VOCAB_DIR / "concept.parquet").is_file():
         raise VocabularyError(
             f"Bundled Tier-0 vocabulary missing at {_CORE_VOCAB_DIR}. "
-            "Run `python -m omopsim.vocab._core_data` to rebuild it."
+            "Run `python tools/build_core_vocab.py` to rebuild it."
         )
     return _CORE_VOCAB_DIR
 
@@ -133,9 +127,7 @@ class Vocab:
                     f"Cannot verify vocab.content_sha256={raw_sha!r}: vocabulary directory "
                     f"missing or unreadable at {vocab.path!r}"
                 )
-            if raw_sha != actual and not (
-                vocab.tier == "core" and raw_sha in LEGACY_CORE_VOCAB_SHA256S
-            ):
+            if raw_sha != actual:
                 raise VocabularyError(
                     f"vocab.content_sha256 mismatch: expected {raw_sha!r}, got {actual!r}"
                 )
@@ -144,11 +136,11 @@ class Vocab:
     def content_sha256(self) -> str | None:
         """Return a content-based SHA-256 digest of this vocabulary's Parquet indices."""
         if self.tier == "core":
-            return _rust.core_vocab_sha256()
+            return _native.core_vocab_sha256()
         if self.path is None or not self.path.is_dir():
             return None
         try:
-            return _rust.athena_vocab_sha256(str(self.path))
+            return _native.athena_vocab_sha256(str(self.path))
         except ValueError:
             return None
 

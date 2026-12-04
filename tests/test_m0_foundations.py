@@ -23,8 +23,8 @@ from omopsim.population import Population
 from omopsim.site import EtlQuirks, SiteProfile
 
 
-def test_dgp_v2_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) -> None:
-    """In dgp_version=2, changing NC count or bg cloud size leaves clinical biology fixed."""
+def test_dgp_v3_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) -> None:
+    """Changing NC count or bg cloud size leaves clinical biology fixed."""
     pop = Population(n=300, calendar=("2016-01-01", "2024-12-31"))
     site = SiteProfile.preset("gp")
 
@@ -36,7 +36,6 @@ def test_dgp_v2_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) 
             negative_control_count=0, background_cloud_size=0
         ),
         site=site,
-        dgp_version=2,
         seed=42,
     ).generate(d_base, oracle=True).close()
 
@@ -46,7 +45,6 @@ def test_dgp_v2_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) 
             negative_control_count=25, background_cloud_size=1_200
         ),
         site=site,
-        dgp_version=2,
         seed=42,
     ).generate(d_mut, oracle=True).close()
 
@@ -64,7 +62,7 @@ def test_dgp_v2_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) 
             ),
             (
                 "oracle/oracle_treatment.parquet",
-                "1 = 1",
+                "pathway NOT IN ('background', 'background_drug')",
             ),
         ):
             p1 = str((d_base / tbl).resolve()).replace("'", "''")
@@ -78,19 +76,17 @@ def test_dgp_v2_substream_isolation_for_nc_and_background_cloud(tmp_path: Path) 
             assert len(rows1) > 0
             assert rows1 == rows2
 
-        # Observed clinical conditions (excluding NC & BG concepts) must also be identical!
+        # Observed clinical pathway conditions must also be identical (excluding NC & BG concepts)
         c1 = str((d_base / "cdm" / "condition_occurrence.parquet").resolve()).replace("'", "''")
         c2 = str((d_mut / "cdm" / "condition_occurrence.parquet").resolve()).replace("'", "''")
+        o1 = str((d_base / "oracle" / "oracle_disease_onset.parquet").resolve()).replace("'", "''")
         q = (
             "SELECT person_id, condition_concept_id, condition_start_date, condition_end_date, "
             "condition_status_concept_id "
             "FROM read_parquet('{p}') "
-            "WHERE condition_concept_id < 2000000000 "
-            "  AND condition_concept_id NOT IN ("
-            "    139099,40568467,374375,81151,373478,134438,257007,4002650,81878,194133,"
-            "    260139,380094,140673,436070,318800,75860,376382,318736,81902,379019,"
-            "    372328,133141,139900,440358,195562"
-            "  ) "
+            "WHERE condition_concept_id IN ("
+            f"  SELECT DISTINCT condition_concept_id FROM read_parquet('{o1}')"
+            ") "
             "ORDER BY ALL"
         )
         assert con.execute(q.format(p=c1)).fetchall() == con.execute(q.format(p=c2)).fetchall()
@@ -222,7 +218,6 @@ def test_config_roundtrip_json_toml_and_standalone_cli_parity(tmp_path: Path) ->
             EtlQuirks(drop_reference_ranges=True, truncate_lookback_days=730)
         ),
         cdm_version="5.5",
-        dgp_version=2,
         seed=123,
     )
 
@@ -236,7 +231,7 @@ def test_config_roundtrip_json_toml_and_standalone_cli_parity(tmp_path: Path) ->
     # Compact researcher-authored TOML config with `site = "ehr"` shorthand
     short_toml = tmp_path / "short.toml"
     short_toml.write_text(
-        'cdm_version = "5.5"\ndgp_version = 2\nseed = 7\nsite = "ehr"\n[population]\nn = 50\n',
+        'cdm_version = "5.5"\ndgp_version = 3\nseed = 7\nsite = "ehr"\n[population]\nn = 50\n',
         encoding="utf-8",
     )
     sim_short = osim.Simulation.from_config(short_toml)
@@ -316,40 +311,46 @@ def test_vocab_content_sha256_is_path_invariant_and_content_sensitive(tmp_path: 
     assert osim.Vocab.athena(dir_b).content_sha256() != sha_a
 
 
-def test_dgp_v1_legacy_and_v2_oracle_calibration(tmp_path: Path) -> None:
-    """Both dgp_version=1 (frozen v0.1) and dgp_version=2 calibrate against the Rust Oracle."""
-    for dgp_v in (1, 2):
-        sim = osim.Simulation(
-            population=Population(n=2_000, calendar=("2016-01-01", "2024-12-31")),
-            clinical=ClinicalModel.general_population(background_cloud_size=0),
-            site=SiteProfile.preset("gp"),
-            dgp_version=dgp_v,
-            seed=42,
-        )
-        with sim.generate(tmp_path / f"v{dgp_v}", oracle=True) as run:
-            assert run.oracle is not None
-            assert run.oracle.dgp_version() == dgp_v
-            con = run.to_duckdb(":memory:", materialize=False)
-            try:
-                alive = con.execute(
-                    """
-                    SELECT person_id,
-                           CASE WHEN true_death_date IS NOT NULL
-                                     AND true_death_date <= DATE '2020-12-31'
-                                THEN 1 ELSE 0 END AS y_death
-                    FROM oracle.oracle_person
-                    WHERE true_death_date IS NULL OR true_death_date > DATE '2018-12-31'
-                    ORDER BY person_id
-                    """
-                ).fetchnumpy()
-            finally:
-                con.close()
-            c = {
-                "person_id": alive["person_id"],
-                "cohort_start_date": ["2018-12-31"] * len(alive["person_id"]),
-            }
-            pr = run.oracle.predict_risk(c, "death", horizon_days=730)["true_risk"].to_numpy()
-            emp = float(alive["y_death"].mean())
-            orc = float(pr.mean())
-            se = float(np.sqrt(max(orc * (1.0 - orc), 1e-9) / len(pr)))
-            assert abs(emp - orc) < 3.5 * se, f"v{dgp_v} drift: emp={emp:.5f}, orc={orc:.5f}"
+def test_dgp_v3_oracle_calibration_and_legacy_rejection(tmp_path: Path) -> None:
+    """Legacy dgp_version 1/2 are rejected; dgp_version=3 calibrates against the Rust Oracle."""
+    for legacy_v in (1, 2):
+        with pytest.raises(osim.SpecificationError, match="only dgp_version=3 is supported"):
+            osim.Simulation(
+                population=Population(n=100),
+                dgp_version=legacy_v,  # type: ignore[arg-type]
+                seed=42,
+            )
+
+    sim = osim.Simulation(
+        population=Population(n=2_000, calendar=("2016-01-01", "2024-12-31")),
+        clinical=ClinicalModel.general_population(background_cloud_size=0),
+        site=SiteProfile.preset("gp"),
+        seed=42,
+    )
+    with sim.generate(tmp_path / "v3", oracle=True) as run:
+        assert run.oracle is not None
+        assert run.oracle.dgp_version() == 3
+        con = run.to_duckdb(":memory:", materialize=False)
+        try:
+            alive = con.execute(
+                """
+                SELECT person_id,
+                       CASE WHEN true_death_date IS NOT NULL
+                                 AND true_death_date <= DATE '2020-12-31'
+                            THEN 1 ELSE 0 END AS y_death
+                FROM oracle.oracle_person
+                WHERE true_death_date IS NULL OR true_death_date > DATE '2018-12-31'
+                ORDER BY person_id
+                """
+            ).fetchnumpy()
+        finally:
+            con.close()
+        c = {
+            "person_id": alive["person_id"],
+            "cohort_start_date": ["2018-12-31"] * len(alive["person_id"]),
+        }
+        pr = run.oracle.predict_risk(c, "death", horizon_days=730)["true_risk"].to_numpy()
+        emp = float(alive["y_death"].mean())
+        orc = float(pr.mean())
+        se = float(np.sqrt(max(orc * (1.0 - orc), 1e-9) / len(pr)))
+        assert abs(emp - orc) < 3.5 * se, f"v3 drift: emp={emp:.5f}, orc={orc:.5f}"
