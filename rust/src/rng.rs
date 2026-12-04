@@ -60,6 +60,7 @@ pub enum FeatureTag {
     BioUnobsExtra = 0x100E_524E_475F_5545,
     BioSyndromeClusters = 0x100F_524E_475F_5343,
     BioProdromalAcuity = 0x1011_524E_475F_5041,
+    BioAdSwitch = 0x1012_524E_475F_4153,
     SiteObsPeriods = 0x2001_524E_475F_4F50,
     SiteDeath = 0x2002_524E_475F_4454,
     SiteConditions = 0x2003_524E_475F_434E,

@@ -409,6 +409,222 @@ def test_athena_compile_rejects_missing_csvs(tmp_path: Path) -> None:
         osim.compile_athena(empty_dir, tmp_path / "out")
 
 
+def test_athena_background_clinical_tiering_and_exclusions(tmp_path: Path) -> None:
+    """Tier-1 Athena ranks common adult ICD-10 conditions before moderate/tail and blocks leaks."""
+    zip_path = tmp_path / "athena_tiered.zip"
+    _build_mock_athena_zip(zip_path)
+
+    # Append clinical tiering + forbidden sex/transplant/external-cause rows to the mock archive
+    src_dir = tmp_path / "athena_tiered_src"
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(src_dir)
+
+    extra_concepts = [
+        # Tier 0 common adult outpatient conditions (with HIGH concept_ids to prove priority wins!)
+        (
+            40_500_001,
+            "Cough",
+            "Condition",
+            "SNOMED",
+            "Clinical Finding",
+            "S",
+            "T0_COUGH",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_002,
+            "Gastritis",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "T0_GAST",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_011,
+            "Cough",
+            "Condition",
+            "ICD10CM",
+            "3-char billing code",
+            "",
+            "R05",
+            "20151001",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_012,
+            "Gastritis, unspecified",
+            "Condition",
+            "ICD10CM",
+            "5-char billing code",
+            "",
+            "K29.70",
+            "20151001",
+            "20991231",
+            "",
+        ),
+        # Tier 1 moderate-prevalence adult condition
+        (
+            40_500_003,
+            "Pulmonary embolism",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "T1_PE",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_013,
+            "Other pulmonary embolism",
+            "Condition",
+            "ICD10CM",
+            "6-char billing code",
+            "",
+            "I26.99",
+            "20151001",
+            "20991231",
+            "",
+        ),
+        # Forbidden background conditions (LOW concept_ids that previously polluted pos 0..3!)
+        (
+            76_744,
+            "Azoospermia",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "BAD_AZOO",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            25_698,
+            "Complication of transplanted pancreas",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "BAD_TXP",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_021,
+            "Benign hypertrophy of organ",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "BAD_N40",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_022,
+            "Benign prostatic hyperplasia",
+            "Condition",
+            "ICD10CM",
+            "5-char billing code",
+            "",
+            "N40.0",
+            "20151001",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_023,
+            "Pedestrian injured in collision",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "BAD_V01",
+            "19700101",
+            "20991231",
+            "",
+        ),
+        (
+            40_500_024,
+            "Pedestrian injured in collision with pedal cycle",
+            "Condition",
+            "ICD10CM",
+            "5-char billing code",
+            "",
+            "V01.00",
+            "20151001",
+            "20991231",
+            "",
+        ),
+        # Transplant leaf under Hyperlipidemia (432867) -> must be excluded from leaf scattering!
+        (
+            40_482_885,
+            "Posttransplant hyperlipidemia",
+            "Condition",
+            "SNOMED",
+            "Disorder",
+            "S",
+            "BAD_TXLEAF",
+            "19700101",
+            "20991231",
+            "",
+        ),
+    ]
+    with (src_dir / "CONCEPT.csv").open("a", encoding="utf-8") as fh:
+        for row in extra_concepts:
+            fh.write("\t".join(str(x) for x in row) + "\n")
+
+    extra_rels = [
+        (40_500_011, 40_500_001, "Maps to", "20151001", "20991231", ""),
+        (40_500_012, 40_500_002, "Maps to", "20151001", "20991231", ""),
+        (40_500_013, 40_500_003, "Maps to", "20151001", "20991231", ""),
+        (40_500_022, 40_500_021, "Maps to", "20151001", "20991231", ""),
+        (40_500_024, 40_500_023, "Maps to", "20151001", "20991231", ""),
+    ]
+    with (src_dir / "CONCEPT_RELATIONSHIP.csv").open("a", encoding="utf-8") as fh:
+        for row in extra_rels:
+            fh.write("\t".join(str(x) for x in row) + "\n")
+
+    extra_anc = [
+        (432867, 40_482_885, 1, 1),
+        (40_482_885, 40_482_885, 0, 0),
+    ]
+    with (src_dir / "CONCEPT_ANCESTOR.csv").open("a", encoding="utf-8") as fh:
+        for row in extra_anc:
+            fh.write("\t".join(str(x) for x in row) + "\n")
+
+    out_dir = tmp_path / "athena_tiered_out"
+    osim.compile_athena(src_dir, out_dir)
+
+    bg_ids = pq.read_table(out_dir / BACKGROUND_CLOUD_FILENAME)["concept_id"].to_pylist()
+    leaf_ids = set(pq.read_table(out_dir / LEAF_INDEX_FILENAME)["leaf_concept_id"].to_pylist())
+
+    # Forbidden concepts excluded from background cloud & transplant leaf excluded from leaf index
+    for forbidden in (76_744, 25_698, 40_500_021, 40_500_023):
+        assert forbidden not in bg_ids, (
+            f"Forbidden concept {forbidden} leaked into background cloud"
+        )
+    assert 40_482_885 not in leaf_ids, "Transplant leaf leaked into pathway leaf index"
+
+    # Priority ordering: Tier 0 (Cough, Gastritis) < Tier 1 (PE) < Tier 2 (generic background)
+    pos_cough = bg_ids.index(40_500_001)
+    pos_gast = bg_ids.index(40_500_002)
+    pos_pe = bg_ids.index(40_500_003)
+    pos_generic = bg_ids.index(40_000_002)
+    assert max(pos_cough, pos_gast) < pos_pe < pos_generic
+
+
 @dataclass
 class _FakeAdbcCursor:
     statements: list[str] = field(default_factory=list)
