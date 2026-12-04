@@ -1,6 +1,6 @@
 # `omopsim` Two-Layer Data Generating Process (DGP) Mathematical Spec
 
-`omopsim` generates a synthetic OMOP CDM v5.4 database for healthcare site $s$ via two explicitly decoupled stochastic maps:
+`omopsim` generates a synthetic OMOP CDM v5.4 / v5.5 database for healthcare site $s$ via two explicitly decoupled stochastic maps (default `dgp_version=3`; `dgp_version=2` remains selectable for historical regressions):
 
 $$\mathcal{D}_{\text{OMOP}}^{(s)} \;=\; \mathcal{O}_s\!\Big(\mathcal{B}\big(\Theta_{\text{bio}},\, \mathcal{P}_s\big)\Big)$$
 
@@ -31,8 +31,9 @@ For each person $i$:
    - $u_{i,3}$: **Neuro-psychiatric** (major depression, anxiety, insomnia, dementia, alcohol misuse)
    - $u_{i,4}$: **Respiratory-inflammatory** (COPD, asthma, influenza/COVID pneumonia, sepsis)
    - $u_{i,5}$: **GI / oncologic / general frailty** (OA, peptic ulcer, GI bleed, malignancy, baseline mortality)
-6. **Explicit unmeasured confounder / effect modifier** $U_i^{\text{unobs}} \sim \mathcal{N}(0, 1)$ (never written to `cdm.*`; persisted only in `oracle_person`).
-7. **Latent healthcare-seeking propensity** $H_i \sim \mathcal{N}(0, 1)$, weakly correlated with $\mathbf{u}_i$ and $S_i$ (drives visit frequency, ascertainment delay, and negative-control confounding).
+6. **4-dimensional orthogonal unmeasured confounding** $\mathbf{U}_i^{\text{unobs}} \in \mathbb{R}^4 \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_4)$ in `dgp_version=3` (projected along distinct clinical channels for cardiorenal, GI/frailty, metabolic, and acute-severity pathways, plus scalar `u_unobs` summary for backward compatibility; never written to `cdm.*`, persisted only in `oracle_person`).
+7. **Correlated 10-cluster latent feature geometry** (`dgp_version=3`): couples the 100 structured background ICD-10-CM conditions, 65 RxNorm drug ingredients, 40 LOINC lab/vital panels, and 23 procedures through shared latent clinical clusters so high-dimensional OMOP feature matrices exhibit realistic low-rank spectral structure (`effective_rank_ratio ≈ 0.76–0.78`) rather than white noise.
+8. **Latent healthcare-seeking propensity** $H_i \sim \mathcal{N}(0, 1)$, correlated with $\mathbf{u}_i$ and $S_i$ (drives visit frequency, ascertainment delay, prospective acute-acuity episodes, and negative-control confounding).
 
 ### 1.2 Continuous-Time Multi-State Competing Risks & Hawkes Cascades
 
@@ -49,20 +50,20 @@ All disease onset, acute event, and mortality times are generated in **continuou
   - **Ogata thinning** over piecewise upper hazard bounds $\bar{\lambda}_{i,k}$ for Hawkes-excited and state-dependent hazards.
 - **Absorbing competing all-cause mortality** ($k = \text{death}$): Gompertz baseline hazard shifted by multimorbidity burden, acute events, and frailty $u_{i,5}$. No biological events occur after true biological death time $T^{\text{death}}_i$.
 
-### 1.3 Integrated General-Population Clinical Pathways (v0.1)
+### 1.3 Integrated General-Population Clinical Pathways (`dgp_version=3`)
 
-All pathways run **simultaneously inside the same general population** so any OHDSI cohort definition extracts realistic patients and comorbidities from one database:
+All pathways run **simultaneously inside the same general population** (**65 verified RxNorm ingredients**, **40 LOINC measurement panels**, **23 procedures**, **100 structured ICD-10-CM background diseases**, and **25 disjoint exact-null negative controls**) so any OHDSI cohort definition extracts realistic patients and comorbidities from one database:
 
-| Pathway | Core Conditions / Events | Core Drugs | Key Biomarkers | Classic OHDSI Tasks Enabled |
+| Pathway | Core Conditions / Events | Core Drugs (65 RxNorm Ingredients) | Key Biomarkers (40 LOINCs) | Classic OHDSI Tasks Enabled |
 |---|---|---|---|---|
-| **1. Cardiometabolic & Renal** | HTN, T2DM, dyslipidemia, CKD, CAD, MI, CHF, PVD, diabetic complications | Metformin, sulfonylureas, SGLT2i, statins, ACEi/ARB, beta-blockers | BMI, SBP, DBP, HbA1c, eGFR, Creatinine, LDL | `DCSI`, `Charlson`, T2DM→CKD/MI/Stroke |
-| **2. Atrial Fibrillation & Thrombosis** | AFib, ischemic stroke, major bleeding | Warfarin, DOACs (Apixaban/Rivaroxaban) | eGFR, Hemoglobin, SBP | Reps 2020 (`CHADS2`, `CHA2DS2-VASc`) |
-| **3. Musculoskeletal & GI Safety** | Osteoarthritis, peptic ulcer, GI hemorrhage | Celecoxib, Diclofenac, Naproxen, Ibuprofen, PPIs (Omeprazole) | Hemoglobin, Creatinine | Eunomia replacement, `CohortMethod` / PLP |
-| **4. Mental Health** | Major depressive disorder, anxiety, insomnia, substance use + multi-outcome set | SSRIs / SNRIs (Sertraline, Fluoxetine, Citalopram, Venlafaxine) | BMI, SBP | Reps 2018 (21 outcomes), Reps 2021 (3-yr LTFU) |
-| **5. Acute Respiratory / Infection** | COPD, asthma, influenza, COVID-19 (2020+ shift), pneumonia, sepsis | Inhaled bronchodilators, corticosteroids, antibiotics | CRP, Troponin, Hemoglobin | Williams 2022 (`Seek COVER` H/I/F) |
-| **6. Neurodegenerative / Aging** | Dementia, mild cognitive impairment, falls/fractures | Donepezil, Memantine | BMI, SBP, HbA1c | John 2022 (`Walters DRS` + BMI) |
-| **7. Negative Controls** | **20–30 exact-null outcomes** ($\text{HR}_{\text{drug}} \equiv 1.00$), driven by age, sex, frailty, and care-seeking $H_i$ | — | — | Schuemie empirical calibration (`CohortMethod`) |
-| **8. Zipf Background Cloud** | Age/sex/frailty-conditioned long tail of non-pathway conditions, drugs, and procedures | Background Rx cloud | — | Realistic OMOP covariate dimensionality & sparsity |
+| **1. Cardiometabolic & Renal** | HTN, T2DM, dyslipidemia, CKD, CAD, MI, CHF (incl. ADHF), PVD, diabetic complications | 4-class HTN (`ACEi`, `ARB`, `CCB`, `Thiazide`), 4-class T2DM (`Metformin`, `SU`, `SGLT2i`, `GLP-1 RA`), statins, beta-blockers, loop diuretics | BMI, SBP, DBP, HbA1c, glucose, eGFR, Creatinine, BUN, K+, Na+, LDL, HDL, TG, BNP/NT-proBNP | LEGEND-HTN, LEGEND-T2DM, `DCSI`, `Charlson`, T2DM→CKD/MI/Stroke |
+| **2. Atrial Fibrillation & Thrombosis** | AFib, ischemic stroke, major bleeding | Warfarin, DOACs (Apixaban/Rivaroxaban) | eGFR, Hemoglobin, Platelets, INR, SBP | Reps 2020 (`CHADS2`, `CHA2DS2-VASc`), AFib DOAC vs Warfarin |
+| **3. Musculoskeletal & GI Safety** | Osteoarthritis, peptic ulcer, GI hemorrhage | Celecoxib, Diclofenac, Naproxen, Ibuprofen, PPIs (Omeprazole, Pantoprazole) | Hemoglobin, Hematocrit, Ferritin, Creatinine | Eunomia replacement, `CohortMethod` + `EmpiricalCalibration` / PLP |
+| **4. Mental Health** | Major depressive disorder, anxiety, insomnia, substance use + nausea/multi-outcome set | SSRIs / SNRIs (Sertraline, Fluoxetine, Citalopram, Escitalopram, Venlafaxine) | BMI, SBP, TSH, Liver panel | Reps 2018, Reps 2021 (3-yr LTFU) |
+| **5. Acute Respiratory / Infection** | COPD, asthma, influenza, COVID-19 (2020+ shift), pneumonia, sepsis | Inhaled bronchodilators, corticosteroids, antibiotics, antivirals | CRP, WBC, Lactate, Procalcitonin, Troponin, Hemoglobin | Williams 2022 (`Seek COVER`), SCCS |
+| **6. Neurodegenerative / Aging** | Dementia, mild cognitive impairment, falls/fractures | Donepezil, Memantine | BMI, SBP, HbA1c, Vitamin B12, TSH | John 2022 (`Walters DRS`) |
+| **7. Negative Controls** | **25 exact-null outcomes** ($\text{HR}_{\text{drug}} \equiv 1.00$), driven by age, sex, frailty, care-seeking $H_i$, and 4D unmeasured confounding | — | — | Schuemie empirical calibration (`CohortMethod` / `EmpiricalCalibration`) |
+| **8. Correlated Background Cloud** | 100 structured ICD-10-CM background conditions + Tier-1 Athena Zipf long tail, clustered across 10 latent clinical dimensions | Concomitant chronic & acute background Rx | Complete metabolic, CBC, lipid, hepatic, cardiac & endocrine panels (40 LOINCs) + 23 procedures | Realistic OMOP high-dimensional spectral geometry & sparsity |
 
 ### 1.4 Coupled Longitudinal Biomarkers
 
@@ -92,16 +93,17 @@ $$\text{logit}\,P(A_i = 1 \mid \mathcal{F}_{t^-}) = \gamma_0 + \boldsymbol{\gamm
 
 ## 2. Layer 2 — Healthcare-System `SiteProfile` Observation Lens ($\mathcal{O}_s$)
 
-Layer 2 transforms each patient's continuous latent timeline into OMOP CDM v5.4 tables according to site profile $s$:
+Layer 2 transforms each patient's continuous latent timeline into OMOP CDM v5.4 / v5.5 tables according to site profile $s$:
 
 | Dimension | `claims` *(CCAE / MDCR / Optum)* | `gp` *(IPCI / CPRD / SIDIAP)* | `ehr` *(AMC / Optum EHR)* | `linked` *(CPRD-HES-ONS / Nordic)* |
 |---|---|---|---|---|
-| **`observation_period`** | Closed enrollment spells (median ~3.5y), churn & multi-spell re-enrollment gaps | Long continuous registration from calendar start (median ~6.6y) | Open-world encounter-inferred (first-to-last observed encounter) | Long closed registration + registry linkage |
-| **Visits (`visit_occurrence`)** | Complete cross-facility OP / ED / IP | Dense GP/OP; delayed/incomplete IP | Dense IP / ED / ICU (`visit_detail`); blind to outside primary care | Complete GP + IP / ED / ICU |
-| **Diagnoses** | Billing ICD-10-CM/9-CM → SNOMED; rule-out & upcoding noise | Coarser primary-care coding; 7–30d hospital discharge lag | Fine SNOMED + IP primary/secondary `condition_status_concept_id` | Dual GP + primary IP |
+| **Demographics & Privacy** | Commercial 18–64 age cliff (`p90 ≈ 64`, `0` aged 80+) or Medicare 65+ | EU GDPR race suppression (`0%` known race) | Full hospital adult mix + US race/ethnicity | Full national population registry |
+| **`observation_period`** | Closed enrollment spells with churn, multi-spell re-enrollment & orthogonal LTFU floor | Long continuous registration (`p10 ≈ 0.65y`) | Open-world encounter-inferred (`p10 ≈ 0.26y`) | Long closed registration + registry linkage |
+| **Visits (`visit_occurrence`)** | Complete cross-facility OP / ED (`0.28–0.89/py`) / IP | Dense GP/OP; ER (`0.27–0.46/py`) & delayed/incomplete IP | Dense IP / ED / ICU (`visit_detail`) + acute workups | Complete GP + IP / ED / ICU |
+| **Diagnoses** | Billing ICD-10-CM/9-CM → SNOMED; calibrated GI bleed PPV (`0.64–0.83`) + secondary IP codes | Coarser primary-care coding; 7–30d hospital discharge lag | Fine SNOMED + IP primary/secondary `condition_status_concept_id` | Dual GP + primary IP |
 | **Drugs** | Pharmacy dispensing (`days_supply`, refills, PDC); misses OTC | GP prescribing; misses hospital/IV drugs & primary non-adherence | Dense inpatient MAR; incomplete outpatient refills | Prescribing + dispensing + MAR |
-| **Labs (`measurement`)** | 70–95% order-only (`value_as_number = NULL`); sparse BMI/BP | Rich outpatient vitals/chronic panels + acuity-driven MNAR | Dense inpatient labs with strong **Agniel 2018 timing/frequency MNAR** | High-completeness numeric labs + ranges |
-| **`death`** | 25–50% captured (missed deaths look like disenrollment) | 75–90% captured with notification lag | ~98% in-hospital, 15–35% out-of-hospital (silent competing-risk distortion) | ~98–99% via registry linkage |
+| **Labs & Vitals (`measurement`)** | Sparse vitals (`1.2–1.7%` BMI/BP) & mostly order-only labs | Rich outpatient vitals (`~94%`) + chronic panel orders | Rich vitals (`~90%`) + **Agniel (2018) acute workup lab-presence MNAR** | High-completeness numeric 40-LOINC panels + ranges |
+| **`death`** | ~15–50% captured (missed deaths look like disenrollment) | ~67–90% captured with notification lag | High in-hospital capture, low out-of-hospital (silent competing-risk distortion) | ~91–99% via registry linkage |
 
 ### Cross-Site Shift & ETL-Quirk Knobs
 Every `SiteProfile` exposes explicit perturbations:
@@ -116,8 +118,9 @@ Every `SiteProfile` exposes explicit perturbations:
 
 The oracle lives strictly in `oracle/` (Parquet) or the `oracle` schema (DuckDB/PostgreSQL):
 
-- **`oracle_person`**: `person_id`, `gender_concept_id`, `true_birth_date`, `true_death_date`, `u1..u5`, `u_unobs`, `deprivation`, `care_seeking`, `adherence_pdc`, `provider_id`, `provider_iv`, `provider_iv_anticoag`, `provider_iv_dm`.
+- **`oracle_person`**: `person_id`, `gender_concept_id`, `true_birth_date`, `true_death_date`, `u1..u5`, `u_unobs`, `u_unobs_2..4`, `deprivation`, `care_seeking`, `adherence_pdc`, `provider_id`, `provider_iv`, `provider_iv_anticoag`, `provider_iv_dm`.
 - **`oracle_disease_onset`**: `person_id`, `pathway`, `condition_concept_id`, `true_onset_date`, `first_observed_date` (nullable if missed by $\mathcal{O}_s$).
+- **Supported Oracle Endpoints:** Exact forward-conditioned competing-risk cumulative incidence (`predict_risk` + `true_risk_se`), survival, and counterfactuals across all **8 clinical endpoints** (`ami`, `stroke`, `gi_bleed`, `chf`, `ckd`, `dementia`, `nausea`, `sepsis`), `death`, and all 25 negative controls.
 - **`oracle_treatment`**: `person_id`, `pathway`, `drug_concept_id`, `ingredient_concept_id`, `index_date`, `stop_date`, `true_propensity` (nullable for background drugs), `true_log_hr`.
 - **`oracle_metadata`**: `spec_json`, `spec_sha256`, `seed`, `omopsim_version`, `vocab_tier`.
 

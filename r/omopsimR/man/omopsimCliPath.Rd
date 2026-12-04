@@ -15,6 +15,7 @@ Normalized path to the `omopsim-cli` executable.
 \description{
 If an explicit `path` is provided, validates that it exists and is executable
 (failing fast instead of silently falling back). Otherwise searches (in order):
-`OMOPSIM_CLI` environment variable, `PATH`, and a local source-tree build
+`OMOPSIM_CLI` environment variable, `PATH`, the `omopsimR` user cache populated
+by \code{\link{omopsimInstallCli}}, and a local source-tree build
 (`rust/target/release/omopsim-cli`, with `.exe` suffix on Windows).
 }

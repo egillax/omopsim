@@ -1297,3 +1297,59 @@ test_that("omopsimGenerate supports allowInt64Keys for personIdOffset > 2^31 - 1
   expect_equal(pids[1L], 3000000001)
   expect_equal(pids[20L], 3000000020)
 })
+
+test_that("omopsimInstallCli resolves assets, verifies SHA-256, and populates cache discovery", {
+  # 1. Cross-platform asset naming matches release.yml artifacts
+  expect_equal(omopsimR:::.omopsim_cli_asset_name("Linux", "x86_64"), "omopsim-cli-linux-x86_64")
+  expect_equal(omopsimR:::.omopsim_cli_asset_name("Linux", "aarch64"), "omopsim-cli-linux-aarch64")
+  expect_equal(omopsimR:::.omopsim_cli_asset_name("Darwin", "arm64"), "omopsim-cli-macos-arm64")
+  expect_equal(omopsimR:::.omopsim_cli_asset_name("Darwin", "x86_64"), "omopsim-cli-macos-x86_64")
+  expect_equal(omopsimR:::.omopsim_cli_asset_name("Windows", "x86-64"), "omopsim-cli-windows-x86_64.exe")
+  expect_error(omopsimR:::.omopsim_cli_asset_name("FreeBSD", "x86_64"), "Unsupported operating system")
+  expect_error(omopsimR:::.omopsim_cli_asset_name("Windows", "arm64"), "x86_64 only")
+
+  # 2. Checksum parser handles standard GNU and BSD formats
+  fake_hash <- paste(rep("a", 64L), collapse = "")
+  expect_equal(
+    omopsimR:::.omopsim_parse_checksum(c(paste0(fake_hash, "  dist/omopsim-cli-linux-x86_64")), "omopsim-cli-linux-x86_64"),
+    fake_hash
+  )
+  expect_equal(
+    omopsimR:::.omopsim_parse_checksum(c(paste0(toupper(fake_hash), " *omopsim-cli-macos-arm64")), "omopsim-cli-macos-arm64"),
+    fake_hash
+  )
+  expect_null(omopsimR:::.omopsim_parse_checksum(c("# comment"), "omopsim-cli-linux-x86_64"))
+
+  # 3. End-to-end offline install via local file:// mirror with real omopsim-cli binary
+  real_bin <- omopsimCliPath()
+  td <- tempfile("omopsimR_install_cli_")
+  mirror_dir <- file.path(td, "mirror")
+  dest_dir <- file.path(td, "dest")
+  dir.create(mirror_dir, recursive = TRUE)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  asset <- omopsimR:::.omopsim_cli_asset_name()
+  staged_asset <- file.path(mirror_dir, asset)
+  expect_true(file.copy(real_bin, staged_asset, overwrite = TRUE))
+  actual_sha <- omopsimR:::.omopsim_file_sha256(staged_asset)
+  expect_true(is.character(actual_sha) && !is.na(actual_sha) && nchar(actual_sha) == 64L)
+
+  sums_path <- file.path(mirror_dir, "SHA256SUMS.txt")
+  writeLines(sprintf("%s  %s", actual_sha, asset), sums_path)
+
+  mirror_norm <- normalizePath(mirror_dir, winslash = "/", mustWork = TRUE)
+  base_url <- if (startsWith(mirror_norm, "/")) paste0("file://", mirror_norm) else paste0("file:///", mirror_norm)
+
+  installed <- omopsimInstallCli(destDir = dest_dir, baseUrl = base_url, quiet = TRUE)
+  expect_true(file.exists(installed))
+  info <- omopsimInfo(cliPath = installed)
+  expect_true(is.list(info) && nzchar(info$version))
+
+  # 4. Tampered SHA-256 fails fast and never overwrites destination
+  writeLines(sprintf("%s  %s", paste(rep("0", 64L), collapse = ""), asset), sums_path)
+  expect_error(
+    omopsimInstallCli(destDir = dest_dir, baseUrl = base_url, force = TRUE, quiet = TRUE),
+    "SHA-256 checksum mismatch"
+  )
+  expect_true(file.exists(installed))
+})

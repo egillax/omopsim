@@ -22,18 +22,18 @@ Generated patients **always** carry **real OMOP Standard Concept IDs** (`standar
 
 ## 3. Tier-0: Bundled Clean-Room Core (`Vocab.core()`, Default)
 
-Shipped directly inside the wheel at `omopsim/vocab/_core/*.parquet` (~0.3 MB total across all 12 CDM v5.5 / 9 CDM v5.4 tables) for **zero-friction offline use**:
+Shipped directly inside the wheel at `omopsim/vocab/_core/*.parquet` and embedded in `omopsim-cli` (**~80 KB total** across all 12 CDM v5.5 / 9 CDM v5.4 tables, **1,723 concepts** = **513 verified Athena non-custom concepts** + 1,210 custom `omopsim_bg` concepts) for **zero-friction offline use**:
 
 1. **Verbatim open vocabularies:**
    - Complete OMOP structural concepts (`Gender`, `Race`, `Ethnicity`, `Visit`, `* Type`, `Condition Status`, `CDM` v5.4 version concept `756265` and v5.5 `902984` with `standard_concept = 'S'` verified directly against OHDSI Athena 2026-10b, `None` vocabulary row, Medicare `Specialty` concepts).
-   - Real NLM RxNorm Ingredients & Clinical Drugs covering all v0.1 pathways + drug cloud with Athena-verified `drug_strength` rows (including unit `{actuat}` `45744809` for albuterol MDI) and real ingredient $\to$ drug `concept_ancestor` links.
-   - Real LOINC measurements (including BMI `3038553`, SBP `3004249`, DBP `3012888`, HbA1c `3004410`, race-free CKD-EPI 2021 eGFR `1619025` / LOINC `98979-8` with UCUM `720870`, Creatinine `3016723`, LDL `3028288`, Hemoglobin `3000963`, CRP `3020460`, high-sensitivity Troponin I `36306105` / LOINC `89579-7`) + real UCUM `unit_concept_id`s + clinically realistic sex-specific `range_low` / `range_high`.
-   - Real US Public Domain ICD-10-CM & ICD-9-CM source concepts with 100% Athena-verified `Maps to` relationships (including ICD-9-CM `'250.4'` `44824074 -> 192279 -> concept_ancestor -> 443731` for `RiskScore("dcsi")`).
+   - **130 real NLM RxNorm concepts** (**65 Ingredients + 65 Clinical Drugs**) covering all `dgp_version=3` pathways (4-class HTN, 4-class T2DM, AFib, OA/GI, respiratory, psych, dementia, concomitant background drugs) with Athena-verified `drug_strength` rows and real ingredient $\to$ drug `concept_ancestor` links.
+   - **40 real LOINC measurements** (vitals, metabolic, renal/CKD-EPI 2021 eGFR, lipid, CBC, hepatic, cardiac high-sensitivity Troponin I & BNP/NT-proBNP, endocrine, inflammatory) + **24 real UCUM `unit_concept_id`s** + clinically realistic sex-specific `range_low` / `range_high`.
+   - **23 standard procedures** + **52 ICD-10-CM & 48 ICD-9-CM** US Public Domain source concepts with 100% Athena-verified `Maps to` relationships (including ICD-9-CM `'250.4'` `44824074 -> 192279 -> concept_ancestor -> 443731` for `RiskScore("dcsi")`).
 
 2. **Clean-room standard condition & background layer:**
    - Emits **exact real OHDSI Apache-2.0 surrogate `concept_id` integers** with `standard_concept = 'S'`, `domain_id`, and `vocabulary_id` (`'SNOMED'` for verified clinical anchor conditions/procedures/observations, `'omopsim_bg'` for custom synthetic `2_000_001_000+` background cloud concepts). Zero WHO ATC rows are bundled in Tier-0.
    - Uses **original clean-room synthetic display names (`Synthetic ...`)** on all `vocabulary_id = 'SNOMED'` rows (zero verbatim SNOMED CT FSNs/Preferred Terms on SNOMED rows, zero WHO ATC strings) and non-proprietary `CORE_*` placeholder `concept_code` values (verified in `prognos` and HADES: **no** OHDSI SQL matches on SNOMED `concept_code`; only `ICD9CM` `concept_code` patterns are inspected). Validity dates use uniform placeholder bounds (`1970-01-01`–`2099-12-31`).
-   - Provides a **minimal anchor grouping DAG** in `concept_ancestor` and `concept_relationship` whose induced closure over all 393 shipped non-custom concept IDs matches Athena 2026-10b on active `Maps to`, `concept_ancestor` pairs & separation levels, clinical-drug `drug_strength` rows (omitting ingredient self-rows; placeholder validity dates), and `relationship` flags:
+   - Provides a **minimal anchor grouping DAG** in `concept_ancestor` and `concept_relationship` whose induced closure over all **513 shipped non-custom concept IDs** matches Athena 2026-10b on active `Maps to`, `concept_ancestor` pairs & separation levels, clinical-drug `drug_strength` rows (omitting ingredient self-rows; placeholder validity dates), and `relationship` flags:
      - `441840` (`Clinical finding`) ancestor root with `min_levels_of_separation > 2` for `Concepts("condition", ancestors=True)`.
      - Standard RxNorm `Ingredient` ancestors for `Concepts("drug", ancestors=True)` (with full WHO ATC classification available via Tier-1 `Vocab.athena()`).
      - Visit hierarchy (`9201` Inpatient → `32037` ICU, plus self-rows matching Athena 2026-10b).
