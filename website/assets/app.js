@@ -1,47 +1,54 @@
-/* omopsim website controller: theme toggle, code tabs, clipboard copy, table highlight, docs search + scrollspy */
+/* omopsim interactive UI controller (theme button, ARIA tabs, clipboard copy, docs search + scrollspy) */
 
 (function () {
   "use strict";
 
-  // 1. Light / dark theme
   const root = document.documentElement;
-  const saved = localStorage.getItem("omopsim-theme");
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  root.setAttribute("data-theme", saved || (prefersDark ? "dark" : "light"));
-
   const themeBtn = document.getElementById("theme-toggle");
+
   function syncThemeBtn() {
     if (!themeBtn) return;
     const dark = root.getAttribute("data-theme") === "dark";
     themeBtn.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
     themeBtn.innerHTML = dark
-      ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>'
-      : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+      ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>'
+      : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   }
+
   syncThemeBtn();
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
       const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
       root.setAttribute("data-theme", next);
-      localStorage.setItem("omopsim-theme", next);
+      try {
+        localStorage.setItem("omopsim-theme", next);
+      } catch (_e) {}
       syncThemeBtn();
     });
   }
 
-  // 2. Code tabs
+  // ARIA-compliant code tabs
   document.querySelectorAll("[data-tab-group]").forEach((group) => {
-    const tabs = group.querySelectorAll("[data-tab]");
+    const tabs = group.querySelectorAll('[role="tab"]');
     const panes = group.querySelectorAll("[data-pane]");
     tabs.forEach((tab) => {
       tab.addEventListener("click", () => {
         const key = tab.getAttribute("data-tab");
-        tabs.forEach((t) => t.classList.toggle("active", t === tab));
-        panes.forEach((p) => p.classList.toggle("active", p.getAttribute("data-pane") === key));
+        tabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        panes.forEach((p) => {
+          const active = p.getAttribute("data-pane") === key;
+          p.classList.toggle("active", active);
+          p.hidden = !active;
+        });
       });
     });
   });
 
-  // 3. Copy to clipboard
+  // Clipboard copy with reliable reset
   document.querySelectorAll("[data-copy-target]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const sel = btn.getAttribute("data-copy-target");
@@ -55,78 +62,92 @@
         text = el ? el.innerText : "";
       }
       if (!text) return;
+      const prev = btn.textContent;
       try {
         await navigator.clipboard.writeText(text.trim());
-        const prev = btn.textContent;
         btn.textContent = "Copied";
-        setTimeout(() => {
-          btn.textContent = prev;
-        }, 1400);
       } catch (_e) {
-        btn.textContent = "Copy failed";
+        btn.textContent = "Select & Copy";
       }
+      setTimeout(() => {
+        btn.textContent = prev;
+      }, 1500);
     });
   });
 
-  // 4. Site modality column highlight (table stays fully visible at all times)
-  const modBtns = document.querySelectorAll("[data-col-focus]");
-  const modTable = document.getElementById("modality-table");
-  if (modBtns.length && modTable) {
-    modBtns.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const col = btn.getAttribute("data-col-focus");
-        modBtns.forEach((b) => b.classList.toggle("active", b === btn));
-        modTable.querySelectorAll("[data-col]").forEach((cell) => {
-          cell.classList.toggle("col-active", col !== "all" && cell.getAttribute("data-col") === col);
-        });
-      });
-    });
+  // Mobile TOC drawer: collapse by default on narrow viewports so content starts above the fold
+  const tocDrawer = document.getElementById("toc-drawer");
+  if (tocDrawer && window.innerWidth <= 920) {
+    tocDrawer.removeAttribute("open");
   }
 
-  // 5. Docs filter + scrollspy
+  // Docs search filter: hides orphaned .toc-group headers + shows empty state
   const filterInput = document.getElementById("docs-filter");
+  const filterEmpty = document.getElementById("filter-empty");
   const sections = Array.from(document.querySelectorAll(".doc-section"));
   const tocLinks = Array.from(document.querySelectorAll(".docs-toc a"));
+  const tocGroups = Array.from(document.querySelectorAll(".toc-group"));
 
   if (filterInput && sections.length) {
     filterInput.addEventListener("input", () => {
       const q = filterInput.value.trim().toLowerCase();
+      let visibleCount = 0;
+
       sections.forEach((sec) => {
         const match = !q || sec.innerText.toLowerCase().includes(q);
         sec.style.display = match ? "" : "none";
+        if (match) visibleCount += 1;
       });
+
       tocLinks.forEach((a) => {
         const id = a.getAttribute("href").replace(/^#/, "");
         const sec = document.getElementById(id);
         a.style.display = !sec || sec.style.display !== "none" ? "" : "none";
       });
-    });
-  }
 
-  if (sections.length && tocLinks.length && "IntersectionObserver" in window) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const visible = entries.filter((e) => e.isIntersecting);
-        if (!visible.length) return;
-        const id = visible[0].target.id;
-        tocLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + id));
-      },
-      { rootMargin: "-80px 0px -65% 0px", threshold: 0 }
-    );
-    sections.forEach((s) => observer.observe(s));
-  }
-
-  // 6. Benchmark section filter
-  const benchBtns = document.querySelectorAll("[data-bench-filter]");
-  if (benchBtns.length) {
-    benchBtns.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = btn.getAttribute("data-bench-filter");
-        benchBtns.forEach((b) => b.classList.toggle("active", b === btn));
-        document.querySelectorAll("[data-bench-group]").forEach((sec) => {
-          sec.style.display = target === "all" || sec.getAttribute("data-bench-group") === target ? "" : "none";
-        });
+      tocGroups.forEach((grp) => {
+        let sib = grp.nextElementSibling;
+        let hasVisible = false;
+        while (sib && !sib.classList.contains("toc-group")) {
+          if (sib.tagName === "A" && sib.style.display !== "none") {
+            hasVisible = true;
+            break;
+          }
+          sib = sib.nextElementSibling;
+        }
+        grp.style.display = hasVisible ? "" : "none";
       });
+
+      if (filterEmpty) {
+        filterEmpty.style.display = visibleCount === 0 ? "block" : "none";
+      }
     });
+  }
+
+  // Scrollspy with bottom-of-page fallback so the final section always activates
+  if (sections.length && tocLinks.length) {
+    const setActive = (id) => {
+      tocLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + id));
+    };
+
+    const onScroll = () => {
+      const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24;
+      if (atBottom) {
+        const visibleSecs = sections.filter((s) => s.style.display !== "none");
+        if (visibleSecs.length) {
+          setActive(visibleSecs[visibleSecs.length - 1].id);
+          return;
+        }
+      }
+      let current = null;
+      for (const sec of sections) {
+        if (sec.style.display === "none") continue;
+        if (sec.getBoundingClientRect().top <= 110) current = sec.id;
+      }
+      if (current) setActive(current);
+    };
+
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
   }
 })();
