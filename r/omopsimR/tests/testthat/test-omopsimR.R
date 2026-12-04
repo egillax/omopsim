@@ -391,9 +391,14 @@ test_that("SQL identifiers are validated and rogue parquet files are never loade
     file.path(ds$parquet_dir, "cdm", "person.parquet"),
     file.path(ds$parquet_dir, "cdm", "rogue_table.parquet")
   )
+  evil_name <- if (.Platform$OS.type == "windows") {
+    "evil; DROP TABLE main.person; --.parquet"
+  } else {
+    'evil"; DROP TABLE main.person; --.parquet'
+  }
   file.copy(
     file.path(ds$parquet_dir, "cdm", "person.parquet"),
-    file.path(ds$parquet_dir, "cdm", 'evil"; DROP TABLE main.person; --.parquet')
+    file.path(ds$parquet_dir, "cdm", evil_name)
   )
   file.copy(
     file.path(ds$parquet_dir, "oracle", "oracle_person.parquet"),
@@ -1229,7 +1234,10 @@ test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path 
   seed_before <- .Random.seed
   stage_p <- omopsimR:::.make_stage_path(file.path(td, "study.duckdb"))
   expect_identical(.Random.seed, seed_before)
-  expect_equal(dirname(stage_p), td)
+  expect_equal(
+    normalizePath(dirname(stage_p), winslash = "/", mustWork = TRUE),
+    normalizePath(td, winslash = "/", mustWork = TRUE)
+  )
   expect_true(grepl("^\\.study\\.duckdb\\.stage\\.", basename(stage_p)))
 
   # 3. IEEE-754 double threshold is 2^53 - 1 (9007199254740991); 9007199254740993 is rejected
