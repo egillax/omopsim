@@ -6,10 +6,10 @@ realistic Layer-2 misclassification and unmodified Layer-1 general-population bi
 biomarker hazards, realistic drug-utilization switching/titration, plus one disjoint
 confounded positive-control ``CustomTcoPathway``):
 
-1. ``eu_gp``                — IPCI / CPRD-like primary-care registration
-2. ``us_commercial_claims`` — CCAE / Optum-like short-enrollment commercial claims
-3. ``us_medicare_claims``   — MDCR-like elderly high-morbidity claims
-4. ``hospital_ehr``         — AMC / Optum EHR-like open-world inpatient EHR
+1. ``eu_gp``                — European primary-care general practice registration
+2. ``us_commercial_claims`` — US short-enrollment commercial insurance claims (18-64)
+3. ``us_medicare_claims``   — US older-adult high-morbidity insurance claims
+4. ``hospital_ehr``         — Open-world inpatient/outpatient hospital EHR
                               (with ``InpatientConfig.realistic()`` enabled)
 
 The same four generated site datasets are reused across all three audit pillars:
