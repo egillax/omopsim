@@ -1818,14 +1818,14 @@ def test_round2_hardlink_safety_allow_int64_dgp_default_and_vocab_sha(tmp_path: 
     pids_py = pq.read_table(out_i64_py / "cdm" / "person.parquet")["person_id"].to_numpy()
     assert int(pids_py.min()) == 3_000_000_001
 
-    # 3. R3-P1-2: Omitted dgp_version defaults identically to 2 in Python AND Rust CLI
+    # 3. R3-P1-2: Omitted dgp_version defaults identically to 3 in Python AND Rust CLI
     base_dict = Simulation(population=Population(n=20), seed=314).to_config_dict()
     base_dict.pop("dgp_version", None)
     cfg_no_dgp = tmp_path / "no_dgp.json"
     cfg_no_dgp.write_text(json.dumps(base_dict), encoding="utf-8")
 
     sim_py = Simulation.from_config(cfg_no_dgp)
-    assert sim_py.dgp_version == 2
+    assert sim_py.dgp_version == 3
     out_rust_nodgp = tmp_path / "rust_nodgp"
     r_nodgp = _run_cli(["generate", "--config", str(cfg_no_dgp), "--out", str(out_rust_nodgp)])
     assert r_nodgp.returncode == 0, r_nodgp.stderr

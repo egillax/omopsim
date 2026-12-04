@@ -496,7 +496,7 @@ omopsimNetwork <- function(
     mode = c("independent", "coupled"),
     format = c("duckdb", "parquet", "sqlite"),
     cdmVersion = c("5.4", "5.5"),
-    dgpVersion = 2L,
+    dgpVersion = 3L,
     seed = 42L,
     calendarStart = "2016-01-01",
     calendarEnd = "2024-12-31",

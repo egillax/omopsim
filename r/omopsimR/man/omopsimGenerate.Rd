@@ -9,7 +9,7 @@ omopsimGenerate(
   n = 10000L,
   site = c("gp", "claims", "ehr", "linked"),
   cdmVersion = c("5.4", "5.5"),
-  dgpVersion = 2L,
+  dgpVersion = 3L,
   seed = 42L,
   calendarStart = "2016-01-01",
   calendarEnd = "2024-12-31",
@@ -36,7 +36,7 @@ omopsimGenerate(
 
 \item{cdmVersion}{Target OMOP CDM version: `"5.4"` or `"5.5"`.}
 
-\item{dgpVersion}{DGP reproducibility version (`1` or `2`).}
+\item{dgpVersion}{DGP reproducibility version (`1`, `2`, or `3`; default `3L`).}
 
 \item{seed}{Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 or non-negative base-10 digit string up to `2^64 - 1`).}
@@ -45,7 +45,7 @@ or non-negative base-10 digit string up to `2^64 - 1`).}
 
 \item{calendarEnd}{Study end date (`YYYY-MM-DD`).}
 
-\item{ageDist}{Age pyramid preset (`"general_adult"`, `"us_adult"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).}
+\item{ageDist}{Age pyramid preset (`"general_adult"`, `"us_adult"`, `"us_commercial"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).}
 
 \item{personIdOffset}{Non-negative writer-only additive offset on emitted `person_id`s
 (numeric up to `2^53 - 1`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).}

@@ -331,6 +331,7 @@ def test_legacy_duckdb_vs_native_parquet_oracle_parity(tmp_path: Path) -> None:
         population=Population(n=400, calendar=("2016-01-01", "2024-12-31")),
         clinical=ClinicalModel.general_population(background_cloud_size=25),
         site=SiteProfile.preset("gp"),
+        dgp_version=2,
         seed=202,
     )
     run = sim.generate(tmp_path / "baseline_dgp", oracle=True)

@@ -204,7 +204,11 @@ def test_archetype_definitions_misclassification_and_icd_override() -> None:
     assert eu.site.misclassification.enabled is False
 
     comm = NetworkSite.archetype("us_commercial_claims", n=250)
-    assert comm.population.age_dist == "us_adult"
+    assert comm.population.age_dist == "us_commercial"
+    assert (
+        NetworkSite.archetype("us_commercial_claims", n=250, dgp_version=2).population.age_dist
+        == "us_adult"
+    )
     assert comm.population.latent_shift == (-0.20, -0.15, 0.0, 0.0, -0.25)
     assert comm.site.cdm_source_name == "omopsim_us_commercial_claims"
     assert comm.site.icd_transition_date == "2015-10-01"
@@ -476,6 +480,7 @@ def test_hybrid_and_shapley_transportability_decomposition_logistic_model(tmp_pa
         calendar=("2016-01-01", "2024-12-31"),
         background_cloud_size=40,
         negative_control_count=0,
+        dgp_version=2,
         seed=314,
     )
 

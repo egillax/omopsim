@@ -151,10 +151,11 @@ def test_true_drug_utilization_none_vs_realistic(tmp_path: Path) -> None:
     assert sw_real["warfarin_to_doac"].median_days_to_switch is not None
     assert 45.0 <= sw_real["warfarin_to_doac"].median_days_to_switch <= 900.0
 
-    # T2DM 2nd-line add-on (metformin 1503297 -> glipizide 1560171 / empagliflozin 45774751)
+    # T2DM 2nd-line add-on (continuous-time escalation in default dgp_version=3)
     assert sw_real["t2dm_second_line_addon"] == sw_none["t2dm_second_line_addon"]
     assert sw_real["t2dm_second_line_addon"].n_switched > 50
-    assert sw_real["t2dm_second_line_addon"].median_days_to_switch == 173.0
+    assert sw_real["t2dm_second_line_addon"].median_days_to_switch is not None
+    assert 60.0 <= sw_real["t2dm_second_line_addon"].median_days_to_switch <= 1_200.0
 
     # Verify exact chronological switch order in oracle_treatment & CDM DUS realism
     con = duckdb.connect(":memory:")
