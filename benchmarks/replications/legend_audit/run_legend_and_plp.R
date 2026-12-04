@@ -826,9 +826,9 @@ run_plp_all_sites <- function(site_ids, site_dirs, db_paths, work_dir, out_dir, 
         y_true <- compute_true_y_vec(sids_te, truth_df, oname, landmark, horizon_days)
         y_cdm <- as.numeric(pred_te$outcomeCount > 0)
 
-        # Evaluate analytical Oracle risk on Test set for supported Oracle risk outcomes
+        # Evaluate analytical Oracle risk on Test set for ALL 8 supported Oracle outcomes
         p_orc_vec <- rep(NA_real_, length(sids_te))
-        if (oname %in% c("ami", "stroke", "gi_bleed")) {
+        if (oname %in% c("ami", "stroke", "gi_bleed", "chf", "ckd", "dementia", "nausea", "sepsis")) {
           orc_idx <- seq_along(sids_te)
           if (length(orc_idx) > max_oracle_test) {
             set.seed(42L)

@@ -79,6 +79,7 @@ def _feature_geometry_metrics(
     cond_pq = _pq(site_dir, "cdm", "condition_occurrence")
     drug_pq = _pq(site_dir, "cdm", "drug_exposure")
     meas_pq = _pq(site_dir, "cdm", "measurement")
+    proc_pq = _pq(site_dir, "cdm", "procedure_occurrence")
     person_pq = _pq(site_dir, "cdm", "person")
 
     counts_row = con.execute(
@@ -87,9 +88,11 @@ def _feature_geometry_metrics(
             (SELECT COUNT(DISTINCT condition_concept_id) FROM {cond_pq}) AS n_cond_codes,
             (SELECT COUNT(DISTINCT drug_concept_id) FROM {drug_pq}) AS n_drug_codes,
             (SELECT COUNT(DISTINCT measurement_concept_id) FROM {meas_pq}) AS n_meas_codes,
+            (SELECT COUNT(DISTINCT procedure_concept_id) FROM {proc_pq}) AS n_proc_codes,
             (SELECT COUNT(*) FROM {cond_pq}) AS n_cond_rows,
             (SELECT COUNT(*) FROM {drug_pq}) AS n_drug_rows,
-            (SELECT COUNT(*) FROM {meas_pq}) AS n_meas_rows
+            (SELECT COUNT(*) FROM {meas_pq}) AS n_meas_rows,
+            (SELECT COUNT(*) FROM {proc_pq}) AS n_proc_rows
         """
     ).fetchone()
     assert counts_row is not None
@@ -239,9 +242,11 @@ def _feature_geometry_metrics(
         "n_distinct_condition_concepts": int(counts_row[0]),
         "n_distinct_drug_concepts": int(counts_row[1]),
         "n_distinct_measurement_concepts": int(counts_row[2]),
-        "n_condition_rows": int(counts_row[3]),
-        "n_drug_rows": int(counts_row[4]),
-        "n_measurement_rows": int(counts_row[5]),
+        "n_distinct_procedure_concepts": int(counts_row[3]),
+        "n_condition_rows": int(counts_row[4]),
+        "n_drug_rows": int(counts_row[5]),
+        "n_measurement_rows": int(counts_row[6]),
+        "n_procedure_rows": int(counts_row[7]),
         "distinct_conditions_per_person_mean": _round_opt(per_person_row[0], 2),
         "distinct_conditions_per_person_median": _round_opt(per_person_row[1], 2),
         "distinct_conditions_per_person_p90": _round_opt(per_person_row[2], 2),
@@ -365,7 +370,8 @@ def fingerprint_site(site_id: str, site_dir: Path) -> dict[str, Any]:
                 QUANTILE_CONT(2020 - year_of_birth, 0.25) AS age_p25,
                 QUANTILE_CONT(2020 - year_of_birth, 0.50) AS age_p50,
                 QUANTILE_CONT(2020 - year_of_birth, 0.75) AS age_p75,
-                QUANTILE_CONT(2020 - year_of_birth, 0.90) AS age_p90
+                QUANTILE_CONT(2020 - year_of_birth, 0.90) AS age_p90,
+                AVG(CASE WHEN race_concept_id > 0 THEN 1.0 ELSE 0.0 END) AS frac_known_race
             FROM {person_pq}
             """
         ).fetchone()
@@ -446,7 +452,7 @@ def fingerprint_site(site_id: str, site_dir: Path) -> dict[str, Any]:
                     person_id,
                     SUM(CASE WHEN visit_concept_id = 9202 THEN 1 ELSE 0 END) AS n_op,
                     SUM(CASE WHEN visit_concept_id IN (9203, 262) THEN 1 ELSE 0 END) AS n_er,
-                    SUM(CASE WHEN visit_concept_id = 9201 THEN 1 ELSE 0 END) AS n_ip
+                    SUM(CASE WHEN visit_concept_id IN (9201, 262) THEN 1 ELSE 0 END) AS n_ip
                 FROM {visit_pq}
                 GROUP BY person_id
             )
@@ -551,7 +557,14 @@ def fingerprint_site(site_id: str, site_dir: Path) -> dict[str, Any]:
                 AVG(
                     CASE WHEN unit_concept_id IS NOT NULL AND unit_concept_id > 0
                     THEN 1.0 ELSE 0.0 END
-                ) AS frac_with_unit
+                ) AS frac_with_unit,
+                (
+                    SELECT COUNT(DISTINCT person_id)::DOUBLE
+                    FROM {meas_pq}
+                    WHERE measurement_concept_id IN (
+                        3038553, 3004249, 3012888, 3025315, 3036277, 3027018
+                    )
+                ) / NULLIF((SELECT COUNT(*)::DOUBLE FROM {person_pq}), 0) AS frac_persons_vitals
             FROM {meas_pq}
             """
         ).fetchone()
@@ -622,6 +635,7 @@ def fingerprint_site(site_id: str, site_dir: Path) -> dict[str, Any]:
             "demographics": {
                 "n_persons": int(demo[0]),
                 "frac_female": _round_opt(demo[1], 4),
+                "frac_known_race": _round_opt(demo[8], 4),
                 "mean_age_2020": _round_opt(demo[2], 2),
                 "age_quantiles_2020": {
                     "p10": _round_opt(demo[3], 1),
@@ -674,6 +688,7 @@ def fingerprint_site(site_id: str, site_dir: Path) -> dict[str, Any]:
                 "total_rows": int(lab_stats[0]),
                 "frac_numeric_value": _round_opt(lab_stats[1], 4),
                 "frac_with_unit": _round_opt(lab_stats[2], 4),
+                "frac_persons_with_vitals": _round_opt(lab_stats[3], 4),
                 "agniel_prior_1y_labs_future_ami": _round_opt(labs_ami, 3),
                 "agniel_prior_1y_labs_controls": _round_opt(labs_ctrl, 3),
                 "agniel_lab_count_ratio_ami_vs_ctrl": _round_opt(
@@ -759,6 +774,7 @@ def run_network_fingerprint(
 
     payload: dict[str, Any] = {
         "pillar": "pillar3_structural_fingerprint",
+        "dgp_version": manifest.get("dgp_version", 2),
         "elapsed_seconds": round(time.perf_counter() - t_all, 2),
         "n_per_site": manifest["n_per_site"],
         "vocab_tier": manifest["vocab_tier"],

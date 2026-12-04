@@ -123,6 +123,7 @@ def build_legend_audit_network(
     athena_dir: Path | None = None,
     background_cloud_size: int = 1_500,
     negative_control_count: int = 25,
+    dgp_version: int = PINNED_DGP_VERSION,
 ) -> osim.NetworkSimulation:
     """Build the canonical 4-site federated ``NetworkSimulation`` for the audit."""
     vocab = osim.Vocab.athena(athena_dir) if athena_dir is not None else osim.Vocab.core()
@@ -146,7 +147,7 @@ def build_legend_audit_network(
         treatment_stop_annual_rate=0.35,
     )
 
-    clinical = osim.ClinicalModel.general_population(
+    base_clinical = osim.ClinicalModel.general_population(
         baseline_hazard_multiplier=1.5,
         background_cloud_size=background_cloud_size,
         negative_control_count=negative_control_count,
@@ -164,15 +165,23 @@ def build_legend_audit_network(
             misclassification=True,
             background_cloud_size=background_cloud_size,
             negative_control_count=negative_control_count,
+            dgp_version=dgp_version,
         )
         site_prof = base_ns.site
         if archetype == "hospital_ehr":
             site_prof = replace(site_prof, inpatient=osim.InpatientConfig.realistic())
+        site_clinical = base_clinical
+        if dgp_version >= 3:
+            site_clinical = replace(
+                base_clinical,
+                unmeasured_confounding=base_ns.clinical.unmeasured_confounding,
+                prescribing_shift=base_ns.clinical.prescribing_shift,
+            )
         sites.append(
             osim.NetworkSite(
                 site_id=base_ns.site_id,
                 population=base_ns.population,
-                clinical=clinical,
+                clinical=site_clinical,
                 site=site_prof,
                 person_id_offset=base_ns.person_id_offset,
             )
@@ -183,7 +192,7 @@ def build_legend_audit_network(
         population_mode="independent",
         vocab=vocab,
         cdm_version="5.4",
-        dgp_version=PINNED_DGP_VERSION,
+        dgp_version=dgp_version,
         seed=seed,
     )
 
@@ -196,6 +205,7 @@ def export_audit_network(
     athena_dir: Path | None = None,
     background_cloud_size: int = 1_500,
     negative_control_count: int = 25,
+    dgp_version: int = PINNED_DGP_VERSION,
     generate_data_dir: Path | None = None,
     num_threads: int | None = None,
 ) -> dict[str, Any]:
@@ -207,6 +217,7 @@ def export_audit_network(
         athena_dir=athena_dir,
         background_cloud_size=background_cloud_size,
         negative_control_count=negative_control_count,
+        dgp_version=dgp_version,
     )
     toml_path = net.to_config(out_dir / "network.toml")
     sims = net.build_simulations()
@@ -229,6 +240,13 @@ def export_audit_network(
             "outpatient_death_capture": sim.site.outpatient_death_capture,
             "inpatient_enabled": sim.site.inpatient.enabled,
             "misclassification_enabled": sim.site.misclassification.enabled,
+            "capture_race_ethnicity": sim.site.capture_race_ethnicity,
+            "unmeasured_confounding": sim.clinical.unmeasured_confounding,
+            "prescribing_shift": (
+                list(sim.clinical.prescribing_shift)
+                if sim.clinical.prescribing_shift is not None
+                else None
+            ),
             "bio_spec_sha256": sim.bio_spec_sha256(),
             "spec_sha256": hashlib.sha256(spec_json.encode("utf-8")).hexdigest(),
             "seed": sim.seed,
@@ -267,7 +285,7 @@ def export_audit_network(
 
     manifest: dict[str, Any] = {
         "suite": "legend_multitask_dgp_audit",
-        "dgp_version": PINNED_DGP_VERSION,
+        "dgp_version": dgp_version,
         "vocab_tier": "athena" if athena_dir is not None else "core",
         "athena_dir": str(athena_dir) if athena_dir is not None else None,
         "n_per_site": n_per_site,
@@ -318,6 +336,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Number of exact-null negative control outcomes (default 25).",
     )
     parser.add_argument(
+        "--dgp-version",
+        type=int,
+        default=PINNED_DGP_VERSION,
+        choices=(1, 2, 3),
+        help=f"DGP version to generate (default {PINNED_DGP_VERSION}).",
+    )
+    parser.add_argument(
         "--generate-dir",
         type=Path,
         default=None,
@@ -337,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         athena_dir=args.athena_dir,
         background_cloud_size=args.background_cloud,
         negative_control_count=args.negative_controls,
+        dgp_version=args.dgp_version,
         generate_data_dir=args.generate_dir,
         num_threads=args.threads,
     )
