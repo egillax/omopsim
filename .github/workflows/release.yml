@@ -42,7 +42,7 @@ jobs:
 
   wheels-macos:
     name: Build macOS abi3 wheel (${{ matrix.target }})
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -117,12 +117,12 @@ jobs:
             asset: omopsim-cli-linux-aarch64
             bin_name: omopsim-cli
             smoke: "true"
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: omopsim-cli-macos-arm64
             bin_name: omopsim-cli
             smoke: "true"
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: omopsim-cli-macos-x86_64
             bin_name: omopsim-cli
