@@ -2,7 +2,7 @@
 % Please edit documentation in R/generate.R
 \name{omopsimLoadParquetToDuckdb}
 \alias{omopsimLoadParquetToDuckdb}
-\title{Materialize an `omopsim` Parquet directory into a DuckDB database}
+\title{Materialize an \code{omopsim} Parquet directory into a DuckDB database}
 \usage{
 omopsimLoadParquetToDuckdb(
   parquetDir,
@@ -17,31 +17,38 @@ omopsimLoadParquetToDuckdb(
 )
 }
 \arguments{
-\item{parquetDir}{Root directory containing `cdm/` (and optional `oracle/`).}
+\item{parquetDir}{Root directory containing \verb{cdm/} (and optional \verb{oracle/}).}
 
-\item{dbPath}{Destination `.duckdb` file path.}
+\item{dbPath}{Destination \code{.duckdb} file path.}
 
-\item{materialize}{If `TRUE`, materialize tables inside DuckDB; if `FALSE`, create views.}
+\item{materialize}{If \code{TRUE}, materialize tables inside DuckDB; if \code{FALSE}, create views.}
 
-\item{includeOracle}{If `TRUE` and `oracle/` exists, load into isolated `oracleSchema`.}
+\item{includeOracle}{If \code{TRUE} and \verb{oracle/} exists, load into isolated \code{oracleSchema}.}
 
-\item{initAchillesTables}{If `TRUE`, pre-create lowercase `achilles_*` tables in `resultsSchema`.}
+\item{initAchillesTables}{If \code{TRUE}, pre-create lowercase \verb{achilles_*} tables in \code{resultsSchema}.}
 
-\item{overwrite}{If `TRUE`, replace an existing file at `dbPath`.}
+\item{overwrite}{If \code{TRUE}, replace an existing file at \code{dbPath}.}
 
-\item{cdmSchema}{Target DuckDB schema name for OMOP CDM tables (default `"main"`).}
+\item{cdmSchema}{Target DuckDB schema name for OMOP CDM tables (default \code{"main"}).}
 
-\item{resultsSchema}{Target DuckDB schema name for OHDSI results/cohort tables (default `"results"`).}
+\item{resultsSchema}{Target DuckDB schema name for OHDSI results/cohort tables (default \code{"results"}).}
 
-\item{oracleSchema}{Target DuckDB schema name for isolated oracle tables (default `"oracle"`).}
+\item{oracleSchema}{Target DuckDB schema name for isolated oracle tables (default \code{"oracle"}).}
 }
 \value{
-Normalized path to `dbPath`.
+Normalized path to \code{dbPath}.
 }
 \description{
-Loads allowed OMOP CDM v5.4/v5.5 Parquet tables into `cdmSchema` (default `"main"`),
-creates a writable `resultsSchema` (`cohort`, `cohort_definition`, and optional
-lowercase Achilles tables), and loads allowed `oracle/*.parquet` tables into an
-isolated `oracleSchema` (default `"oracle"`). Stages into a temporary sibling file
+Loads allowed OMOP CDM v5.4/v5.5 Parquet tables into \code{cdmSchema} (default \code{"main"}),
+creates a writable \code{resultsSchema} (\code{cohort}, \code{cohort_definition}, and optional
+lowercase Achilles tables), and loads allowed \verb{oracle/*.parquet} tables into an
+isolated \code{oracleSchema} (default \code{"oracle"}). Stages into a temporary sibling file
 and atomically promotes it so pre-existing databases remain intact on failure.
+}
+\examples{
+out <- tempfile("omopsim_ddb_")
+ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+ddb <- omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(out, "cdm.duckdb"))
+file.exists(ddb)
+unlink(out, recursive = TRUE)
 }

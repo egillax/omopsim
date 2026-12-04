@@ -8,7 +8,7 @@ use crate::sha256::sha256_hex;
 use crate::spec::{
     CausalScenarioSpec, ClinicalSpec, DrugUtilizationSpec, EtlQuirksSpec, InpatientSpec,
     MisclassificationSpec, NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec,
-    SiteProfileSpec, VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
+    SiteProfileSpec, VocabSpec, SPEC_SCHEMA_VERSION,
 };
 
 /// Build one of the 4 built-in healthcare-system `SiteProfileSpec` presets.
@@ -235,9 +235,4 @@ pub fn bio_spec_sha256(
     });
     let json = canonical_json_string(&payload)?;
     Ok(sha256_hex(json.as_bytes()))
-}
-
-/// Return the default DGP version for new simulations (`2`).
-pub const fn current_dgp_version() -> u32 {
-    DEFAULT_DGP_VERSION
 }

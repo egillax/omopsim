@@ -98,21 +98,24 @@ pip install "omopsim[postgresql,cohorts] @ git+https://github.com/egillax/omopsi
           </div>
         </div>
 
-        <h3>R (<code>omopsimR</code> — no Python or Rust compiler needed)</h3>
-        <p>Requires <code>remotes</code> to install from GitHub. Optional OHDSI packages (<code>CDMConnector</code>, <code>DatabaseConnector</code>) are only needed if you call <code>omopsimCdm()</code> or <code>omopsimConnectionDetails()</code>.</p>
+        <h3>R (<code>omopsimR</code> — zero Python, embedded native Rust via <code>extendr</code>)</h3>
+        <p>Requires a Rust toolchain (<code>rustc &gt;= 1.85</code> and <code>cargo</code>) when building from source; all Rust dependencies are vendored inside the release source tarball for offline compilation. Optional OHDSI packages (<code>CDMConnector</code>, <code>DatabaseConnector</code>) are only needed if you call <code>omopsimCdm()</code> or <code>omopsimConnectionDetails()</code>.</p>
         <div class="code-box">
           <div class="code-bar">
             <span class="code-label">R</span>
             <button class="copy-btn" type="button" data-copy-target="#c-inst-r">Copy</button>
           </div>
           <div class="code-body">
-            <pre id="c-inst-r"><code>remotes::<span class="tok-fn">install_github</span>(<span class="tok-str">"egillax/omopsim"</span>, subdir = <span class="tok-str">"r/omopsimR"</span>)
-omopsimR::<span class="tok-fn">omopsimInstallCli</span>()   <span class="tok-cm"># Downloads binary + verifies SHA-256</span>
+            <pre id="c-inst-r"><code><span class="tok-cm"># Install self-contained vendored source tarball from GitHub Releases</span>
+<span class="tok-fn">install.packages</span>(
+  <span class="tok-str">"https://github.com/egillax/omopsim/releases/latest/download/omopsimR_0.1.0.tar.gz"</span>,
+  repos = <span class="tok-kw">NULL</span>, type = <span class="tok-str">"source"</span>
+)
 omopsimR::<span class="tok-fn">omopsimInfo</span>()</code></pre>
           </div>
         </div>
         <div class="note">
-          <strong>Offline / HPC environments:</strong> Point <code>omopsimInstallCli(baseUrl = "file:///path/to/mirror")</code> at a local folder holding the platform binary and <code>SHA256SUMS.txt</code>, or set <code>OMOPSIM_CLI=/path/to/omopsim-cli</code>.
+          <strong>From a local repository clone:</strong> Run <code>NOT_CRAN=true R CMD INSTALL --no-multiarch r/omopsimR</code> from the repository root, or stage a standalone offline CRAN tarball with <code>python3 tools/stage_cran_tarball.py</code>.
         </div>
       </section>
 
@@ -325,7 +328,7 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
       <!-- 7. R Package -->
       <section id="r-package" class="doc-section">
         <h2>R package (<code>omopsimR</code>) <a class="anchor-link" href="#r-package" aria-label="Link to R package">#</a></h2>
-        <p><code>omopsimR</code> invokes the standalone Rust <code>omopsim-cli</code> binary directly and loads Parquet tables into DuckDB or SQLite via native <code>DBI</code> (zero Python or <code>reticulate</code>).</p>
+        <p><code>omopsimR</code> embeds the native Rust engine directly in-process via <code>extendr</code> (zero Python, zero <code>reticulate</code>, zero subprocess or temporary CSV overhead) and loads Parquet tables into DuckDB or SQLite via native <code>DBI</code>.</p>
 
         <div class="table-wrap">
           <table>
@@ -334,8 +337,8 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
             </thead>
             <tbody>
               <tr>
-                <td><code>omopsimInstallCli</code></td>
-                <td><code>(version = "latest", destDir = NULL, repo = "egillax/omopsim", force = FALSE, verifyChecksum = TRUE, baseUrl = NULL, quiet = FALSE)</code><br/>Downloads and SHA-256-verifies <code>omopsim-cli</code> into the R user cache.</td>
+                <td><code>omopsimInfo</code></td>
+                <td><code>()</code><br/>Returns engine version, active backend (<code>"extendr"</code>), default DGP version, site presets, and bundled vocabulary SHA-256.</td>
               </tr>
               <tr>
                 <td><code>omopsimGenerate</code></td>
@@ -355,11 +358,19 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
               </tr>
               <tr>
                 <td><code>omopsimEvaluateOracleRisk</code></td>
-                <td><code>(x, cohort, outcome, horizonDays = 365, intervention = "observed", peerIntervention = NULL, cliPath = NULL)</code><br/>Calls the Rust Oracle directly on an R cohort data frame.</td>
+                <td><code>(x, cohort, outcome, horizonDays = 365, intervention = "observed", peerIntervention = NULL, threads = NULL)</code><br/>Evaluates forward-conditioned individual competing-risk cumulative incidence in-process.</td>
+              </tr>
+              <tr>
+                <td><code>omopsimTrueHr</code></td>
+                <td><code>(x, outcome, treat1, treat0)</code><br/>Returns the exact closed-form structural hazard ratio comparing sustained interventions <code>treat1</code> vs <code>treat0</code>.</td>
+              </tr>
+              <tr>
+                <td><code>omopsimMarginalEffect</code></td>
+                <td><code>(x, cohort, outcome, treat1, treat0, horizonDays = 365, threads = NULL)</code><br/>Computes counterfactual cohort marginal risk difference, risk ratio, RMST difference, and marginal Cox hazard ratio.</td>
               </tr>
               <tr>
                 <td><code>omopsimOracleTables</code></td>
-                <td><code>(x)</code><br/>Reads <code>oracle_person</code>, <code>oracle_disease_onset</code>, <code>oracle_treatment</code>, and <code>oracle_metadata</code>.</td>
+                <td><code>(x)</code><br/>Reads <code>oracle_person</code>, <code>oracle_disease_onset</code>, <code>oracle_treatment</code>, <code>oracle_coded_event</code>, and <code>oracle_metadata</code>.</td>
               </tr>
             </tbody>
           </table>
@@ -421,7 +432,7 @@ net &lt;- <span class="tok-fn">omopsimNetwork</span>(
   --out ./linked_100k --duckdb ./linked_100k.duckdb
 omopsim validate ./linked_100k
 omopsim network generate --n-per-site 10000 --out ./net_out --duckdb
-omopsim fixture build --out ./fixture_out</code></pre>
+omopsim fixture build --preset gp-10k --out ./fixture_out</code></pre>
           </div>
         </div>
 
@@ -531,7 +542,7 @@ omopsim-cli oracle --oracle-dir ./ehr_50k --cohort cohort.csv --outcome ami --ho
   <footer class="site-footer">
     <div class="container">
       <p class="mb-0">
-        <strong>omopsim</strong> v0.1.0 &middot; Apache-2.0 &middot; Purely synthetic data (zero PHI), never clinical evidence &middot; <a href="index.html">Overview</a> &middot; <a href="benchmarks.html">Benchmarks</a> &middot; <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
+        <strong>omopsim</strong> v0.1.0 &middot; Apache-2.0 &middot; Purely synthetic data (zero protected health information), never clinical evidence &middot; <a href="index.html">Overview</a> &middot; <a href="benchmarks.html">Benchmarks</a> &middot; <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
       </p>
     </div>
   </footer>

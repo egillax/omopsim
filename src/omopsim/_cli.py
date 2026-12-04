@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from omopsim import _native
+from omopsim import _rust
 from omopsim._errors import OmopsimError, SpecificationError
 from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion
 from omopsim.clinical import ClinicalModel
@@ -172,7 +172,7 @@ def _python_version() -> str:
     try:
         return importlib.metadata.version("omopsim")
     except importlib.metadata.PackageNotFoundError:
-        return _native.native_version()
+        return _rust.native_version()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -207,7 +207,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=(1, 2, 3),
         default=DEFAULT_DGP_VERSION,
-        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG, 3=default).",
     )
     spec_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
 
@@ -243,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(1, 2, 3),
         default=None,
         help=(
-            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "
+            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG, 3=v3 realism; "
             f"default: {DEFAULT_DGP_VERSION})."
         ),
     )
@@ -345,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=(1, 2, 3),
         default=DEFAULT_DGP_VERSION,
-        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG).",
+        help="DGP reproducibility version (1=frozen v0.1, 2=substream RNG, 3=default).",
     )
     build_cmd.add_argument("--seed", type=int, default=42, help="Master deterministic seed.")
     build_cmd.add_argument(
@@ -427,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(1, 2, 3),
         default=None,
         help=(
-            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG; "
+            f"DGP reproducibility version (1=frozen v0.1, 2=substream RNG, 3=v3 realism; "
             f"default: {DEFAULT_DGP_VERSION})."
         ),
     )
@@ -487,7 +487,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "version":
-            print(f"omopsim {_python_version()} (native={_native.native_version()})")
+            print(f"omopsim {_python_version()} (native={_rust.native_version()})")
             return 0
         if args.command == "inspect-spec":
             profile: SitePresetName = args.profile

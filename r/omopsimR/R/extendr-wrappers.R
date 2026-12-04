@@ -5,25 +5,22 @@
 #' @useDynLib omopsimR, .registration = TRUE
 NULL
 
-#' Return active native Rust backend identifier (`"extendr"`).
-rust_backend <- function() .Call(wrap__rust_backend)
-
-#' Return version, presets, and Tier-0 core vocabulary digest as JSON.
+# Return version, presets, CDM versions, and Tier-0 core vocabulary digest as JSON.
 rust_info_json <- function() .Call(wrap__rust_info_json)
 
-#' Generate a synthetic OMOP CDM Parquet dataset directly from preset arguments.
+# Generate a synthetic OMOP CDM Parquet dataset directly from preset arguments.
 rust_generate_from_preset <- function(out_dir, n_str, site, cdm_version, dgp_version_str, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud_str, athena_dir, write_oracle, allow_int64_keys, threads) .Call(wrap__rust_generate_from_preset, out_dir, n_str, site, cdm_version, dgp_version_str, seed_str, cal_start, cal_end, age_dist, person_id_offset_str, bg_cloud_str, athena_dir, write_oracle, allow_int64_keys, threads)
 
-#' Generate a synthetic OMOP CDM Parquet dataset directly from a canonical JSON spec file.
-rust_generate_from_config <- function(config_path, out_dir, athena_dir, write_oracle, allow_int64_keys, threads) .Call(wrap__rust_generate_from_config, config_path, out_dir, athena_dir, write_oracle, allow_int64_keys, threads)
+# Generate a synthetic OMOP CDM Parquet dataset directly from a canonical JSON spec file.
+rust_generate_from_config <- function(config_path, out_dir, write_oracle, threads) .Call(wrap__rust_generate_from_config, config_path, out_dir, write_oracle, threads)
 
-#' Evaluate forward-conditioned Rao-Blackwellized Oracle risk in-process (zero CSV I/O).
-rust_evaluate_oracle_risk <- function(oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention) .Call(wrap__rust_evaluate_oracle_risk, oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention)
+# Evaluate forward-conditioned Rao-Blackwellized Oracle risk in-process (zero CSV I/O).
+rust_evaluate_oracle_risk <- function(oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads) .Call(wrap__rust_evaluate_oracle_risk, oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads)
 
-#' Evaluate exact closed-form structural hazard ratio `true_hr` directly from `oracle/`.
+# Evaluate exact closed-form structural hazard ratio `true_hr` directly from `oracle/`.
 rust_true_hr <- function(oracle_dir, outcome, treat_1, treat_0) .Call(wrap__rust_true_hr, oracle_dir, outcome, treat_1, treat_0)
 
-#' Evaluate cohort marginal causal effect (RD, RR, RMST, marginal Cox HR) in-process.
-rust_marginal_effect <- function(oracle_dir, person_ids, start_days, outcome, treat_1, treat_0, horizon_days) .Call(wrap__rust_marginal_effect, oracle_dir, person_ids, start_days, outcome, treat_1, treat_0, horizon_days)
+# Evaluate cohort marginal causal effect (RD, RR, RMST, marginal Cox HR) in-process.
+rust_marginal_effect <- function(oracle_dir, person_ids, start_days, outcome, treat_1, treat_0, horizon_days, threads) .Call(wrap__rust_marginal_effect, oracle_dir, person_ids, start_days, outcome, treat_1, treat_0, horizon_days, threads)
 
 # nolint end

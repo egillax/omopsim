@@ -157,9 +157,30 @@ jobs:
           path: dist-cli/${{ matrix.asset }}
           retention-days: 7
 
+  r-tarball:
+    name: Build offline vendored R source tarball (omopsimR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install cargo-vendor-filterer and stage vendored omopsimR tarball
+        run: |
+          cargo install --locked cargo-vendor-filterer
+          mkdir -p dist-r
+          python3 tools/stage_cran_tarball.py --out-dir dist-r --max-mb 5.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-tarball
+          path: dist-r/omopsimR_*.tar.gz
+          retention-days: 7
+
   publish-release:
     name: Create GitHub Release with SHA-256 manifest
-    needs: [wheels-linux, wheels-macos, wheels-windows, sdist, cli-binaries]
+    needs: [wheels-linux, wheels-macos, wheels-windows, sdist, cli-binaries, r-tarball]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -181,6 +202,7 @@ jobs:
             omopsim-cli-windows-x86_64.exe; do
             test -f "$bin" || { echo "Missing expected CLI asset: $bin"; exit 1; }
           done
+          ls omopsimR_*.tar.gz >/dev/null 2>&1 || { echo "Missing expected omopsimR source tarball"; exit 1; }
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish GitHub Release

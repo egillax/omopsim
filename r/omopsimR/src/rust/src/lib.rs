@@ -4,24 +4,17 @@
 //! dependencies, zero subprocess spawns, zero temp CSV marshaling, and zero direct
 //! stdout/stderr writes (CRAN-compliant).
 
-use std::fs;
+use std::env;
 use std::path::{Path, PathBuf};
 
-use _native::biology::BG_COND_MAX_COUNT;
-use _native::core_vocab::{
-    athena_dir_content_sha256, core_vocab_content_sha256, is_legacy_core_vocab_sha256,
-    write_embedded_core_vocab, V54_CORE_VOCAB_FILES, V55_EXTRA_CORE_VOCAB_FILES,
-};
 use _native::oracle::{evaluate_marginal_effect, evaluate_risk_batch, true_structural_hr};
 use _native::oracle_prep::{
     normalize_outcome_name, prepare_oracle_cohort_from_parquet, read_oracle_metadata,
 };
-use _native::presets::{
-    bio_spec_sha256, default_simulation_spec, spec_canonical_json_and_sha256,
+use _native::pipeline::{
+    engine_info_json, finalize_and_generate, load_spec_from_config_file, run_with_threads,
 };
-use _native::spec::{SimulationSpec, DEFAULT_DGP_VERSION};
-use _native::vocab_index::VocabIndex;
-use _native::writer::generate_to_parquet;
+use _native::presets::default_simulation_spec;
 use extendr_api::prelude::*;
 use extendr_api::Result;
 
@@ -29,158 +22,48 @@ fn to_err(msg: impl Into<String>) -> Error {
     Error::Other(msg.into())
 }
 
-fn copy_or_link_athena_vocab(vocab_dir: &Path, cdm_dir: &Path, is_v55: bool) -> std::result::Result<(), String> {
-    fs::create_dir_all(cdm_dir)
-        .map_err(|e| format!("failed to create {}: {e}", cdm_dir.display()))?;
-    let mut names: Vec<&str> = V54_CORE_VOCAB_FILES.iter().map(|(n, _)| *n).collect();
-    if is_v55 {
-        names.extend(V55_EXTRA_CORE_VOCAB_FILES.iter().map(|(n, _)| *n));
-    }
-    for name in names {
-        let src = vocab_dir.join(name);
-        if !src.is_file() {
-            if is_v55 && V55_EXTRA_CORE_VOCAB_FILES.iter().any(|(n, _)| *n == name) {
-                if let Some((_, bytes)) =
-                    V55_EXTRA_CORE_VOCAB_FILES.iter().find(|(n, _)| *n == name)
-                {
-                    let dst = cdm_dir.join(name);
-                    if dst.symlink_metadata().is_ok() {
-                        fs::remove_file(&dst)
-                            .map_err(|e| format!("failed to replace fallback {name}: {e}"))?;
-                    }
-                    fs::write(&dst, bytes)
-                        .map_err(|e| format!("failed to write fallback {name}: {e}"))?;
-                    continue;
-                }
+fn parse_threads_arg(threads: Nullable<i32>) -> Result<Option<usize>> {
+    match threads {
+        Nullable::NotNull(t) => {
+            if t <= 0 {
+                return Err(to_err("`threads` must be a positive integer."));
             }
-            return Err(format!("missing Athena vocabulary file: {}", src.display()));
+            Ok(Some(t as usize))
         }
-        let dst = cdm_dir.join(name);
-        if dst.symlink_metadata().is_ok() {
-            fs::remove_file(&dst)
-                .map_err(|e| format!("failed to replace {}: {e}", dst.display()))?;
-        }
-        if fs::hard_link(&src, &dst).is_err() {
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
-        }
+        Nullable::Null => Ok(None),
     }
-    if !is_v55 {
-        for (name, _) in V55_EXTRA_CORE_VOCAB_FILES {
-            let stale = cdm_dir.join(name);
-            if stale.symlink_metadata().is_ok() {
-                fs::remove_file(&stale)
-                    .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
-            }
-        }
-    }
-    Ok(())
 }
 
-fn finalize_and_generate(
-    mut spec: SimulationSpec,
-    out_dir: &str,
-    mut athena_dir: Option<PathBuf>,
-    write_oracle: bool,
-    allow_int64_keys: bool,
-    num_threads: Option<usize>,
-) -> std::result::Result<String, String> {
-    if allow_int64_keys {
-        spec.allow_int64_keys = true;
-    }
-    let out = PathBuf::from(out_dir);
+/// Resolve effective Rayon thread count, honoring R's CRAN check core cap
+/// (`_R_CHECK_LIMIT_CORES_`) and `RAYON_NUM_THREADS` whenever `threads` is unset.
+fn effective_threads(explicit: Option<usize>) -> Option<usize> {
+    let cran_cap = env::var("_R_CHECK_LIMIT_CORES_")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
 
-    if let Some(ref adir) = athena_dir {
-        spec.vocab.tier = "athena".to_string();
-        spec.vocab.path = Some(adir.to_string_lossy().into_owned());
-        spec.vocab.content_sha256 = Some(athena_dir_content_sha256(adir)?);
-    } else if spec.vocab.tier == "athena" {
-        let adir = PathBuf::from(
-            spec.vocab
-                .path
-                .as_deref()
-                .ok_or_else(|| "vocab.tier='athena' requires vocab.path".to_string())?,
-        );
-        let computed = athena_dir_content_sha256(&adir)?;
-        if let Some(ref expected) = spec.vocab.content_sha256 {
-            if expected != &computed {
-                return Err(format!(
-                    "vocab.content_sha256 mismatch for {}: config specifies '{expected}', computed '{computed}'",
-                    adir.display()
-                ));
+    if let Some(t) = explicit {
+        return Some(if cran_cap { t.min(2) } else { t });
+    }
+    if let Ok(raw) = env::var("RAYON_NUM_THREADS") {
+        if let Ok(t) = raw.trim().parse::<usize>() {
+            if t >= 1 {
+                return Some(if cran_cap { t.min(2) } else { t });
             }
-        } else {
-            spec.vocab.content_sha256 = Some(computed);
-        }
-        athena_dir = Some(adir);
-    } else {
-        let computed = core_vocab_content_sha256();
-        if let Some(ref expected) = spec.vocab.content_sha256 {
-            if expected != &computed {
-                if is_legacy_core_vocab_sha256(expected) {
-                    spec.vocab.content_sha256 = Some(computed);
-                } else {
-                    return Err(format!(
-                        "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
-                    ));
-                }
-            }
-        } else {
-            spec.vocab.content_sha256 = Some(computed);
         }
     }
-    spec.validate()?;
-
-    let (spec_json, digest) = spec_canonical_json_and_sha256(&spec)?;
-    let vocab_ref = athena_dir.as_deref();
-    let v_idx = VocabIndex::load_optional(vocab_ref)?;
-    let eff_bg = v_idx.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
-    let nc_pool = v_idx.resolve_negative_control_pool(&spec);
-    let bio_digest = bio_spec_sha256(&spec, eff_bg, &nc_pool)?;
-
-    let stats = generate_to_parquet(
-        &spec,
-        &spec_json,
-        &digest,
-        &out,
-        vocab_ref,
-        write_oracle,
-        num_threads,
-    )?;
-
-    let cdm_dir = out.join("cdm");
-    if let Some(vdir) = vocab_ref {
-        copy_or_link_athena_vocab(vdir, &cdm_dir, spec.is_cdm_v55())?;
+    if cran_cap {
+        Some(2)
     } else {
-        write_embedded_core_vocab(&cdm_dir, spec.is_cdm_v55())?;
+        None
     }
+}
 
-    let total_rows = stats.persons
-        + stats.observation_periods
-        + stats.visits
-        + stats.visit_details
-        + stats.conditions
-        + stats.condition_eras
-        + stats.drugs
-        + stats.drug_eras
-        + stats.measurements
-        + stats.observations
-        + stats.procedures
-        + stats.deaths
-        + stats.payer_plan_periods;
-
-    Ok(serde_json::json!({
-        "out_dir": out.to_string_lossy(),
-        "cdm_version": spec.cdm_version,
-        "dgp_version": spec.dgp_version,
-        "spec_sha256": digest,
-        "bio_spec_sha256": bio_digest,
-        "persons": stats.persons,
-        "total_clinical_rows": total_rows,
-        "oracle": write_oracle,
-        "backend": "extendr",
-    })
-    .to_string())
+fn parse_optional_path(p: Nullable<String>) -> Option<PathBuf> {
+    match p {
+        Nullable::NotNull(s) if !s.is_empty() => Some(PathBuf::from(s)),
+        _ => None,
+    }
 }
 
 fn parse_person_ids(person_ids: Vec<String>) -> std::result::Result<Vec<i64>, String> {
@@ -195,24 +78,10 @@ fn parse_person_ids(person_ids: Vec<String>) -> std::result::Result<Vec<i64>, St
     Ok(out)
 }
 
-/// Return active native Rust backend identifier (`"extendr"`).
-#[extendr]
-fn rust_backend() -> &'static str {
-    "extendr"
-}
-
-/// Return version, presets, and Tier-0 core vocabulary digest as JSON.
+/// Return version, presets, CDM versions, and Tier-0 core vocabulary digest as JSON.
 #[extendr]
 fn rust_info_json() -> Result<String> {
-    Ok(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "default_dgp_version": DEFAULT_DGP_VERSION,
-        "cdm_versions": ["5.4", "5.5"],
-        "presets": ["gp", "claims", "ehr", "linked"],
-        "core_vocab_sha256": core_vocab_content_sha256(),
-        "backend": "extendr",
-    })
-    .to_string())
+    Ok(engine_info_json("extendr"))
 }
 
 /// Generate a synthetic OMOP CDM Parquet dataset directly from preset arguments.
@@ -256,19 +125,8 @@ fn rust_generate_from_preset(
         .parse::<usize>()
         .map_err(|e| to_err(format!("invalid background_cloud '{bg_cloud_str}': {e}")))?;
 
-    let num_threads = match threads {
-        Nullable::NotNull(t) => {
-            if t <= 0 {
-                return Err(to_err("`threads` must be a positive integer."));
-            }
-            Some(t as usize)
-        }
-        Nullable::Null => None,
-    };
-    let athena_path = match athena_dir {
-        Nullable::NotNull(p) if !p.is_empty() => Some(PathBuf::from(p)),
-        _ => None,
-    };
+    let num_threads = effective_threads(parse_threads_arg(threads)?);
+    let athena_path = parse_optional_path(athena_dir);
 
     let spec = default_simulation_spec(
         n,
@@ -285,15 +143,16 @@ fn rust_generate_from_preset(
     )
     .map_err(to_err)?;
 
-    finalize_and_generate(
+    let summary = finalize_and_generate(
         spec,
-        out_dir,
+        Path::new(out_dir),
         athena_path,
         write_oracle,
         allow_int64_keys,
         num_threads,
     )
-    .map_err(to_err)
+    .map_err(to_err)?;
+    summary.to_json_string(Some("extendr")).map_err(to_err)
 }
 
 /// Generate a synthetic OMOP CDM Parquet dataset directly from a canonical JSON spec file.
@@ -301,52 +160,25 @@ fn rust_generate_from_preset(
 fn rust_generate_from_config(
     config_path: &str,
     out_dir: &str,
-    athena_dir: Nullable<String>,
     write_oracle: bool,
-    allow_int64_keys: bool,
     threads: Nullable<i32>,
 ) -> Result<String> {
-    let cfg = PathBuf::from(config_path);
-    if cfg
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-    {
-        return Err(to_err(format!(
-            "omopsimR configPath expects a canonical JSON SimulationSpec file, got TOML '{}'; export with sim.to_config('study.json')",
-            cfg.display()
-        )));
-    }
-    let raw = fs::read_to_string(&cfg)
-        .map_err(|e| to_err(format!("failed to read config {}: {e}", cfg.display())))?;
-    let spec = SimulationSpec::parse_and_validate(&raw).map_err(to_err)?;
-
-    let num_threads = match threads {
-        Nullable::NotNull(t) => {
-            if t <= 0 {
-                return Err(to_err("`threads` must be a positive integer."));
-            }
-            Some(t as usize)
-        }
-        Nullable::Null => None,
-    };
-    let athena_path = match athena_dir {
-        Nullable::NotNull(p) if !p.is_empty() => Some(PathBuf::from(p)),
-        _ => None,
-    };
-
-    finalize_and_generate(
+    let spec = load_spec_from_config_file(Path::new(config_path)).map_err(to_err)?;
+    let num_threads = effective_threads(parse_threads_arg(threads)?);
+    let summary = finalize_and_generate(
         spec,
-        out_dir,
-        athena_path,
+        Path::new(out_dir),
+        None,
         write_oracle,
-        allow_int64_keys,
+        false,
         num_threads,
     )
-    .map_err(to_err)
+    .map_err(to_err)?;
+    summary.to_json_string(Some("extendr")).map_err(to_err)
 }
 
 /// Evaluate forward-conditioned Rao-Blackwellized Oracle risk in-process (zero CSV I/O).
+#[allow(clippy::too_many_arguments)]
 #[extendr]
 fn rust_evaluate_oracle_risk(
     oracle_dir: &str,
@@ -356,9 +188,12 @@ fn rust_evaluate_oracle_risk(
     horizon_days: f64,
     intervention: &str,
     peer_intervention: Nullable<String>,
+    threads: Nullable<i32>,
 ) -> Result<List> {
     if person_ids.len() != start_days.len() {
-        return Err(to_err("`person_ids` and `start_days` must have equal length."));
+        return Err(to_err(
+            "`person_ids` and `start_days` must have equal length.",
+        ));
     }
     if person_ids.is_empty() {
         return Ok(list!(
@@ -373,6 +208,7 @@ fn rust_evaluate_oracle_risk(
     }
 
     let pids = parse_person_ids(person_ids).map_err(to_err)?;
+    let num_threads = effective_threads(parse_threads_arg(threads)?);
     let peer_opt = match peer_intervention {
         Nullable::NotNull(s) if !s.is_empty() => Some(s),
         _ => None,
@@ -382,14 +218,16 @@ fn rust_evaluate_oracle_risk(
         prepare_oracle_cohort_from_parquet(Path::new(oracle_dir), &pids, &start_days, outcome)
             .map_err(to_err)?;
     let view = cohort.as_view();
-    let res = evaluate_risk_batch(
-        &meta.spec,
-        &view,
-        &norm_outcome,
-        horizon_days,
-        intervention,
-        peer_opt.as_deref(),
-    )
+    let res = run_with_threads(num_threads, || {
+        evaluate_risk_batch(
+            &meta.spec,
+            &view,
+            &norm_outcome,
+            horizon_days,
+            intervention,
+            peer_opt.as_deref(),
+        )
+    })
     .map_err(to_err)?;
 
     let pid_strings: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
@@ -413,6 +251,7 @@ fn rust_true_hr(oracle_dir: &str, outcome: &str, treat_1: &str, treat_0: &str) -
 }
 
 /// Evaluate cohort marginal causal effect (RD, RR, RMST, marginal Cox HR) in-process.
+#[allow(clippy::too_many_arguments)]
 #[extendr]
 fn rust_marginal_effect(
     oracle_dir: &str,
@@ -422,27 +261,36 @@ fn rust_marginal_effect(
     treat_1: &str,
     treat_0: &str,
     horizon_days: f64,
+    threads: Nullable<i32>,
 ) -> Result<List> {
     if person_ids.len() != start_days.len() {
-        return Err(to_err("`person_ids` and `start_days` must have equal length."));
+        return Err(to_err(
+            "`person_ids` and `start_days` must have equal length.",
+        ));
     }
     let pids = parse_person_ids(person_ids).map_err(to_err)?;
+    let num_threads = effective_threads(parse_threads_arg(threads)?);
     let (meta, norm_outcome, cohort) =
         prepare_oracle_cohort_from_parquet(Path::new(oracle_dir), &pids, &start_days, outcome)
             .map_err(to_err)?;
     let view = cohort.as_view();
-    let m = evaluate_marginal_effect(
-        &meta.spec,
-        &view,
-        &norm_outcome,
-        treat_1,
-        treat_0,
-        horizon_days,
-    )
+    let m = run_with_threads(num_threads, || {
+        evaluate_marginal_effect(
+            &meta.spec,
+            &view,
+            &norm_outcome,
+            treat_1,
+            treat_0,
+            horizon_days,
+        )
+    })
     .map_err(to_err)?;
 
     Ok(list!(
-        n_alive_at_index = m.n_alive_at_index as i32,
+        outcome = norm_outcome,
+        treat_1 = treat_1,
+        treat_0 = treat_0,
+        n_alive_at_index = m.n_alive_at_index as f64,
         horizon_days = m.horizon_days,
         mean_risk_treated = m.mean_risk_treated,
         mean_risk_comparator = m.mean_risk_comparator,
@@ -459,7 +307,6 @@ fn rust_marginal_effect(
 
 extendr_module! {
     mod omopsim_r;
-    fn rust_backend;
     fn rust_info_json;
     fn rust_generate_from_preset;
     fn rust_generate_from_config;

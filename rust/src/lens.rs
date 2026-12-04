@@ -1705,20 +1705,18 @@ pub fn project_to_omop(
                 }
             }
             (visits[pv_idx].visit_concept_id, pv_idx, new_end)
-        } else if v3
+        } else if let Some(vi) = if v3
             && matches!(
                 c.severity,
                 EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
-            )
-            && visits
-                .iter()
-                .any(|v| v.visit_concept_id == VISIT_OP && v.start_day == admit_day)
-        {
-            // Consolidate same-day outpatient codes (e.g. intake chronic conditions & K=32 syndrome bundles)
-            let vi = visits
+            ) {
+            visits
                 .iter()
                 .position(|v| v.visit_concept_id == VISIT_OP && v.start_day == admit_day)
-                .unwrap();
+        } else {
+            None
+        } {
+            // Consolidate same-day outpatient codes (e.g. intake chronic conditions & K=32 syndrome bundles)
             reused_op_visit = true;
             (VISIT_OP, vi, visits[vi].end_day)
         } else {
@@ -3983,17 +3981,19 @@ pub fn project_to_omop(
     } else {
         None
     };
-    let active_ou_chain: Option<&AdaptedOuChain> = latent.ou_chain.as_ref().or(v3_owned_ou.as_ref());
-    let legacy_ou_field = if active_ou_chain.is_none() {
-        Some(BioOuField::new(
+    enum ActiveOu<'a> {
+        Adapted(&'a AdaptedOuChain),
+        Legacy(BioOuField),
+    }
+    let active_ou = match latent.ou_chain.as_ref().or(v3_owned_ou.as_ref()) {
+        Some(chain) => ActiveOu::Adapted(chain),
+        None => ActiveOu::Legacy(BioOuField::new(
             spec.seed,
             latent.person_id,
             cal_start,
             cal_end,
             bio_lab_rng,
-        ))
-    } else {
-        None
+        )),
     };
     let earliest_cond = |cid: i32| -> Option<i32> {
         latent
@@ -4019,7 +4019,7 @@ pub fn project_to_omop(
     let copd_onset_opt = earliest_cond(COND_COPD);
     let liver_onset_opt = earliest_cond(COND_LIVER);
     let malig_onset_opt = earliest_cond(COND_MALIGNANCY);
-    let bp_start_opt = if active_ou_chain.is_some() {
+    let bp_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
         // Match `biology.rs` & `oracle_prep.rs` strictly: only `cardiometabolic_renal` HTN drugs
         // (including Losartan/HCTZ in v3, never v1/v2 background Losartan/HCTZ) drive SBP relaxation!
         latent
@@ -4038,7 +4038,7 @@ pub fn project_to_omop(
     } else {
         earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN])
     };
-    let met_start_opt = if active_ou_chain.is_some() {
+    let met_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
         latent
             .treatments
             .iter()
@@ -4051,7 +4051,7 @@ pub fn project_to_omop(
     } else {
         earliest_tx_any(&[DRUG_METFORMIN.1])
     };
-    let dm2_start_opt = if active_ou_chain.is_some() {
+    let dm2_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
         latent
             .treatments
             .iter()
@@ -4151,7 +4151,8 @@ pub fn project_to_omop(
         let acute_inf = in_acute_win(&inf_days, pl.day, 7);
         let acute_sepsis = in_acute_win(&sepsis_days_l, pl.day, 5);
         let in_acuity = v3 && is_in_acuity_window(&latent.acuity_starts, pl.day);
-        let bio_val = if let Some(ou_chain) = active_ou_chain {
+        let bio_val = match &active_ou {
+            ActiveOu::Adapted(ou_chain) => {
             // Strictly forward-adapted left-knot OU evaluation + smooth exponential-filtered m(t)
             // (ZERO future-knot peeking!).
             let age =
@@ -4299,8 +4300,8 @@ pub fn project_to_omop(
                 ),
             };
             (raw * 100.0).round() / 100.0
-        } else {
-            legacy_ou_field.as_ref().unwrap().sample(
+            }
+            ActiveOu::Legacy(legacy_field) => legacy_field.sample(
                 pl.lab,
                 &latent,
                 pl.day,
@@ -4314,7 +4315,7 @@ pub fn project_to_omop(
                 on_met,
                 on_dm2,
                 on_statin,
-            )
+            ),
         };
         let observed_val = if rng.next_bernoulli(spec.site.lab_value_completeness) {
             Some(bio_val)

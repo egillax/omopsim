@@ -5,7 +5,7 @@ PKG_LIBS = -L$(LIBDIR) -lomopsim_r
 
 all: $(SHLIB) rust_clean
 
-.PHONY: $(STATLIB)
+.PHONY: all $(STATLIB) rust_clean clean
 
 $(SHLIB): $(STATLIB)
 
@@ -28,7 +28,7 @@ $(STATLIB):
 		export CARGO_HOME=$(CARGOTMP); \
 	fi; \
 	export PATH="$(PATH):$(HOME)/.cargo/bin" && \
-	@PANIC_EXPORTS@RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build @CRAN_FLAGS@ --lib @PROFILE@ --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR) @TARGET@
+	@PANIC_EXPORTS@cargo build @CRAN_FLAGS@ --lib @PROFILE@ --manifest-path=./rust/Cargo.toml --target-dir $(TARGET_DIR) @TARGET@
 
 	rm -Rf $(CARGOTMP)
 
@@ -36,4 +36,4 @@ rust_clean: $(SHLIB)
 	rm -Rf $(CARGOTMP) $(VENDOR_DIR) @CLEAN_TARGET@
 
 clean:
-	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR) $(VENDOR_DIR)
+	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(CARGOTMP) $(TARGET_DIR) $(VENDOR_DIR)

@@ -59,7 +59,6 @@ pub enum FeatureTag {
     BioCustomTco = 0x100D_524E_475F_5443,
     BioUnobsExtra = 0x100E_524E_475F_5545,
     BioSyndromeClusters = 0x100F_524E_475F_5343,
-    BioLabPanels = 0x1010_524E_475F_4C50,
     BioProdromalAcuity = 0x1011_524E_475F_5041,
     SiteObsPeriods = 0x2001_524E_475F_4F50,
     SiteDeath = 0x2002_524E_475F_4454,

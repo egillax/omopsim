@@ -327,8 +327,8 @@ def test_network_oracle_heterogeneous_three_sites_all_scales_and_weightings(tmp_
         assert "prevalence" in prev_by_site[sid].column_names
     # Medicare (older + higher cardiometabolic shift) should exceed EU GP T2DM prevalence
     prev_gp = float(prev_by_site["eu_gp"]["prevalence"].to_pylist()[0])
-    prev_mdcr = float(prev_by_site["us_medicare"]["prevalence"].to_pylist()[0])
-    assert prev_mdcr > prev_gp
+    prev_medicare = float(prev_by_site["us_medicare"]["prevalence"].to_pylist()[0])
+    assert prev_medicare > prev_gp
 
 
 def test_network_oracle_from_directory_manifest_and_autodiscovery(tmp_path: Path) -> None:

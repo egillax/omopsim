@@ -110,9 +110,11 @@ sim = osim.<span class="tok-fn">Simulation</span>(
     hr = run.oracle.<span class="tok-fn">true_hr</span>(<span class="tok-str">"gi_bleed"</span>, <span class="tok-str">"celecoxib"</span>, <span class="tok-str">"non_selective_nsaid"</span>)
     con.<span class="tok-fn">close</span>()</code></pre>
 
-          <pre class="code-pane" data-pane="r" hidden><code><span class="tok-cm"># Zero Python, zero Rust toolchain — downloads verified binary</span>
-remotes::<span class="tok-fn">install_github</span>(<span class="tok-str">"egillax/omopsim"</span>, subdir = <span class="tok-str">"r/omopsimR"</span>)
-omopsimR::<span class="tok-fn">omopsimInstallCli</span>()
+          <pre class="code-pane" data-pane="r" hidden><code><span class="tok-cm"># Zero Python — embedded native Rust engine via extendr (Rust &gt;= 1.85)</span>
+<span class="tok-fn">install.packages</span>(
+  <span class="tok-str">"https://github.com/egillax/omopsim/releases/latest/download/omopsimR_0.1.0.tar.gz"</span>,
+  repos = <span class="tok-kw">NULL</span>, type = <span class="tok-str">"source"</span>
+)
 
 <span class="tok-kw">library</span>(omopsimR)
 ds &lt;- <span class="tok-fn">omopsimGenerate</span>(
@@ -120,10 +122,10 @@ ds &lt;- <span class="tok-fn">omopsimGenerate</span>(
   cdmVersion = <span class="tok-str">"5.4"</span>, seed = <span class="tok-num">42L</span>, format = <span class="tok-str">"duckdb"</span>
 )
 
-<span class="tok-cm"># Connect to DARWIN EU or OHDSI HADES packages</span>
+<span class="tok-cm"># Connect to DARWIN EU or OHDSI HADES, and query the analytical oracle</span>
 cdm  &lt;- <span class="tok-fn">omopsimCdm</span>(ds)                  <span class="tok-cm"># CDMConnector</span>
 conn &lt;- <span class="tok-fn">omopsimConnectionDetails</span>(ds)    <span class="tok-cm"># DatabaseConnector</span>
-orc  &lt;- <span class="tok-fn">omopsimOracleTables</span>(ds)         <span class="tok-cm"># Isolated ground truth</span></code></pre>
+hr   &lt;- <span class="tok-fn">omopsimTrueHr</span>(ds, <span class="tok-str">"gi_bleed"</span>, <span class="tok-str">"celecoxib"</span>, <span class="tok-str">"non_selective_nsaid"</span>)</code></pre>
 
           <pre class="code-pane" data-pane="cli" hidden><code><span class="tok-cm"># Standalone Rust binary from GitHub Releases (writes Parquet)</span>
 omopsim-cli info

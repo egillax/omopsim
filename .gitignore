@@ -6,12 +6,14 @@ __pycache__/
 .pytest_cache/
 .hypothesis/
 .import_linter_cache/
+.grimp_cache/
 dist/
 *.duckdb
 *.duckdb.wal
+*.sqlite
+*.sqlite3
 *.parquet
 !src/omopsim/vocab/_core/*.parquet
-!tests/fixtures/**/*.parquet
 site/
 .env
 .env.*
@@ -21,4 +23,8 @@ src/omopsim/_native*.pyd
 runs/
 r-lib/
 r-lib-dev/
+*.Rcheck/
+omopsimR_*.tar.gz
+r/omopsimR/src/rust/vendor.tar.xz
+r/omopsimR/src/rust/vendor-config.toml
 *.log

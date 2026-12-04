@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 import numpy as np
 
 from omopsim._errors import SpecificationError
-from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion
+from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion, dump_toml
 from omopsim.clinical import ClinicalModel
 from omopsim.io import CdmVersion
 from omopsim.population import AgeDistribution, Population
@@ -50,7 +50,6 @@ _VALID_SITE_ARCHETYPES: frozenset[str] = frozenset(SITE_ARCHETYPES)
 _VALID_POPULATION_MODES: frozenset[str] = frozenset({"independent", "coupled"})
 _VALID_CAUSAL_PATHWAYS: frozenset[str] = frozenset({"oa_nsaid_gibleed", "afib_stroke"})
 _SITE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _U64_MASK = (1 << 64) - 1
 _MAX_CHUNK_SIZE = 10_000_000
 _DEFAULT_VOCAB = Vocab.core()
@@ -207,59 +206,6 @@ def _derive_site_seed(network_seed: int, site_id: str) -> int:
     return _splitmix64(mixed)
 
 
-def _toml_key(key: str) -> str:
-    return key if _TOML_BARE_KEY_RE.match(key) else json.dumps(key)
-
-
-def _toml_scalar(val: Any) -> str:  # noqa: ANN401
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise SpecificationError(f"Cannot serialize non-finite float to TOML: {val!r}")
-        return repr(val)
-    if isinstance(val, str):
-        return json.dumps(val)
-    if isinstance(val, (list, tuple)):
-        return "[" + ", ".join(_toml_scalar(item) for item in val) + "]"
-    raise SpecificationError(f"Unsupported TOML scalar type: {type(val).__name__}")
-
-
-def _dump_network_toml(data: dict[str, Any]) -> str:
-    """Serialize a validated ``NetworkSimulation`` config dict to readable TOML."""
-    lines: list[str] = []
-
-    def emit_table(prefix: str, mapping: Mapping[str, Any]) -> None:
-        nested_tables: list[tuple[str, Mapping[str, Any]]] = []
-        array_tables: list[tuple[str, list[Mapping[str, Any]]]] = []
-        for raw_key, val in mapping.items():
-            if val is None:
-                continue
-            key = _toml_key(str(raw_key))
-            if isinstance(val, Mapping):
-                nested_tables.append((key, val))
-            elif isinstance(val, list) and val and all(isinstance(item, Mapping) for item in val):
-                array_tables.append((key, val))
-            else:
-                lines.append(f"{key} = {_toml_scalar(val)}")
-        for key, sub in nested_tables:
-            sec = f"{prefix}.{key}" if prefix else key
-            lines.append("")
-            lines.append(f"[{sec}]")
-            emit_table(sec, sub)
-        for key, items in array_tables:
-            sec = f"{prefix}.{key}" if prefix else key
-            for item in items:
-                lines.append("")
-                lines.append(f"[[{sec}]]")
-                emit_table(sec, item)
-
-    emit_table("", data)
-    return "\n".join(lines).lstrip() + "\n"
-
-
 def _validate_u64_seed(seed: Any, label: str) -> int:  # noqa: ANN401
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed >= (1 << 64):
         raise SpecificationError(f"{label} must be a u64 integer in 0..2^64-1, got {seed!r}")
@@ -409,7 +355,12 @@ class NetworkSite:
         return payload
 
     @classmethod
-    def from_config_dict(cls, data: Mapping[str, Any]) -> NetworkSite:
+    def from_config_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        dgp_version: DgpVersion = DEFAULT_DGP_VERSION,
+    ) -> NetworkSite:
         """Reconstruct a validated ``NetworkSite`` from a config dictionary."""
         if not isinstance(data, Mapping):
             raise SpecificationError("NetworkSite config entry must be a mapping")
@@ -444,6 +395,7 @@ class NetworkSite:
                 person_id_offset=data.get("person_id_offset"),
                 background_cloud_size=data.get("background_cloud_size", 1_500),
                 negative_control_count=data.get("negative_control_count", 25),
+                dgp_version=dgp_version,
             )
 
         if "site_id" not in data:
@@ -633,7 +585,7 @@ class NetworkSimulation:
             through distinct Layer-2 ``SiteProfile`` lenses).
         vocab: Shared vocabulary descriptor across all sites (defaults to ``Vocab.core()``).
         cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
-        dgp_version: DGP reproducibility version (``1`` or ``2``).
+        dgp_version: DGP reproducibility version (``1``, ``2``, or ``3``).
         seed: Master deterministic 64-bit network seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
         allow_int64_keys: Whether to opt into 64-bit primary keys / ``person_id``s.
@@ -1367,7 +1319,7 @@ class NetworkSimulation:
         if suffix == ".json":
             dst.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         elif suffix == ".toml":
-            dst.write_text(_dump_network_toml(payload), encoding="utf-8")
+            dst.write_text(dump_toml(payload), encoding="utf-8")
         else:
             raise SpecificationError(
                 f"Unsupported config file extension {dst.suffix!r}; expected '.json' or '.toml'"
@@ -1423,7 +1375,15 @@ class NetworkSimulation:
         raw_sites = data.get("sites")
         if not isinstance(raw_sites, (list, tuple)) or not raw_sites:
             raise SpecificationError("Network config requires a non-empty 'sites' list")
-        sites = tuple(NetworkSite.from_config_dict(entry) for entry in raw_sites)
+        raw_dgp = data.get("dgp_version", DEFAULT_DGP_VERSION)
+        if isinstance(raw_dgp, bool) or not isinstance(raw_dgp, int) or raw_dgp not in (1, 2, 3):
+            raise SpecificationError(
+                f"NetworkSimulation.dgp_version must be 1, 2, or 3, got {raw_dgp!r}"
+            )
+        dgp_ver: DgpVersion = cast(DgpVersion, raw_dgp)
+        sites = tuple(
+            NetworkSite.from_config_dict(entry, dgp_version=dgp_ver) for entry in raw_sites
+        )
 
         raw_vocab = data.get("vocab")
         if raw_vocab is None:

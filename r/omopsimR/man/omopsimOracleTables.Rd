@@ -2,19 +2,26 @@
 % Please edit documentation in R/connect.R
 \name{omopsimOracleTables}
 \alias{omopsimOracleTables}
-\title{Read isolated `oracle.*` ground-truth tables from an `omopsim` dataset, directory, or database file}
+\title{Read isolated \verb{oracle.*} ground-truth tables from an \code{omopsim} dataset, directory, or database file}
 \usage{
 omopsimOracleTables(x)
 }
 \arguments{
-\item{x}{An `omopsim_dataset`, Parquet root/`oracle/` directory, or `.duckdb`/`.sqlite` file path.}
+\item{x}{An \code{omopsim_dataset}, Parquet root/\verb{oracle/} directory, or \code{.duckdb}/\code{.sqlite} file path.}
 }
 \value{
-Named list of data.frames (`oracle_metadata`, `oracle_person`,
-  `oracle_disease_onset`, `oracle_treatment`, and `oracle_coded_event` when present).
+Named list of data.frames (\code{oracle_metadata}, \code{oracle_person},
+\code{oracle_disease_onset}, \code{oracle_treatment}, and \code{oracle_coded_event} when present).
 }
 \description{
-Supports `omopsim_dataset` objects, Parquet directories (`<root>/oracle` or `oracle/`),
-DuckDB databases containing an `oracle` schema, and isolated SQLite oracle databases.
+Supports \code{omopsim_dataset} objects, Parquet directories (\verb{<root>/oracle} or \verb{oracle/}),
+DuckDB databases containing an \code{oracle} schema, and isolated SQLite oracle databases.
 Raises an error if no oracle tables exist.
+}
+\examples{
+out <- tempfile("omopsim_orc_")
+ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+orc <- omopsimOracleTables(ds)
+names(orc)
+unlink(out, recursive = TRUE)
 }

@@ -2,7 +2,7 @@
 % Please edit documentation in R/generate.R
 \name{omopsimLoadParquetToSqlite}
 \alias{omopsimLoadParquetToSqlite}
-\title{Materialize an `omopsim` Parquet directory into an Eunomia-compatible SQLite database}
+\title{Materialize an \code{omopsim} Parquet directory into an Eunomia-compatible SQLite database}
 \usage{
 omopsimLoadParquetToSqlite(
   parquetDir,
@@ -13,25 +13,36 @@ omopsimLoadParquetToSqlite(
 )
 }
 \arguments{
-\item{parquetDir}{Root directory containing `cdm/`.}
+\item{parquetDir}{Root directory containing \verb{cdm/}.}
 
-\item{dbPath}{Destination `.sqlite` file path.}
+\item{dbPath}{Destination \code{.sqlite} file path.}
 
-\item{initAchillesTables}{If `TRUE`, pre-create empty lowercase `achilles_*` tables.}
+\item{initAchillesTables}{If \code{TRUE}, pre-create empty lowercase \verb{achilles_*} tables.}
 
-\item{overwrite}{If `TRUE`, replace an existing file at `dbPath`.}
+\item{overwrite}{If \code{TRUE}, replace an existing file at \code{dbPath}.}
 
-\item{chunkSize}{Positive integer batch size for bounded-memory streaming (default `50000L`).}
+\item{chunkSize}{Positive integer batch size for bounded-memory streaming (default \code{50000L}).}
 }
 \value{
-Normalized path to `dbPath`.
+Normalized path to \code{dbPath}.
 }
 \description{
-Requires the suggested `RSQLite` package. Streams allowed OMOP CDM v5.4/v5.5
+Requires the suggested \code{RSQLite} package. Streams allowed OMOP CDM v5.4/v5.5
 tables in bounded chunks into a staged SQLite database with explicit DDL matching
-OHDSI `Eunomia`, `DatabaseConnector`, and `SqlRender`: integer/ID columns use
-`INTEGER`, `DATE` columns use `DATE` affinity storing integer Unix epoch seconds
-(`days_since_1970 * 86400`), timestamp columns use `REAL` Unix epoch seconds,
-floating-point columns use `REAL`, and strings use `TEXT`. Creates core OMOP
+OHDSI \code{Eunomia}, \code{DatabaseConnector}, and \code{SqlRender}: integer/ID columns use
+\code{INTEGER}, \code{DATE} columns use \code{DATE} affinity storing integer Unix epoch seconds
+(\code{days_since_1970 * 86400}), timestamp columns use \code{REAL} Unix epoch seconds,
+floating-point columns use \code{REAL}, and strings use \code{TEXT}. Creates core OMOP
 indexes and atomically promotes the staged file on success.
+}
+\examples{
+\donttest{
+if (requireNamespace("RSQLite", quietly = TRUE)) {
+  out <- tempfile("omopsim_sq_")
+  ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+  sq <- omopsimLoadParquetToSqlite(ds$parquet_dir, file.path(out, "cdm.sqlite"))
+  file.exists(sq)
+  unlink(out, recursive = TRUE)
+}
+}
 }

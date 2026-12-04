@@ -378,7 +378,8 @@
     calendar_start,
     calendar_end,
     background_cloud,
-    allow_int64_keys = FALSE) {
+    allow_int64_keys = FALSE,
+    athena_dir = NULL) {
   is_v3 <- as.integer(dgp_version) >= 3L
   if (mode == "coupled") {
     age_dist <- "general_adult"
@@ -443,20 +444,20 @@
     ),
     clinical = clinical_cfg,
     site = site_cfg,
-    vocab = list(
-      tier = "core",
-      path = NULL,
-      content_sha256 = NULL
-    )
+    vocab = if (is.null(athena_dir)) {
+      list(tier = "core", path = NULL, content_sha256 = NULL)
+    } else {
+      list(tier = "athena", path = athena_dir, content_sha256 = NULL)
+    }
   )
 }
 
-#' Generate a federated multi-site synthetic OMOP CDM network with zero Python dependencies
+#' Generate a federated multi-site synthetic OMOP CDM network in-process
 #'
-#' Generates a realistic heterogeneous OHDSI database network across canonical
-#' site archetypes (`"eu_gp"`, `"us_commercial_claims"`, `"us_medicare_claims"`,
-#' `"hospital_ehr"`, `"nordic_linked"`) using the standalone Rust `omopsim-cli`
-#' binary.
+#' Generates a heterogeneous multi-site synthetic OMOP CDM database network across
+#' canonical site archetypes (`"eu_gp"`, `"us_commercial_claims"`,
+#' `"us_medicare_claims"`, `"hospital_ehr"`, `"nordic_linked"`) directly in-process
+#' via the embedded native Rust engine.
 #'
 #' In `"independent"` mode, each site receives its own archetype case-mix
 #' (`age_dist`, `latent_shift`), observation lens (`staggered_entry_fraction`,
@@ -477,17 +478,29 @@
 #' @param mode Network coupling mode: `"independent"` (default) or `"coupled"`.
 #' @param format Output format per site: `"duckdb"` (default), `"parquet"`, or `"sqlite"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
-#' @param dgpVersion DGP reproducibility version (`1`, `2`, or `3`).
+#' @param dgpVersion Data generating process reproducibility version (`1`, `2`, or `3`).
 #' @param seed Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 #'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
 #' @param calendarEnd Study end date (`YYYY-MM-DD`).
 #' @param backgroundCloud Zipf background concept cloud size.
+#' @param athenaDir Optional compiled Tier-1 Athena Parquet directory shared across sites.
 #' @param oracle Whether to generate each site's isolated `oracle/` sidecar.
+#' @param threads Optional Rayon worker thread count per site.
 #' @param initAchillesTables Pre-create lowercase `achilles_*` tables per site.
-#' @param cliPath Optional explicit path to `omopsim-cli`.
 #' @return An S3 `omopsim_network` object containing `$root_dir`, `$mode`, `$sites`
 #'   (named list of `omopsim_dataset`), and `$manifest`.
+#' @examples
+#' out <- tempfile("omopsim_net_")
+#' net <- omopsimNetwork(
+#'   outDir = out,
+#'   sites = c("eu_gp", "hospital_ehr"),
+#'   nPerSite = 25L,
+#'   format = "parquet",
+#'   threads = 1L
+#' )
+#' print(net)
+#' unlink(out, recursive = TRUE)
 #' @export
 omopsimNetwork <- function(
     outDir = NULL,
@@ -501,9 +514,10 @@ omopsimNetwork <- function(
     calendarStart = "2016-01-01",
     calendarEnd = "2024-12-31",
     backgroundCloud = 1500L,
+    athenaDir = NULL,
     oracle = TRUE,
-    initAchillesTables = TRUE,
-    cliPath = NULL) {
+    threads = NULL,
+    initAchillesTables = TRUE) {
   mode <- match.arg(mode)
   format <- match.arg(format)
   cdmVersion <- match.arg(cdmVersion)
@@ -561,7 +575,11 @@ omopsimNetwork <- function(
   base_seed_dec <- .format_uint64(seed, "seed", max_str = "18446744073709551615", allow_zero = TRUE)
   dgp_ver_dec <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
   bg_cloud_dec <- .format_uint64(backgroundCloud, "backgroundCloud", allow_zero = TRUE)
-  bin <- if (!is.null(cliPath)) omopsimCliPath(cliPath) else NULL
+  athena_norm <- if (!is.null(athenaDir)) {
+    normalizePath(.validate_path_scalar(athenaDir, "athenaDir"), mustWork = TRUE)
+  } else {
+    NULL
+  }
 
   # Order-independent offsets matching Python `NetworkSimulation.build_simulations()`.
   site_offsets <- character(length(sites))
@@ -617,7 +635,8 @@ omopsimNetwork <- function(
       calendar_start = cal_start,
       calendar_end = cal_end,
       background_cloud = bg_cloud_dec,
-      allow_int64_keys = needs_int64
+      allow_int64_keys = needs_int64,
+      athena_dir = athena_norm
     )
     .write_canonical_json(spec_obj, cfgPath)
 
@@ -626,8 +645,8 @@ omopsimNetwork <- function(
       configPath = cfgPath,
       format = format,
       oracle = oracle,
-      initAchillesTables = initAchillesTables,
-      cliPath = bin
+      threads = threads,
+      initAchillesTables = initAchillesTables
     )
     site_results[[sid]] <- ds
 
@@ -683,9 +702,20 @@ omopsimNetwork <- function(
 
 #' Print an `omopsim_network` summary
 #'
-#' @param x An `omopsim_network` object returned by `omopsimNetwork()`.
+#' @param x An `omopsim_network` object returned by [omopsimNetwork()].
 #' @param ... Additional arguments (ignored).
 #' @return Invisibly returns `x`.
+#' @examples
+#' out <- tempfile("omopsim_netpr_")
+#' net <- omopsimNetwork(
+#'   outDir = out,
+#'   sites = c("eu_gp", "hospital_ehr"),
+#'   nPerSite = 20L,
+#'   format = "parquet",
+#'   threads = 1L
+#' )
+#' print(net)
+#' unlink(out, recursive = TRUE)
 #' @export
 print.omopsim_network <- function(x, ...) {
   total_persons <- sum(vapply(x$sites, function(s) as.numeric(s$persons), numeric(1)))

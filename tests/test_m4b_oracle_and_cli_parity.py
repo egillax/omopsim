@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import os
 import shutil
@@ -1016,7 +1017,6 @@ def test_r_omopsim_evaluate_oracle_risk_matches_python_parity(tmp_path: Path) ->
     if pkg_check.returncode != 0:
         pytest.skip("omopsimR R package is not installed")
 
-    cli_path = _find_cli()
     sim = Simulation(
         population=Population(n=200, calendar=("2016-01-01", "2024-12-31")),
         clinical=ClinicalModel.general_population(background_cloud_size=0),
@@ -1041,20 +1041,63 @@ def test_r_omopsim_evaluate_oracle_risk_matches_python_parity(tmp_path: Path) ->
             w.writerow([int(pid), dt.isoformat()])
 
     r_out_csv = tmp_path / "r_out.csv"
-    r_script = (
-        f'df <- utils::read.csv("{cohort_csv.as_posix()}", stringsAsFactors = FALSE); '
-        f"df$cohort_start_date <- as.Date(df$cohort_start_date); "
-        f"res <- omopsimR::omopsimEvaluateOracleRisk("
-        f'"{run_dir.as_posix()}", df, outcome = "gi_bleed", horizonDays = 365, '
-        f'intervention = "celecoxib", cliPath = "{cli_path.as_posix()}"); '
-        f'stopifnot(inherits(res$cohort_start_date, "Date")); '
-        f'res$cohort_start_date <- format(res$cohort_start_date, "%Y-%m-%d"); '
-        f"old <- options(digits = 17); on.exit(options(old)); "
-        f'utils::write.csv(res, "{r_out_csv.as_posix()}", row.names = FALSE, quote = FALSE)'
+    r_summary_json = tmp_path / "r_summary.json"
+    r_script_path = tmp_path / "run_parity.R"
+    r_script_path.write_text(
+        "\n".join(
+            [
+                f'df <- utils::read.csv("{cohort_csv.as_posix()}", stringsAsFactors = FALSE)',
+                "df$cohort_start_date <- as.Date(df$cohort_start_date)",
+                "res <- omopsimR::omopsimEvaluateOracleRisk(",
+                f'  "{run_dir.as_posix()}", df, outcome = "gi_bleed",',
+                '  horizonDays = 365, intervention = "celecoxib", threads = 2L',
+                ")",
+                'stopifnot(inherits(res$cohort_start_date, "Date"))',
+                'res$cohort_start_date <- format(res$cohort_start_date, "%Y-%m-%d")',
+                "old <- options(digits = 17); on.exit(options(old))",
+                "utils::write.csv(",
+                f'  res, "{r_out_csv.as_posix()}", row.names = FALSE, quote = FALSE',
+                ")",
+                "hr <- omopsimR::omopsimTrueHr(",
+                f'  "{run_dir.as_posix()}", outcome = "gi_bleed",',
+                '  treat1 = "celecoxib", treat0 = "non_selective_nsaid"',
+                ")",
+                "me <- omopsimR::omopsimMarginalEffect(",
+                f'  "{run_dir.as_posix()}", df, outcome = "gi_bleed",',
+                '  treat1 = "celecoxib", treat0 = "non_selective_nsaid",',
+                "  horizonDays = 365, threads = 2L",
+                ")",
+                "jsonlite::write_json(",
+                f'  list(true_hr = hr, marginal = me), "{r_summary_json.as_posix()}",',
+                "  auto_unbox = TRUE, digits = 17",
+                ")",
+            ]
+        ),
+        encoding="utf-8",
     )
-    proc = subprocess.run(["Rscript", "-e", r_script], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        ["Rscript", str(r_script_path)], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, f"Rscript failed: {proc.stderr}"
 
     py_tbl = oracle.predict_risk(cohort, "gi_bleed", horizon_days=365.0, intervention="celecoxib")
     r_data = _parse_csv_oracle(r_out_csv.read_text(encoding="utf-8"))
     _assert_oracle_parity(py_tbl, r_data, atol=1e-12, label="R_omopsimEvaluateOracleRisk_vs_Python")
+
+    r_summary = json.loads(r_summary_json.read_text(encoding="utf-8"))
+    py_hr = oracle.true_hr("gi_bleed", "celecoxib", "non_selective_nsaid")
+    assert abs(float(r_summary["true_hr"]) - py_hr) < 1e-12
+
+    py_me = oracle.marginal_effect(
+        cohort, "gi_bleed", "celecoxib", "non_selective_nsaid", horizon_days=365.0
+    )
+    r_me = r_summary["marginal"]
+    assert r_me["outcome"] == py_me.outcome
+    assert r_me["treat_1"] == py_me.treat_1
+    assert r_me["treat_0"] == py_me.treat_0
+    assert int(r_me["n_alive_at_index"]) == py_me.n_alive_at_index
+    assert abs(float(r_me["marginal_rd"]) - py_me.marginal_rd) < 1e-12
+    assert abs(float(r_me["marginal_rr"]) - py_me.marginal_rr) < 1e-12
+    assert abs(float(r_me["rmst_diff"]) - py_me.rmst_diff) < 1e-12
+    r_cox_hr = float(r_me["pseudo_true_marginal_cox_hr"])
+    assert abs(r_cox_hr - py_me.pseudo_true_marginal_cox_hr) < 1e-12

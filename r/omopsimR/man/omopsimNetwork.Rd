@@ -2,7 +2,7 @@
 % Please edit documentation in R/network.R
 \name{omopsimNetwork}
 \alias{omopsimNetwork}
-\title{Generate a federated multi-site synthetic OMOP CDM network with zero Python dependencies}
+\title{Generate a federated multi-site synthetic OMOP CDM network in-process}
 \usage{
 omopsimNetwork(
   outDir = NULL,
@@ -17,9 +17,10 @@ omopsimNetwork(
   calendarStart = "2016-01-01",
   calendarEnd = "2024-12-31",
   backgroundCloud = 1500L,
+  athenaDir = NULL,
   oracle = TRUE,
-  initAchillesTables = TRUE,
-  cliPath = NULL
+  threads = NULL,
+  initAchillesTables = TRUE
 )
 }
 \arguments{
@@ -28,51 +29,65 @@ omopsimNetwork(
 \item{sites}{Character vector of canonical site archetypes to generate.}
 
 \item{nPerSite}{Positive integer count of patients per site (or numeric vector
-matching `length(sites)` in `"independent"` mode).}
+matching \code{length(sites)} in \code{"independent"} mode).}
 
-\item{mode}{Network coupling mode: `"independent"` (default) or `"coupled"`.}
+\item{mode}{Network coupling mode: \code{"independent"} (default) or \code{"coupled"}.}
 
-\item{format}{Output format per site: `"duckdb"` (default), `"parquet"`, or `"sqlite"`.}
+\item{format}{Output format per site: \code{"duckdb"} (default), \code{"parquet"}, or \code{"sqlite"}.}
 
-\item{cdmVersion}{Target OMOP CDM version: `"5.4"` or `"5.5"`.}
+\item{cdmVersion}{Target OMOP CDM version: \code{"5.4"} or \code{"5.5"}.}
 
-\item{dgpVersion}{DGP reproducibility version (`1`, `2`, or `3`; default `3L`).}
+\item{dgpVersion}{Data generating process reproducibility version (\code{1}, \code{2}, or \code{3}).}
 
-\item{seed}{Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
-or non-negative base-10 digit string up to `2^64 - 1`).}
+\item{seed}{Deterministic 64-bit master seed (numeric up to \code{2^53 - 1}, \code{bit64::integer64},
+or non-negative base-10 digit string up to \code{2^64 - 1}).}
 
-\item{calendarStart}{Study start date (`YYYY-MM-DD`).}
+\item{calendarStart}{Study start date (\code{YYYY-MM-DD}).}
 
-\item{calendarEnd}{Study end date (`YYYY-MM-DD`).}
+\item{calendarEnd}{Study end date (\code{YYYY-MM-DD}).}
 
 \item{backgroundCloud}{Zipf background concept cloud size.}
 
-\item{oracle}{Whether to generate each site's isolated `oracle/` sidecar.}
+\item{athenaDir}{Optional compiled Tier-1 Athena Parquet directory shared across sites.}
 
-\item{initAchillesTables}{Pre-create lowercase `achilles_*` tables per site.}
+\item{oracle}{Whether to generate each site's isolated \verb{oracle/} sidecar.}
 
-\item{cliPath}{Optional explicit path to `omopsim-cli`.}
+\item{threads}{Optional Rayon worker thread count per site.}
+
+\item{initAchillesTables}{Pre-create lowercase \verb{achilles_*} tables per site.}
 }
 \value{
-An S3 `omopsim_network` object containing `$root_dir`, `$mode`, `$sites`
-  (named list of `omopsim_dataset`), and `$manifest`.
+An S3 \code{omopsim_network} object containing \verb{$root_dir}, \verb{$mode}, \verb{$sites}
+(named list of \code{omopsim_dataset}), and \verb{$manifest}.
 }
 \description{
-Generates a realistic heterogeneous OHDSI database network across canonical
-site archetypes (`"eu_gp"`, `"us_commercial_claims"`, `"us_medicare_claims"`,
-`"hospital_ehr"`, `"nordic_linked"`) using the standalone Rust `omopsim-cli`
-binary.
+Generates a heterogeneous multi-site synthetic OMOP CDM database network across
+canonical site archetypes (\code{"eu_gp"}, \code{"us_commercial_claims"},
+\code{"us_medicare_claims"}, \code{"hospital_ehr"}, \code{"nordic_linked"}) directly in-process
+via the embedded native Rust engine.
 }
 \details{
-In `"independent"` mode, each site receives its own archetype case-mix
-(`age_dist`, `latent_shift`), observation lens (`staggered_entry_fraction`,
-`icd_transition_date`, `coding_granularity`, completeness, death capture),
+In \code{"independent"} mode, each site receives its own archetype case-mix
+(\code{age_dist}, \code{latent_shift}), observation lens (\code{staggered_entry_fraction},
+\code{icd_transition_date}, \code{coding_granularity}, completeness, death capture),
 order-independent deterministic 64-bit site seed (matching Python
-`NetworkSimulation`'s FNV-1a 64-bit + SplitMix64 derivation bit-for-bit), and
-strictly non-overlapping, order-independent `person_id_offset`.
+\code{NetworkSimulation}'s FNV-1a 64-bit + SplitMix64 derivation bit-for-bit), and
+strictly non-overlapping, order-independent \code{person_id_offset}.
 
-In `"coupled"` mode, all sites share the exact same Layer-1 biological
-population (`oracle_person`, `oracle_disease_onset`, `oracle_treatment`,
-`bio_spec_sha256`) while projecting through distinct Layer-2 site observation
+In \code{"coupled"} mode, all sites share the exact same Layer-1 biological
+population (\code{oracle_person}, \code{oracle_disease_onset}, \code{oracle_treatment},
+\code{bio_spec_sha256}) while projecting through distinct Layer-2 site observation
 lenses.
+}
+\examples{
+out <- tempfile("omopsim_net_")
+net <- omopsimNetwork(
+  outDir = out,
+  sites = c("eu_gp", "hospital_ehr"),
+  nPerSite = 25L,
+  format = "parquet",
+  threads = 1L
+)
+print(net)
+unlink(out, recursive = TRUE)
 }

@@ -2,18 +2,30 @@
 % Please edit documentation in R/network.R
 \name{print.omopsim_network}
 \alias{print.omopsim_network}
-\title{Print an `omopsim_network` summary}
+\title{Print an \code{omopsim_network} summary}
 \usage{
 \method{print}{omopsim_network}(x, ...)
 }
 \arguments{
-\item{x}{An `omopsim_network` object returned by `omopsimNetwork()`.}
+\item{x}{An \code{omopsim_network} object returned by \code{\link[=omopsimNetwork]{omopsimNetwork()}}.}
 
 \item{...}{Additional arguments (ignored).}
 }
 \value{
-Invisibly returns `x`.
+Invisibly returns \code{x}.
 }
 \description{
-Print an `omopsim_network` summary
+Print an \code{omopsim_network} summary
+}
+\examples{
+out <- tempfile("omopsim_netpr_")
+net <- omopsimNetwork(
+  outDir = out,
+  sites = c("eu_gp", "hospital_ehr"),
+  nPerSite = 20L,
+  format = "parquet",
+  threads = 1L
+)
+print(net)
+unlink(out, recursive = TRUE)
 }

@@ -56,7 +56,6 @@ dev = [
     "scipy-stubs>=1.14",
     "pyarrow-stubs>=15",
     "import-linter>=2.1",
-    "pre-commit>=3.7",
 ]
 
 [tool.maturin]
@@ -95,12 +94,6 @@ convention = "google"
 [tool.pytest.ini_options]
 addopts = "--doctest-modules --strict-markers -n auto --maxprocesses=12 --dist worksteal"
 testpaths = ["tests", "src"]
-markers = [
-    "athena: requires a local Athena vocabulary bundle",
-    "cohorts: requires optional ohdsi-circepy",
-    "postgresql: requires a PostgreSQL server",
-    "slow: large-scale benchmarks and full integration tests",
-]
 
 [tool.importlinter]
 root_package = "omopsim"

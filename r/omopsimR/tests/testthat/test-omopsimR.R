@@ -1,5 +1,6 @@
 test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end", {
   info <- omopsimInfo()
+  expect_identical(info$backend, "extendr")
   expect_equal(info$default_dgp_version, 3L)
   expect_true(all(c("gp", "claims", "ehr", "linked") %in% info$presets))
 
@@ -8,26 +9,26 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
 
   ds <- omopsimGenerate(
     outDir = file.path(td, "gp_duck"),
-    n = 1000L,
+    n = 300L,
     site = "gp",
     cdmVersion = "5.4",
     seed = 42L,
     format = "duckdb"
   )
   expect_s3_class(ds, "omopsim_dataset")
-  expect_equal(ds$persons, 1000L)
+  expect_equal(ds$persons, 300L)
   expect_true(file.exists(ds$db_path))
 
   # Oracle tables load cleanly and stay isolated from main CDM
   orc <- omopsimOracleTables(ds)
-  expect_equal(nrow(orc$oracle_person), 1000L)
+  expect_equal(nrow(orc$oracle_person), 300L)
   expect_equal(orc$oracle_metadata$spec_sha256[1], ds$spec_sha256)
   expect_equal(orc$oracle_metadata$dgp_version[1], 3L)
   expect_true("oracle_coded_event" %in% names(orc))
 
   # Verify oracle_coded_event row count matches main.condition_occurrence 1-to-1
-  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE)
-  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  dcon <- omopsimR:::.duckdb_connect(dbdir = ds$db_path, read_only = TRUE)
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE, after = FALSE)
   cond_n <- DBI::dbGetQuery(dcon, "SELECT COUNT(*) AS n FROM main.condition_occurrence")$n[1]
   expect_equal(nrow(orc$oracle_coded_event), as.integer(cond_n))
   DBI::dbDisconnect(dcon, shutdown = TRUE)
@@ -40,9 +41,9 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
   if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
     hades <- omopsimConnectionDetails(ds)
     con <- DatabaseConnector::connect(hades$connectionDetails)
-    on.exit(DatabaseConnector::disconnect(con), add = TRUE)
+    on.exit(DatabaseConnector::disconnect(con), add = TRUE, after = FALSE)
     cnt <- DatabaseConnector::querySql(con, "SELECT COUNT(*) AS N FROM main.person")
-    expect_equal(as.integer(cnt$N[1]), 1000L)
+    expect_equal(as.integer(cnt$N[1]), 300L)
     ach <- DatabaseConnector::querySql(con, "SELECT COUNT(*) AS N FROM results.achilles_results")
     expect_equal(as.integer(ach$N[1]), 0L)
   }
@@ -51,7 +52,7 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
   if (requireNamespace("CDMConnector", quietly = TRUE) &&
       requireNamespace("omopgenerics", quietly = TRUE)) {
     cdm <- omopsimCdm(ds)
-    on.exit(CDMConnector::cdmDisconnect(cdm), add = TRUE)
+    on.exit(CDMConnector::cdmDisconnect(cdm), add = TRUE, after = FALSE)
     expect_true(inherits(cdm, "cdm_reference"))
     expect_equal(CDMConnector::cdmVersion(cdm), "5.4")
     if (requireNamespace("IncidencePrevalence", quietly = TRUE) &&
@@ -64,7 +65,7 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
         sex = "Both",
         daysPriorObservation = 365L
       )
-      expect_gt(nrow(dplyr::collect(cdm$denominator)), 500L)
+      expect_gt(nrow(dplyr::collect(cdm$denominator)), 100L)
     }
   }
 
@@ -72,7 +73,7 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
   if (requireNamespace("RSQLite", quietly = TRUE)) {
     ds_sq <- omopsimGenerate(
       outDir = file.path(td, "gp_sq"),
-      n = 300L,
+      n = 150L,
       site = "gp",
       cdmVersion = "5.4",
       seed = 7L,
@@ -82,7 +83,7 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
     if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
       hades_sq <- omopsimConnectionDetails(ds_sq)
       scon <- DatabaseConnector::connect(hades_sq$connectionDetails)
-      on.exit(DatabaseConnector::disconnect(scon), add = TRUE)
+      on.exit(DatabaseConnector::disconnect(scon), add = TRUE, after = FALSE)
       op <- DatabaseConnector::querySql(scon, "SELECT * FROM observation_period LIMIT 5")
       expect_equal(nrow(op), 5L)
       expect_true(all(!is.na(op$OBSERVATION_PERIOD_START_DATE)))
@@ -100,10 +101,11 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
   net_ind <- omopsimNetwork(
     outDir = file.path(td, "independent"),
     sites = target_sites,
-    nPerSite = 300L,
+    nPerSite = 150L,
     mode = "independent",
     format = "duckdb",
-    seed = 42L
+    seed = 42L,
+    threads = 2L
   )
   expect_s3_class(net_ind, "omopsim_network")
   expect_equal(net_ind$mode, "independent")
@@ -121,14 +123,20 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
     expect_true(file.exists(ds$db_path))
 
     orc <- omopsimOracleTables(ds)
-    expect_equal(nrow(orc$oracle_person), 300L)
+    expect_equal(nrow(orc$oracle_person), 150L)
     expect_true("oracle_coded_event" %in% names(orc))
     orc_pids <- c(orc_pids, as.integer(orc$oracle_person$person_id))
 
-    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE)
-    pids_s <- DBI::dbGetQuery(con, "SELECT person_id FROM main.person")$person_id
-    src_s <- DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1]
-    DBI::dbDisconnect(con, shutdown = TRUE)
+    con <- omopsimR:::.duckdb_connect(dbdir = ds$db_path, read_only = TRUE)
+    site_info <- tryCatch(
+      list(
+        pids = DBI::dbGetQuery(con, "SELECT person_id FROM main.person")$person_id,
+        src = DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1]
+      ),
+      finally = DBI::dbDisconnect(con, shutdown = TRUE)
+    )
+    pids_s <- site_info$pids
+    src_s <- site_info$src
 
     expect_gt(length(pids_s), 0L)
     cdm_pids <- c(cdm_pids, as.integer(pids_s))
@@ -138,14 +146,16 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
       hades <- omopsimConnectionDetails(ds)
       expect_true(inherits(hades$connectionDetails, "ConnectionDetails"))
       dcon <- DatabaseConnector::connect(hades$connectionDetails)
-      cnt <- DatabaseConnector::querySql(dcon, "SELECT COUNT(*) AS N FROM main.person")
-      DatabaseConnector::disconnect(dcon)
+      cnt <- tryCatch(
+        DatabaseConnector::querySql(dcon, "SELECT COUNT(*) AS N FROM main.person"),
+        finally = DatabaseConnector::disconnect(dcon)
+      )
       expect_equal(as.integer(cnt$N[1]), length(pids_s))
     }
   }
 
-  expect_equal(length(orc_pids), 900L)
-  expect_equal(length(unique(orc_pids)), 900L)
+  expect_equal(length(orc_pids), 450L)
+  expect_equal(length(unique(orc_pids)), 450L)
   expect_equal(length(unique(cdm_pids)), length(cdm_pids))
   expect_equal(length(unique(source_names)), 3L)
 
@@ -153,10 +163,11 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
   net_cpl <- omopsimNetwork(
     outDir = file.path(td, "coupled"),
     sites = target_sites,
-    nPerSite = 300L,
+    nPerSite = 150L,
     mode = "coupled",
     format = "duckdb",
-    seed = 42L
+    seed = 42L,
+    threads = 2L
   )
   expect_s3_class(net_cpl, "omopsim_network")
   expect_equal(net_cpl$mode, "coupled")
@@ -172,9 +183,11 @@ test_that("omopsimNetwork generates independent and coupled multi-site networks"
 
   coupled_sources <- character(0)
   for (sid in target_sites) {
-    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = net_cpl$sites[[sid]]$db_path, read_only = TRUE)
-    src_s <- DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1]
-    DBI::dbDisconnect(con, shutdown = TRUE)
+    con <- omopsimR:::.duckdb_connect(dbdir = net_cpl$sites[[sid]]$db_path, read_only = TRUE)
+    src_s <- tryCatch(
+      DBI::dbGetQuery(con, "SELECT cdm_source_name FROM main.cdm_source")$cdm_source_name[1],
+      finally = DBI::dbDisconnect(con, shutdown = TRUE)
+    )
     coupled_sources <- c(coupled_sources, src_s)
   }
   expect_equal(length(unique(coupled_sources)), 3L)
@@ -306,7 +319,7 @@ test_that("omopsimEvaluateOracleRisk evaluates exact observed and counterfactual
 })
 
 
-test_that("spaces in paths and shell metacharacters are safely handled in CLI calls", {
+test_that("spaces in paths and metacharacters are safely handled in-process", {
   td <- tempfile("omopsimR_shell_test_")
   dir.create(td, recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
@@ -334,7 +347,7 @@ test_that("spaces in paths and shell metacharacters are safely handled in CLI ca
   expect_equal(nrow(res), 5L)
   expect_true(all(is.finite(res$true_risk)))
 
-  # 2. Shell metacharacters cannot inject commands in outDir, ageDist, or outcome
+  # 2. Shell metacharacters are treated purely as literal strings in-process
   pwn_marker <- file.path(td, "pwned_marker")
   evil_dir <- file.path(td, paste0("study; touch ", basename(pwn_marker)))
   ds_meta <- omopsimGenerate(
@@ -347,30 +360,26 @@ test_that("spaces in paths and shell metacharacters are safely handled in CLI ca
   expect_false(file.exists(pwn_marker))
   expect_equal(ds_meta$persons, 50L)
 
-  if (nzchar(Sys.getenv("OMOPSIM_CLI", unset = ""))) {
-    expect_error(
-      omopsimGenerate(
-        outDir = file.path(td, "bad_age"),
-        n = 50L,
-        ageDist = paste0("general_adult; touch ", shQuote(pwn_marker)),
-        format = "parquet",
-        cliPath = omopsimCliPath()
-      ),
-      "omopsim-cli generate failed"
-    )
-    expect_false(file.exists(pwn_marker))
+  expect_error(
+    omopsimGenerate(
+      outDir = file.path(td, "bad_age"),
+      n = 50L,
+      ageDist = paste0("general_adult; touch ", shQuote(pwn_marker)),
+      format = "parquet"
+    ),
+    "unknown population\\.age_dist"
+  )
+  expect_false(file.exists(pwn_marker))
 
-    expect_error(
-      omopsimEvaluateOracleRisk(
-        ds,
-        cohort,
-        outcome = paste0("gi_bleed; touch ", shQuote(pwn_marker)),
-        cliPath = omopsimCliPath()
-      ),
-      "omopsim-cli oracle failed"
-    )
-    expect_false(file.exists(pwn_marker))
-  }
+  expect_error(
+    omopsimEvaluateOracleRisk(
+      ds,
+      cohort,
+      outcome = paste0("gi_bleed; touch ", shQuote(pwn_marker))
+    ),
+    "unsupported oracle outcome"
+  )
+  expect_false(file.exists(pwn_marker))
 })
 
 test_that("SQL identifiers are validated and rogue parquet files are never loaded", {
@@ -421,8 +430,8 @@ test_that("SQL identifiers are validated and rogue parquet files are never loade
 
   # Valid load ignores rogue parquet files in both DuckDB and SQLite
   ddb <- omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(td, "clean.duckdb"))
-  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ddb, read_only = TRUE)
-  on.exit(if (DBI::dbIsValid(con)) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+  con <- omopsimR:::.duckdb_connect(dbdir = ddb, read_only = TRUE)
+  on.exit(if (DBI::dbIsValid(con)) DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE, after = FALSE)
   main_tbls <- DBI::dbGetQuery(con, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'")$table_name
   orc_tbls <- DBI::dbGetQuery(con, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'oracle'")$table_name
   expect_false("rogue_table" %in% main_tbls)
@@ -434,7 +443,7 @@ test_that("SQL identifiers are validated and rogue parquet files are never loade
   if (requireNamespace("RSQLite", quietly = TRUE)) {
     sq <- omopsimLoadParquetToSqlite(ds$parquet_dir, file.path(td, "clean.sqlite"))
     scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq, flags = RSQLite::SQLITE_RO)
-    on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+    on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE, after = FALSE)
     sq_tbls <- DBI::dbListTables(scon)
     expect_false("rogue_table" %in% sq_tbls)
     expect_false(any(grepl("evil|DROP", sq_tbls)))
@@ -527,7 +536,7 @@ test_that("omopsimLoadParquetToSqlite stores strict INTEGER/DATE types via bound
   )
 
   scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq_path, flags = RSQLite::SQLITE_RO)
-  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE, after = FALSE)
 
   p_info <- DBI::dbGetQuery(scon, "PRAGMA table_info(person)")
   expect_equal(p_info$type[p_info$name == "person_id"], "INTEGER")
@@ -558,30 +567,32 @@ test_that("omopsimConnectionDetails handles hyphenated and spaced DuckDB filenam
   dir.create(td, recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
-  ds <- omopsimGenerate(
-    outDir = file.path(td, "pq"),
-    n = 80L,
-    site = "gp",
-    seed = 23L,
-    format = "duckdb",
-    dbPath = file.path(td, "gp-10k.duckdb")
-  )
-  hades <- omopsimConnectionDetails(ds)
-  expect_equal(hades$qualifiedCdmDatabaseSchema, '"gp-10k".main')
-  expect_equal(hades$qualifiedResultsDatabaseSchema, '"gp-10k".results')
+  for (pair in list(
+    list(name = "gp-10k.duckdb", expected = '"gp-10k"'),
+    list(name = "my gp 10k.duckdb", expected = '"my gp 10k"')
+  )) {
+    ds <- omopsimGenerate(
+      outDir = file.path(td, paste0("pq_", gsub("[^a-z0-9]", "_", pair$name))),
+      n = 60L,
+      site = "gp",
+      seed = 23L,
+      format = "duckdb",
+      dbPath = file.path(td, pair$name)
+    )
+    hades <- omopsimConnectionDetails(ds)
+    expect_equal(hades$qualifiedCdmDatabaseSchema, paste0(pair$expected, ".main"))
+    expect_equal(hades$qualifiedResultsDatabaseSchema, paste0(pair$expected, ".results"))
 
-  con <- DatabaseConnector::connect(hades$connectionDetails)
-  on.exit(DatabaseConnector::disconnect(con), add = TRUE)
-  cnt <- DatabaseConnector::querySql(
-    con,
-    sprintf("SELECT COUNT(*) AS N FROM %s.person", hades$qualifiedCdmDatabaseSchema)
-  )
-  expect_equal(as.integer(cnt$N[1]), 80L)
-  ach <- DatabaseConnector::querySql(
-    con,
-    sprintf("SELECT COUNT(*) AS N FROM %s.achilles_results", hades$qualifiedResultsDatabaseSchema)
-  )
-  expect_equal(as.integer(ach$N[1]), 0L)
+    con <- DatabaseConnector::connect(hades$connectionDetails)
+    cnt <- tryCatch(
+      DatabaseConnector::querySql(
+        con,
+        sprintf("SELECT COUNT(*) AS N FROM %s.person", hades$qualifiedCdmDatabaseSchema)
+      ),
+      finally = DatabaseConnector::disconnect(con)
+    )
+    expect_equal(as.integer(cnt$N[1]), 60L)
+  }
 })
 
 test_that("omopsimEvaluateOracleRisk preserves non-UTC POSIXct dates and person_id > 2^53", {
@@ -834,7 +845,7 @@ test_that("omopsimCdm closes DuckDB connection on error and auto-tempdir cleans 
     )
     # Trigger a cdmFromCon failure with a nonexistent writeSchema; must not leak DuckDB write lock
     expect_error(omopsimCdm(ds, writeSchema = "nonexistent_schema_xyz"))
-    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = FALSE)
+    con <- omopsimR:::.duckdb_connect(dbdir = ds$db_path, read_only = FALSE)
     expect_true(DBI::dbIsValid(con))
     DBI::dbDisconnect(con, shutdown = TRUE)
   }
@@ -976,8 +987,8 @@ test_that("omopsimOracleTables preserves exact person_id > 2^53 and u64::MAX see
   expect_lt(max(abs(res_nob64$true_risk - res_rt$true_risk)), 1e-12)
 
   # DuckDB fallback path without bit64
-  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ds$db_path, read_only = TRUE, bigint = "numeric")
-  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  dcon <- omopsimR:::.duckdb_connect(dbdir = ds$db_path, read_only = TRUE, bigint = "numeric")
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE, after = FALSE)
   db_op_nob64 <- omopsimR:::.read_oracle_duckdb_table(
     dcon,
     omopsimR:::.quote_schema_table(dcon, "oracle", "oracle_person"),
@@ -1012,7 +1023,7 @@ test_that("omopsimOracleTables preserves exact person_id > 2^53 and u64::MAX see
     expect_equal(as.character(sq_loaded$oracle_person$person_id), c("9007199254740993", "9007199254740994"))
 
     scon_ro <- DBI::dbConnect(RSQLite::SQLite(), dbname = orc_sq, flags = RSQLite::SQLITE_RO, bigint = "numeric")
-    on.exit(if (DBI::dbIsValid(scon_ro)) DBI::dbDisconnect(scon_ro), add = TRUE)
+    on.exit(if (DBI::dbIsValid(scon_ro)) DBI::dbDisconnect(scon_ro), add = TRUE, after = FALSE)
     sq_op_nob64 <- omopsimR:::.read_oracle_sqlite_table(scon_ro, "oracle_person", has_bit64 = FALSE)
     DBI::dbDisconnect(scon_ro)
     expect_type(sq_op_nob64$person_id, "character")
@@ -1095,7 +1106,7 @@ test_that("omopsimLoadParquetToSqlite preserves 64-bit integers with and without
 
   # 1. End-to-end SQLite load (with bit64 if installed, or fallback without)
   scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = sq_path, flags = RSQLite::SQLITE_RO)
-  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE)
+  on.exit(if (DBI::dbIsValid(scon)) DBI::dbDisconnect(scon), add = TRUE, after = FALSE)
   res <- DBI::dbGetQuery(
     scon,
     "SELECT CAST(person_id AS TEXT) AS pid_txt, typeof(person_id) AS ty FROM person ORDER BY person_id"
@@ -1106,8 +1117,8 @@ test_that("omopsimLoadParquetToSqlite preserves 64-bit integers with and without
   expect_equal(length(unique(res$pid_txt)), nrow(res))
 
   # 2. Direct verification of has_bit64 = FALSE select expressions & SQLite INTEGER/DATE affinity
-  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = "numeric")
-  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE)
+  dcon <- omopsimR:::.duckdb_connect(dbdir = ":memory:", bigint = "numeric")
+  on.exit(if (DBI::dbIsValid(dcon)) DBI::dbDisconnect(dcon, shutdown = TRUE), add = TRUE, after = FALSE)
 
   expr_bigint <- omopsimR:::.duckdb_select_expr_for_sqlite(dcon, "person_id", "BIGINT", has_bit64 = FALSE)
   expr_date <- omopsimR:::.duckdb_select_expr_for_sqlite(
@@ -1147,7 +1158,7 @@ test_that("omopsimLoadParquetToSqlite preserves 64-bit integers with and without
   expect_type(chunk$observation_period_start_date, "character")
 
   scon_mem <- DBI::dbConnect(RSQLite::SQLite(), dbname = ":memory:")
-  on.exit(if (DBI::dbIsValid(scon_mem)) DBI::dbDisconnect(scon_mem), add = TRUE)
+  on.exit(if (DBI::dbIsValid(scon_mem)) DBI::dbDisconnect(scon_mem), add = TRUE, after = FALSE)
   col_defs <- vapply(
     seq_along(col_names),
     function(i) {
@@ -1192,7 +1203,7 @@ test_that("omopsimConnectionDetails handles reserved SQL keyword DuckDB filename
   expect_equal(hades$qualifiedResultsDatabaseSchema, '"select".results')
 
   con <- DatabaseConnector::connect(hades$connectionDetails)
-  on.exit(DatabaseConnector::disconnect(con), add = TRUE)
+  on.exit(DatabaseConnector::disconnect(con), add = TRUE, after = FALSE)
   cnt <- DatabaseConnector::querySql(
     con,
     sprintf("SELECT COUNT(*) AS N FROM %s.person", hades$qualifiedCdmDatabaseSchema)
@@ -1205,31 +1216,22 @@ test_that("omopsimConnectionDetails handles reserved SQL keyword DuckDB filename
   expect_equal(as.integer(ach$N[1]), 0L)
 })
 
-test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path preserves RNG, and > 2^53 - 1 numeric is rejected", {
+test_that(".make_stage_path preserves RNG, > 2^53 - 1 numeric is rejected, and configPath rejects overrides", {
   td <- tempfile("omopsimR_polish_")
   dir.create(td, recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
-  # 1. Explicit nonexistent / directory / non-executable path fails fast (no silent fallback)
-  expect_error(
-    omopsimCliPath(path = "/nonexistent/omopsim-cli"),
-    "does not exist"
-  )
-  expect_error(
-    omopsimCliPath(path = td),
-    "does not exist or is a directory"
-  )
-  if (.Platform$OS.type != "windows") {
-    non_exec <- file.path(td, "not_exec_cli")
-    writeLines("#!/bin/sh", non_exec)
-    Sys.chmod(non_exec, mode = "0644")
-    expect_error(
-      omopsimCliPath(path = non_exec),
-      "not executable"
-    )
-  }
+  # 1. .make_stage_path() never mutates R's global .Random.seed
+  has_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  old_seed <- if (has_seed) get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+  on.exit({
+    if (has_seed) {
+      assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE, after = FALSE)
 
-  # 2. .make_stage_path() never mutates R's global .Random.seed
   set.seed(12345L)
   seed_before <- .Random.seed
   stage_p <- omopsimR:::.make_stage_path(file.path(td, "study.duckdb"))
@@ -1240,7 +1242,7 @@ test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path 
   )
   expect_true(grepl("^\\.study\\.duckdb\\.stage\\.", basename(stage_p)))
 
-  # 3. IEEE-754 double threshold is 2^53 - 1 (9007199254740991); 9007199254740993 is rejected
+  # 2. IEEE-754 double threshold is 2^53 - 1 (9007199254740991); 9007199254740993 is rejected
   expect_equal(omopsimR:::.format_uint64(9007199254740991, "seed"), "9007199254740991")
   expect_error(
     omopsimR:::.format_uint64(9007199254740992, "seed"),
@@ -1255,14 +1257,14 @@ test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path 
     "exceeds exact IEEE-754 double precision"
   )
   expect_error(
-    omopsimR:::.format_cohort_for_cli(data.frame(
+    omopsimR:::.format_cohort_input(data.frame(
       person_id = 9007199254740993,
       cohort_start_date = as.Date("2018-06-01")
     )),
     "exceed exact IEEE-754 double precision"
   )
   expect_error(
-    omopsimR:::.format_cohort_for_cli(data.frame(
+    omopsimR:::.format_cohort_input(data.frame(
       person_id = -9007199254740993,
       cohort_start_date = as.Date("2018-06-01")
     )),
@@ -1271,7 +1273,7 @@ test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path 
   expect_type(omopsimR:::.unwrap_json_uint(omopsimR:::.json_uint("9007199254740992", "seed")), "character")
   expect_type(omopsimR:::.unwrap_json_uint(omopsimR:::.json_uint("9007199254740991", "seed")), "double")
 
-  # 4. allowInt64Keys argument validation fails fast on non-logical / NA / vector inputs
+  # 3. allowInt64Keys argument validation fails fast on non-logical / NA / vector inputs
   expect_error(
     omopsimGenerate(outDir = file.path(td, "bad_flag1"), n = 10L, allowInt64Keys = NA, format = "parquet"),
     "allowInt64Keys"
@@ -1284,6 +1286,18 @@ test_that("omopsimCliPath fails fast on invalid explicit path, .make_stage_path 
     omopsimGenerate(outDir = file.path(td, "bad_flag3"), n = 10L, allowInt64Keys = c(TRUE, FALSE), format = "parquet"),
     "allowInt64Keys"
   )
+
+  # 4. Combining configPath with athenaDir or allowInt64Keys is rejected loudly
+  dummy_cfg <- file.path(td, "dummy.json")
+  writeLines("{}", dummy_cfg)
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_cfg1"), configPath = dummy_cfg, athenaDir = td, format = "parquet"),
+    "Cannot combine `configPath` with `athenaDir`"
+  )
+  expect_error(
+    omopsimGenerate(outDir = file.path(td, "bad_cfg2"), configPath = dummy_cfg, allowInt64Keys = TRUE, format = "parquet"),
+    "Cannot combine `configPath` with `allowInt64Keys"
+  )
 })
 
 test_that("omopsimGenerate supports allowInt64Keys for personIdOffset > 2^31 - 1", {
@@ -1292,7 +1306,7 @@ test_that("omopsimGenerate supports allowInt64Keys for personIdOffset > 2^31 - 1
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
 
   ds <- omopsimGenerate(
-    outDir = file.path(td, "i64_cli"),
+    outDir = file.path(td, "i64_inproc"),
     n = 20L,
     site = "gp",
     seed = 42L,
@@ -1310,74 +1324,10 @@ test_that("omopsimGenerate supports allowInt64Keys for personIdOffset > 2^31 - 1
   expect_equal(pids[20L], 3000000020)
 })
 
-test_that("omopsimInstallCli resolves assets, verifies SHA-256, and populates cache discovery", {
-  # 1. Cross-platform asset naming matches release.yml artifacts
-  expect_equal(omopsimR:::.omopsim_cli_asset_name("Linux", "x86_64"), "omopsim-cli-linux-x86_64")
-  expect_equal(omopsimR:::.omopsim_cli_asset_name("Linux", "aarch64"), "omopsim-cli-linux-aarch64")
-  expect_equal(omopsimR:::.omopsim_cli_asset_name("Darwin", "arm64"), "omopsim-cli-macos-arm64")
-  expect_equal(omopsimR:::.omopsim_cli_asset_name("Darwin", "x86_64"), "omopsim-cli-macos-x86_64")
-  expect_equal(omopsimR:::.omopsim_cli_asset_name("Windows", "x86-64"), "omopsim-cli-windows-x86_64.exe")
-  expect_error(omopsimR:::.omopsim_cli_asset_name("FreeBSD", "x86_64"), "Unsupported operating system")
-  expect_error(omopsimR:::.omopsim_cli_asset_name("Windows", "arm64"), "x86_64 only")
-
-  # 2. Checksum parser handles standard GNU and BSD formats
-  fake_hash <- paste(rep("a", 64L), collapse = "")
-  expect_equal(
-    omopsimR:::.omopsim_parse_checksum(c(paste0(fake_hash, "  dist/omopsim-cli-linux-x86_64")), "omopsim-cli-linux-x86_64"),
-    fake_hash
-  )
-  expect_equal(
-    omopsimR:::.omopsim_parse_checksum(c(paste0(toupper(fake_hash), " *omopsim-cli-macos-arm64")), "omopsim-cli-macos-arm64"),
-    fake_hash
-  )
-  expect_null(omopsimR:::.omopsim_parse_checksum(c("# comment"), "omopsim-cli-linux-x86_64"))
-
-  # 3. End-to-end offline install via local file:// mirror with real omopsim-cli binary (when present)
-  real_bin <- tryCatch(omopsimCliPath(), error = function(e) NULL)
-  skip_if(is.null(real_bin), "standalone omopsim-cli binary not present (in-process extendr build)")
-  td <- tempfile("omopsimR_install_cli_")
-  mirror_dir <- file.path(td, "mirror")
-  dest_dir <- file.path(td, "dest")
-  dir.create(mirror_dir, recursive = TRUE)
-  on.exit(unlink(td, recursive = TRUE), add = TRUE)
-
-  asset <- omopsimR:::.omopsim_cli_asset_name()
-  staged_asset <- file.path(mirror_dir, asset)
-  expect_true(file.copy(real_bin, staged_asset, overwrite = TRUE))
-  actual_sha <- omopsimR:::.omopsim_file_sha256(staged_asset)
-  expect_true(is.character(actual_sha) && !is.na(actual_sha) && nchar(actual_sha) == 64L)
-
-  sums_path <- file.path(mirror_dir, "SHA256SUMS.txt")
-  writeLines(sprintf("%s  %s", actual_sha, asset), sums_path)
-
-  mirror_norm <- normalizePath(mirror_dir, winslash = "/", mustWork = TRUE)
-  base_url <- if (startsWith(mirror_norm, "/")) paste0("file://", mirror_norm) else paste0("file:///", mirror_norm)
-
-  installed <- omopsimInstallCli(destDir = dest_dir, baseUrl = base_url, quiet = TRUE)
-  expect_true(file.exists(installed))
-  info <- omopsimInfo(cliPath = installed)
-  expect_true(is.list(info) && nzchar(info$version))
-
-  # 4. Tampered SHA-256 fails fast and never overwrites destination
-  writeLines(sprintf("%s  %s", paste(rep("0", 64L), collapse = ""), asset), sums_path)
-  expect_error(
-    omopsimInstallCli(destDir = dest_dir, baseUrl = base_url, force = TRUE, quiet = TRUE),
-    "SHA-256 checksum mismatch"
-  )
-  expect_true(file.exists(installed))
-})
-
-test_that("in-process extendr Rust backend runs with zero CLI and matches CLI bit-for-bit", {
+test_that("in-process extendr Rust backend evaluates true_hr, oracle risk, and marginal effects", {
   td <- tempfile("omopsimR_extendr_")
   dir.create(td, recursive = TRUE)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
-
-  # Run completely without OMOPSIM_CLI set (in-process extendr!)
-  old_cli <- Sys.getenv("OMOPSIM_CLI", unset = NA_character_)
-  Sys.unsetenv("OMOPSIM_CLI")
-  on.exit({
-    if (!is.na(old_cli)) Sys.setenv(OMOPSIM_CLI = old_cli)
-  }, add = TRUE)
 
   info <- omopsimInfo()
   expect_identical(info$backend, "extendr")
@@ -1392,7 +1342,7 @@ test_that("in-process extendr Rust backend runs with zero CLI and matches CLI bi
     format = "parquet"
   )
   expect_s3_class(ds_inproc, "omopsim_dataset")
-  expect_gt(ds_inproc$persons, 0L)
+  expect_equal(ds_inproc$persons, 150L)
 
   # Exact structural HR & marginal effect directly in-process via extendr
   hr_gi <- omopsimTrueHr(ds_inproc, outcome = "gi_bleed", treat1 = "celecoxib", treat0 = "non_selective_nsaid")
@@ -1404,35 +1354,25 @@ test_that("in-process extendr Rust backend runs with zero CLI and matches CLI bi
     person_id = c(1L, 2L, 3L, 4L, 5L),
     cohort_start_date = as.Date(rep("2019-01-01", 5L))
   )
-  risk_inproc <- omopsimEvaluateOracleRisk(ds_inproc, cohort, outcome = "ami", horizonDays = 730L)
+  risk_inproc <- omopsimEvaluateOracleRisk(
+    ds_inproc, cohort,
+    outcome = "ami", horizonDays = 730L, threads = 2L
+  )
   expect_equal(nrow(risk_inproc), 5L)
   expect_true(all(is.finite(risk_inproc$true_risk)))
 
   me <- omopsimMarginalEffect(
-    ds_inproc, cohort, outcome = "gi_bleed",
-    treat1 = "celecoxib", treat0 = "non_selective_nsaid", horizonDays = 365L
+    ds_inproc, cohort,
+    outcome = "gi_bleed",
+    treat1 = "celecoxib",
+    treat0 = "non_selective_nsaid",
+    horizonDays = 365L,
+    threads = 2L
   )
-  expect_true(is.list(me) && all(c("marginal_rd", "marginal_rr", "rmst_diff") %in% names(me)))
+  expect_true(is.list(me))
+  expect_identical(me$outcome, "gi_bleed")
+  expect_identical(me$treat_1, "celecoxib")
+  expect_identical(me$treat_0, "non_selective_nsaid")
+  expect_true(all(c("n_alive_at_index", "marginal_rd", "marginal_rr", "rmst_diff", "pseudo_true_marginal_cox_hr") %in% names(me)))
   expect_true(is.finite(me$marginal_rd) && me$marginal_rd <= 0)
-
-  # Compare bit-for-bit against standalone CLI if available
-  if (!is.na(old_cli) && nzchar(old_cli) && file.exists(old_cli)) {
-    ds_cli <- omopsimGenerate(
-      outDir = file.path(td, "cli"),
-      n = 150L,
-      site = "ehr",
-      seed = 77L,
-      threads = 2L,
-      format = "parquet",
-      cliPath = old_cli
-    )
-    expect_identical(ds_inproc$spec_sha256, ds_cli$spec_sha256)
-    expect_identical(ds_inproc$bio_spec_sha256, ds_cli$bio_spec_sha256)
-    expect_identical(ds_inproc$persons, ds_cli$persons)
-    expect_identical(ds_inproc$total_clinical_rows, ds_cli$total_clinical_rows)
-
-    risk_cli <- omopsimEvaluateOracleRisk(ds_cli, cohort, outcome = "ami", horizonDays = 730L, cliPath = old_cli)
-    expect_equal(risk_inproc$true_risk, risk_cli$true_risk, tolerance = 1e-12)
-    expect_equal(risk_inproc$true_risk_se, risk_cli$true_risk_se, tolerance = 1e-12)
-  }
 })

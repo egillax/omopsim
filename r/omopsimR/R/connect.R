@@ -39,7 +39,7 @@
 .duckdb_catalog_name <- function(db_path) {
   queried <- tryCatch(
     {
-      con <- DBI::dbConnect(duckdb::duckdb(), dbdir = db_path, read_only = TRUE)
+      con <- .duckdb_connect(dbdir = db_path, read_only = TRUE)
       on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
       val <- DBI::dbGetQuery(con, "SELECT current_database() AS db")$db
       if (is.character(val) && length(val) == 1L && !is.na(val) && nzchar(val)) {
@@ -184,8 +184,7 @@
     return(NULL)
   }
   has_bit64 <- isTRUE(has_bit64)
-  con <- DBI::dbConnect(
-    duckdb::duckdb(),
+  con <- .duckdb_connect(
     dbdir = ":memory:",
     bigint = if (has_bit64) "integer64" else "numeric"
   )
@@ -203,14 +202,23 @@
 #'
 #' Automatically handles DuckDB's catalog-qualified schemas (`"<catalog>".main` and
 #' `"<catalog>".results`, always double-quoted so filenames with hyphens, spaces,
-#' or SQL keywords work cleanly) required by HADES packages such as
-#' `CohortMethod`, `PatientLevelPrediction`, `CohortGenerator`, and `Strategus`.
+#' or SQL keywords work cleanly) for OHDSI HADES analytical packages.
 #'
-#' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or path to a `.duckdb`/`.sqlite` file.
+#' @param x An `omopsim_dataset` returned by [omopsimGenerate()], or path to a `.duckdb`/`.sqlite` file.
 #' @param dbms Optional explicit DBMS (`"duckdb"` or `"sqlite"`); auto-detected by default.
 #' @param qualifyCatalog If `TRUE` (default for DuckDB), return `<catalog>.main` / `<catalog>.results`
 #'   in `qualifiedCdmDatabaseSchema` and `qualifiedResultsDatabaseSchema` alongside plain `"main"`/`"results"`.
 #' @return Named list containing `connectionDetails` plus schema identifiers.
+#' @examples
+#' \donttest{
+#' if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
+#'   out <- tempfile("omopsim_dc_")
+#'   ds <- omopsimGenerate(outDir = out, n = 50L, threads = 1L)
+#'   hades <- omopsimConnectionDetails(ds)
+#'   hades$qualifiedCdmDatabaseSchema
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 omopsimConnectionDetails <- function(x, dbms = NULL, qualifyCatalog = TRUE) {
   if (!requireNamespace("DatabaseConnector", quietly = TRUE)) {
@@ -248,18 +256,28 @@ omopsimConnectionDetails <- function(x, dbms = NULL, qualifyCatalog = TRUE) {
   )
 }
 
-#' Open an `omopsim` database as a DARWIN EU `CDMConnector` / `omopgenerics` `cdm_reference`
+#' Open an `omopsim` database as a `CDMConnector` `cdm_reference`
 #'
 #' Connects to a DuckDB (or SQLite) `omopsim` database via DBI and wraps it with
-#' `CDMConnector::cdmFromCon()`, ready for `IncidencePrevalence`, `DrugUtilisation`,
-#' `PatientProfiles`, and `CohortSurvival`. Automatically closes the DBI connection
-#' if `CDMConnector::cdmFromCon()` fails.
+#' `CDMConnector::cdmFromCon()`, ready for `omopgenerics` and `IncidencePrevalence`
+#' workflows. Automatically closes the DBI connection if `CDMConnector::cdmFromCon()`
+#' fails.
 #'
-#' @param x An `omopsim_dataset` returned by `omopsimGenerate()`, or path to a `.duckdb`/`.sqlite` file.
+#' @param x An `omopsim_dataset` returned by [omopsimGenerate()], or path to a `.duckdb`/`.sqlite` file.
 #' @param writeSchema Writable results schema name (default `"results"` for DuckDB, `"main"` for SQLite).
 #' @param cdmName Optional custom CDM name (defaults to `cdm_source.cdm_source_name`).
 #' @param ... Additional arguments forwarded to `CDMConnector::cdmFromCon()`.
 #' @return A `CDMConnector` / `omopgenerics` `cdm_reference` object (call `CDMConnector::cdmDisconnect(cdm)` when done).
+#' @examples
+#' \donttest{
+#' if (requireNamespace("CDMConnector", quietly = TRUE)) {
+#'   out <- tempfile("omopsim_cdm_")
+#'   ds <- omopsimGenerate(outDir = out, n = 50L, threads = 1L)
+#'   cdm <- omopsimCdm(ds)
+#'   CDMConnector::cdmDisconnect(cdm)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 omopsimCdm <- function(x, writeSchema = NULL, cdmName = NULL, ...) {
   if (!requireNamespace("CDMConnector", quietly = TRUE)) {
@@ -267,7 +285,7 @@ omopsimCdm <- function(x, writeSchema = NULL, cdmName = NULL, ...) {
   }
   info <- .resolve_db_path_and_format(x)
   if (info$dbms == "duckdb") {
-    con <- DBI::dbConnect(duckdb::duckdb(), dbdir = info$db_path)
+    con <- .duckdb_connect(dbdir = info$db_path)
     ws <- if (is.null(writeSchema)) "results" else writeSchema
   } else {
     if (!requireNamespace("RSQLite", quietly = TRUE)) {
@@ -310,6 +328,12 @@ omopsimCdm <- function(x, writeSchema = NULL, cdmName = NULL, ...) {
 #' @param x An `omopsim_dataset`, Parquet root/`oracle/` directory, or `.duckdb`/`.sqlite` file path.
 #' @return Named list of data.frames (`oracle_metadata`, `oracle_person`,
 #'   `oracle_disease_onset`, `oracle_treatment`, and `oracle_coded_event` when present).
+#' @examples
+#' out <- tempfile("omopsim_orc_")
+#' ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+#' orc <- omopsimOracleTables(ds)
+#' names(orc)
+#' unlink(out, recursive = TRUE)
 #' @export
 omopsimOracleTables <- function(x) {
   if (inherits(x, "omopsim_dataset")) {
@@ -371,8 +395,7 @@ omopsimOracleTables <- function(x) {
       return(out)
     }
 
-    con <- DBI::dbConnect(
-      duckdb::duckdb(),
+    con <- .duckdb_connect(
       dbdir = x,
       read_only = TRUE,
       bigint = if (has_bit64) "integer64" else "numeric"

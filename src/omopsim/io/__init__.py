@@ -21,8 +21,6 @@ from omopsim.io._sqlite import load_parquet_into_sqlite as _load_sqlite
 
 CdmVersion = Literal["5.4", "5.5"]
 
-OMOP_CDM_VERSION: str = "v5.4"
-OMOP_CDM_VERSION_CONCEPT_ID: int = 756265
 OMOP_CDM_VERSIONS: dict[str, tuple[str, int]] = {
     "5.4": ("v5.4", 756265),
     "5.5": ("v5.5", 902984),

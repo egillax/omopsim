@@ -107,7 +107,7 @@ _NEGATIVE_CONTROL_IDS: tuple[int, ...] = (
     195562,  # Hemorrhoids
 )
 
-# All 34 Layer-1 clinical RxNorm ingredient concept_ids (28 pathway + 6 background drugs)
+# All 65 Layer-1 clinical RxNorm ingredient concept_ids
 PATHWAY_DRUG_INGREDIENTS: tuple[int, ...] = (
     1118084,  # celecoxib
     1124300,  # diclofenac

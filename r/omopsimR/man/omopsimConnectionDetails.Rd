@@ -2,24 +2,34 @@
 % Please edit documentation in R/connect.R
 \name{omopsimConnectionDetails}
 \alias{omopsimConnectionDetails}
-\title{Build HADES-ready `DatabaseConnector` connection details and schema names}
+\title{Build HADES-ready \code{DatabaseConnector} connection details and schema names}
 \usage{
 omopsimConnectionDetails(x, dbms = NULL, qualifyCatalog = TRUE)
 }
 \arguments{
-\item{x}{An `omopsim_dataset` returned by `omopsimGenerate()`, or path to a `.duckdb`/`.sqlite` file.}
+\item{x}{An \code{omopsim_dataset} returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}, or path to a \code{.duckdb}/\code{.sqlite} file.}
 
-\item{dbms}{Optional explicit DBMS (`"duckdb"` or `"sqlite"`); auto-detected by default.}
+\item{dbms}{Optional explicit DBMS (\code{"duckdb"} or \code{"sqlite"}); auto-detected by default.}
 
-\item{qualifyCatalog}{If `TRUE` (default for DuckDB), return `<catalog>.main` / `<catalog>.results`
-in `qualifiedCdmDatabaseSchema` and `qualifiedResultsDatabaseSchema` alongside plain `"main"`/`"results"`.}
+\item{qualifyCatalog}{If \code{TRUE} (default for DuckDB), return \verb{<catalog>.main} / \verb{<catalog>.results}
+in \code{qualifiedCdmDatabaseSchema} and \code{qualifiedResultsDatabaseSchema} alongside plain \code{"main"}/\code{"results"}.}
 }
 \value{
-Named list containing `connectionDetails` plus schema identifiers.
+Named list containing \code{connectionDetails} plus schema identifiers.
 }
 \description{
-Automatically handles DuckDB's catalog-qualified schemas (`"<catalog>".main` and
-`"<catalog>".results`, always double-quoted so filenames with hyphens, spaces,
-or SQL keywords work cleanly) required by HADES packages such as
-`CohortMethod`, `PatientLevelPrediction`, `CohortGenerator`, and `Strategus`.
+Automatically handles DuckDB's catalog-qualified schemas (\verb{"<catalog>".main} and
+\verb{"<catalog>".results}, always double-quoted so filenames with hyphens, spaces,
+or SQL keywords work cleanly) for OHDSI HADES analytical packages.
+}
+\examples{
+\donttest{
+if (requireNamespace("DatabaseConnector", quietly = TRUE)) {
+  out <- tempfile("omopsim_dc_")
+  ds <- omopsimGenerate(outDir = out, n = 50L, threads = 1L)
+  hades <- omopsimConnectionDetails(ds)
+  hades$qualifiedCdmDatabaseSchema
+  unlink(out, recursive = TRUE)
+}
+}
 }

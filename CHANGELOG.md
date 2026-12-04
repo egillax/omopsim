@@ -2,11 +2,19 @@
 
 All notable changes to `omopsim` are documented in this file.
 
+## [Unreleased]
+
+### R Package (`omopsimR`) & CRAN Readiness
+- **In-Process Native Rust Engine (`extendr`):** `omopsimR` now embeds `omopsim-native` directly inside the R shared library via `extendr` (removing subprocess calls, temp CSV marshaling, and external binary downloads).
+- **New R Oracle Exports:** Added `omopsimTrueHr()` (closed-form structural hazard ratio) and `omopsimMarginalEffect()` (counterfactual marginal risk difference, risk ratio, RMST difference, and marginal Cox HR), plus `threads` and `athenaDir` support on `omopsimNetwork()`.
+- **CRAN Hygiene:** Trimmed `Suggests:` to CRAN-only used packages, added `tools/stage_cran_tarball.py` (offline vendored tarball < 5 MB with `inst/AUTHORS` attribution), isolated DuckDB storage (`shared_home = FALSE`), respected `_R_CHECK_LIMIT_CORES_` thread caps, and added runnable `\examples{}` across all exported Rd pages.
+- **Rust & Python Cleanup:** Deduplicated generation/info orchestration into `rust/src/pipeline.rs`, added `rust/build.rs` for zero-patch Tier-0 vocabulary discovery, dropped unused `flate2`/`lz4`/`bytes` Rust dependencies, and consolidated TOML dumping in `omopsim._spec`.
+
 ## [0.1.0] - 2026-12-04
 
 Initial public release of `omopsim` (`Python`, zero-Python R `omopsimR`, and standalone Rust `omopsim-cli`).
 
-### Core Engine & Data Generating Process (`dgp_version=3`, default)
+### Core Engine & Data Generating Process (DGP, `dgp_version=3`, default)
 - **Two-Layer Causal DGP ($\mathcal{D}_s = \mathcal{O}_s \circ \mathcal{B}$):** Decouples continuous-time latent clinical biology from healthcare-system observation lenses (`gp`, `claims`, `ehr`, `linked`) using thread-invariant, prefix-stable `SplitMix64 → PCG64` per-person streams.
 - **Layer 1 Realism (`dgp_version=3`):**
   - 5-factor Gaussian copula multimorbidity + 4-dimensional orthogonal unmeasured confounding (`u_unobs_4`) + 10 correlated feature clusters (`effective_rank_ratio` `0.76–0.78`).

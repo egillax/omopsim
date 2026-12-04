@@ -10,20 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use _native::biology::BG_COND_MAX_COUNT;
 use _native::calendar::{days_to_ymd, parse_iso_date};
-use _native::core_vocab::{
-    athena_dir_content_sha256, core_vocab_content_sha256, is_legacy_core_vocab_sha256,
-    write_embedded_core_vocab, V54_CORE_VOCAB_FILES, V55_EXTRA_CORE_VOCAB_FILES,
-};
-use _native::oracle::evaluate_risk_batch;
+use _native::oracle::{evaluate_risk_batch, OracleRiskResult};
 use _native::oracle_prep::prepare_oracle_cohort_from_parquet;
-use _native::presets::{
-    bio_spec_sha256, default_simulation_spec, spec_canonical_json_and_sha256,
-};
-use _native::spec::{SimulationSpec, DEFAULT_DGP_VERSION};
-use _native::vocab_index::VocabIndex;
-use _native::writer::generate_to_parquet;
+use _native::pipeline::{engine_info_json, finalize_and_generate, load_spec_from_config_file};
+use _native::presets::default_simulation_spec;
+use _native::spec::DEFAULT_DGP_VERSION;
+use _native::writer::writer_props;
 use arrow_array::{
     Array, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
 };
@@ -71,51 +64,30 @@ fn print_usage() {
     );
 }
 
-fn copy_or_link_athena_vocab(vocab_dir: &Path, cdm_dir: &Path, is_v55: bool) -> Result<(), String> {
-    fs::create_dir_all(cdm_dir)
-        .map_err(|e| format!("failed to create {}: {e}", cdm_dir.display()))?;
-    let mut names: Vec<&str> = V54_CORE_VOCAB_FILES.iter().map(|(n, _)| *n).collect();
-    if is_v55 {
-        names.extend(V55_EXTRA_CORE_VOCAB_FILES.iter().map(|(n, _)| *n));
-    }
-    for name in names {
-        let src = vocab_dir.join(name);
-        if !src.is_file() {
-            if is_v55 && V55_EXTRA_CORE_VOCAB_FILES.iter().any(|(n, _)| *n == name) {
-                // Fall back to embedded empty v5.5 extra vocab stub if absent in an older Athena cache
-                if let Some((_, bytes)) =
-                    V55_EXTRA_CORE_VOCAB_FILES.iter().find(|(n, _)| *n == name)
-                {
-                    let dst = cdm_dir.join(name);
-                    if dst.symlink_metadata().is_ok() {
-                        fs::remove_file(&dst)
-                            .map_err(|e| format!("failed to replace fallback {name}: {e}"))?;
-                    }
-                    fs::write(&dst, bytes)
-                        .map_err(|e| format!("failed to write fallback {name}: {e}"))?;
-                    continue;
-                }
-            }
-            return Err(format!("missing Athena vocabulary file: {}", src.display()));
-        }
-        let dst = cdm_dir.join(name);
-        if dst.symlink_metadata().is_ok() {
-            fs::remove_file(&dst)
-                .map_err(|e| format!("failed to replace {}: {e}", dst.display()))?;
-        }
-        if fs::hard_link(&src, &dst).is_err() {
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
-        }
-    }
-    if !is_v55 {
-        for (name, _) in V55_EXTRA_CORE_VOCAB_FILES {
-            let stale = cdm_dir.join(name);
-            if stale.symlink_metadata().is_ok() {
-                fs::remove_file(&stale)
-                    .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
-            }
-        }
+fn write_oracle_csv<W: Write>(
+    w: &mut W,
+    pids: &[i64],
+    idxs: &[i32],
+    res: &OracleRiskResult,
+) -> Result<(), String> {
+    writeln!(
+        w,
+        "person_id,cohort_start_date,true_risk,true_risk_se,true_survival,true_competing_death_risk,true_annual_hazard"
+    )
+    .map_err(|e| format!("write error: {e}"))?;
+    for k in 0..pids.len() {
+        writeln!(
+            w,
+            "{},{},{:.17},{:.17},{:.17},{:.17},{:.17}",
+            pids[k],
+            fmt_iso_day(idxs[k]),
+            res.true_risk[k],
+            res.true_risk_se[k],
+            res.true_survival[k],
+            res.true_competing_death_risk[k],
+            res.true_annual_hazard[k],
+        )
+        .map_err(|e| format!("write error: {e}"))?;
     }
     Ok(())
 }
@@ -228,27 +200,14 @@ fn run_generate(args: &[String]) -> Result<(), String> {
     }
 
     let out = out_dir.ok_or_else(|| "required argument --out <DIR> was not provided".to_string())?;
-    let mut spec = if let Some(cfg) = config_path {
+    let spec = if let Some(cfg) = config_path {
         if !spec_flags_passed.is_empty() {
             return Err(format!(
                 "cannot combine --config with spec override flag(s): {}",
                 spec_flags_passed.join(", ")
             ));
         }
-        if cfg
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-        {
-            return Err(format!(
-                "omopsim-cli --config expects a canonical JSON SimulationSpec file, got TOML '{}'; \
-                 use `omopsim generate --config ...` (Python CLI) or export to .json with `sim.to_config('study.json')`",
-                cfg.display()
-            ));
-        }
-        let raw = fs::read_to_string(&cfg)
-            .map_err(|e| format!("failed to read config {}: {e}", cfg.display()))?;
-        SimulationSpec::parse_and_validate(&raw)?
+        load_spec_from_config_file(&cfg)?
     } else {
         default_simulation_spec(
             n,
@@ -265,98 +224,17 @@ fn run_generate(args: &[String]) -> Result<(), String> {
         )?
     };
 
-    if let Some(ref adir) = athena_dir {
-        spec.vocab.tier = "athena".to_string();
-        spec.vocab.path = Some(adir.to_string_lossy().into_owned());
-        spec.vocab.content_sha256 = Some(athena_dir_content_sha256(adir)?);
-    } else if spec.vocab.tier == "athena" {
-        let adir = PathBuf::from(
-            spec.vocab
-                .path
-                .as_deref()
-                .ok_or_else(|| "vocab.tier='athena' requires vocab.path".to_string())?,
-        );
-        let computed = athena_dir_content_sha256(&adir)?;
-        if let Some(ref expected) = spec.vocab.content_sha256 {
-            if expected != &computed {
-                return Err(format!(
-                    "vocab.content_sha256 mismatch for {}: config specifies '{expected}', computed '{computed}'",
-                    adir.display()
-                ));
-            }
-        } else {
-            spec.vocab.content_sha256 = Some(computed);
-        }
-        athena_dir = Some(adir);
-    } else {
-        let computed = core_vocab_content_sha256();
-        if let Some(ref expected) = spec.vocab.content_sha256 {
-            if expected != &computed {
-                if is_legacy_core_vocab_sha256(expected) {
-                    spec.vocab.content_sha256 = Some(computed);
-                } else {
-                    return Err(format!(
-                        "vocab.content_sha256 mismatch for Tier-0 core vocab: config specifies '{expected}', computed '{computed}'"
-                    ));
-                }
-            }
-        } else {
-            spec.vocab.content_sha256 = Some(computed);
-        }
-    }
-    spec.validate()?;
-
-    let (spec_json, digest) = spec_canonical_json_and_sha256(&spec)?;
-    let vocab_ref = athena_dir.as_deref();
-    let v_idx = VocabIndex::load_optional(vocab_ref)?;
-    let eff_bg = v_idx.effective_cloud_size(spec.clinical.background_cloud_size, BG_COND_MAX_COUNT);
-    let nc_pool = v_idx.resolve_negative_control_pool(&spec);
-    let bio_digest = bio_spec_sha256(&spec, eff_bg, &nc_pool)?;
-
-    let stats = generate_to_parquet(
-        &spec,
-        &spec_json,
-        &digest,
+    let summary = finalize_and_generate(
+        spec,
         &out,
-        vocab_ref,
+        athena_dir,
         write_oracle,
+        allow_int64_keys,
         num_threads,
     )?;
-
-    let cdm_dir = out.join("cdm");
-    if let Some(vdir) = vocab_ref {
-        copy_or_link_athena_vocab(vdir, &cdm_dir, spec.is_cdm_v55())?;
-    } else {
-        write_embedded_core_vocab(&cdm_dir, spec.is_cdm_v55())?;
-    }
-
-    let total_rows = stats.persons
-        + stats.observation_periods
-        + stats.visits
-        + stats.visit_details
-        + stats.conditions
-        + stats.condition_eras
-        + stats.drugs
-        + stats.drug_eras
-        + stats.measurements
-        + stats.observations
-        + stats.procedures
-        + stats.deaths
-        + stats.payer_plan_periods;
-
-    println!(
-        "{}",
-        serde_json::json!({
-            "out_dir": out.to_string_lossy(),
-            "cdm_version": spec.cdm_version,
-            "dgp_version": spec.dgp_version,
-            "spec_sha256": digest,
-            "bio_spec_sha256": bio_digest,
-            "persons": stats.persons,
-            "total_clinical_rows": total_rows,
-            "oracle": write_oracle,
-        })
-    );
+    let json = serde_json::to_string(&summary)
+        .map_err(|e| format!("failed to serialize summary JSON: {e}"))?;
+    println!("{json}");
     Ok(())
 }
 
@@ -656,7 +534,7 @@ fn run_oracle(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("failed to build output batch: {e}"))?;
             let f = File::create(&out)
                 .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
-            let mut writer = ArrowWriter::try_new(f, schema, None)
+            let mut writer = ArrowWriter::try_new(f, schema, Some(writer_props()))
                 .map_err(|e| format!("failed to init parquet writer: {e}"))?;
             writer
                 .write(&batch)
@@ -668,48 +546,12 @@ fn run_oracle(args: &[String]) -> Result<(), String> {
             let f = File::create(&out)
                 .map_err(|e| format!("failed to create {}: {e}", out.display()))?;
             let mut w = BufWriter::new(f);
-            writeln!(
-                w,
-                "person_id,cohort_start_date,true_risk,true_risk_se,true_survival,true_competing_death_risk,true_annual_hazard"
-            )
-            .map_err(|e| format!("write error: {e}"))?;
-            for k in 0..pids.len() {
-                writeln!(
-                    w,
-                    "{},{},{:.17},{:.17},{:.17},{:.17},{:.17}",
-                    pids[k],
-                    fmt_iso_day(idxs[k]),
-                    res.true_risk[k],
-                    res.true_risk_se[k],
-                    res.true_survival[k],
-                    res.true_competing_death_risk[k],
-                    res.true_annual_hazard[k],
-                )
-                .map_err(|e| format!("write error: {e}"))?;
-            }
+            write_oracle_csv(&mut w, &pids, &idxs, &res)?;
         }
     } else {
         let stdout = io::stdout();
         let mut w = BufWriter::new(stdout.lock());
-        writeln!(
-            w,
-            "person_id,cohort_start_date,true_risk,true_risk_se,true_survival,true_competing_death_risk,true_annual_hazard"
-        )
-        .map_err(|e| format!("write error: {e}"))?;
-        for k in 0..pids.len() {
-            writeln!(
-                w,
-                "{},{},{:.17},{:.17},{:.17},{:.17},{:.17}",
-                pids[k],
-                fmt_iso_day(idxs[k]),
-                res.true_risk[k],
-                res.true_risk_se[k],
-                res.true_survival[k],
-                res.true_competing_death_risk[k],
-                res.true_annual_hazard[k],
-            )
-            .map_err(|e| format!("write error: {e}"))?;
-        }
+        write_oracle_csv(&mut w, &pids, &idxs, &res)?;
     }
     Ok(())
 }
@@ -723,16 +565,7 @@ fn main() -> ExitCode {
 
     let res = match cmd {
         "info" => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "default_dgp_version": DEFAULT_DGP_VERSION,
-                    "core_vocab_sha256": core_vocab_content_sha256(),
-                    "presets": ["gp", "claims", "ehr", "linked"],
-                    "cdm_versions": ["5.4", "5.5"],
-                })
-            );
+            println!("{}", engine_info_json("cli"));
             Ok(())
         }
         "generate" => run_generate(&args[1..]),

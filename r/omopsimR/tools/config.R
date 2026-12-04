@@ -8,8 +8,8 @@ source("tools/msrv.R")
 env_debug <- Sys.getenv("DEBUG")
 env_not_cran <- Sys.getenv("NOT_CRAN")
 
-# check if the vendored zip file exists
-vendor_exists <- file.exists("src/rust/vendor.tar.xz")
+# check if vendored crates exist (compressed archive or unpacked directory)
+vendor_exists <- file.exists("src/rust/vendor.tar.xz") || dir.exists("src/vendor")
 
 is_not_cran <- env_not_cran != ""
 is_debug <- env_debug != ""
@@ -25,13 +25,15 @@ if (!is_not_cran) {
   message("Building for CRAN.")
 }
 
-# we set cran flags only if NOT_CRAN is empty and if
-# the vendored crates are present.
-.cran_flags <- ifelse(
-  !is_not_cran && vendor_exists,
-  "-j 2 --offline",
-  ""
-)
+# Always cap build jobs to 2 on CRAN; use --offline --locked when vendored crates are present.
+cran_flag_parts <- character(0)
+if (!is_not_cran) {
+  cran_flag_parts <- c(cran_flag_parts, "-j 2")
+}
+if (vendor_exists) {
+  cran_flag_parts <- c(cran_flag_parts, "--offline", "--locked")
+}
+.cran_flags <- paste(cran_flag_parts, collapse = " ")
 
 # when DEBUG env var is present we use `--debug` build
 .profile <- ifelse(is_debug, "", "--release")

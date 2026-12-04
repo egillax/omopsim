@@ -18,15 +18,17 @@
 
 use std::borrow::Cow;
 
-use crate::biology::{DAYS_PER_YEAR, EventSeverity, LatentCondition, LatentTreatment};
+use crate::biology::{
+    DAYS_PER_YEAR, DRUG_PREDNISONE, EventSeverity, LatentCondition, LatentTreatment,
+};
 use crate::calendar::days_to_ymd;
 use crate::hazards::DeathModifier;
 use crate::rng::Pcg64;
 use crate::spec::SccsScenarioSpec;
 
 /// Default SCCS exposure: short-course Prednisone 20 MG Oral Tablet (in Tier-0 & Athena).
-pub const DEFAULT_SCCS_EXPOSURE_DRUG: i32 = 1_551_170;
-pub const DEFAULT_SCCS_EXPOSURE_INGREDIENT: i32 = 1_551_099;
+pub const DEFAULT_SCCS_EXPOSURE_DRUG: i32 = DRUG_PREDNISONE.0;
+pub const DEFAULT_SCCS_EXPOSURE_INGREDIENT: i32 = DRUG_PREDNISONE.1;
 /// Default SCCS acute rare outcome: Acute Hepatic Failure (SNOMED standard concept in Tier-0 & Athena,
 /// disjoint from all cardiometabolic/AFib/OA pathways and all 25 core negative controls).
 pub const DEFAULT_SCCS_OUTCOME_CONCEPT: i32 = 4_245_975;
