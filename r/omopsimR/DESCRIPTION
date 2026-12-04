@@ -7,12 +7,12 @@ Author: Egill Fridgeirsson [aut, cre]
 Maintainer: Egill Fridgeirsson <egillax@gmail.com>
 URL: https://egillax.github.io/omopsim/, https://github.com/egillax/omopsim
 BugReports: https://github.com/egillax/omopsim/issues
-Description: Thin zero-Python R interface to the standalone native Rust `omopsim-cli`
-    engine for generating 100% DQD-compliant synthetic OMOP CDM v5.4/v5.5 databases in
-    DuckDB, SQLite, and Parquet with an isolated biological/counterfactual oracle schema.
-    Supports both OHDSI HADES (`DatabaseConnector`, `CohortGenerator`, `PatientLevelPrediction`,
-    `CohortMethod`, `SelfControlledCaseSeries`, `Strategus`) and DARWIN EU (`CDMConnector`,
-    `omopgenerics`, `IncidencePrevalence`, `DrugUtilisation`).
+Description: Zero-Python R interface powered directly by the embedded native Rust `omopsim`
+    engine (via `extendr`) for generating 100% DQD-compliant synthetic OMOP CDM v5.4/v5.5
+    databases in DuckDB, SQLite, and Parquet with an isolated biological/counterfactual oracle
+    schema. Supports both OHDSI HADES (`DatabaseConnector`, `CohortGenerator`,
+    `PatientLevelPrediction`, `CohortMethod`, `SelfControlledCaseSeries`, `Strategus`) and
+    DARWIN EU (`CDMConnector`, `omopgenerics`, `IncidencePrevalence`, `DrugUtilisation`).
 License: Apache License (>= 2)
 Encoding: UTF-8
 Imports:
@@ -39,3 +39,7 @@ Suggests:
     testthat (>= 3.0.0)
 Config/testthat/edition: 3
 Config/roxygen2/version: 8.0.0
+Config/rextendr/version: 0.5.0
+SystemRequirements: Cargo (Rust's package manager), rustc >= 1.85.0, xz
+Depends: 
+    R (>= 4.2)

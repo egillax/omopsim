@@ -561,7 +561,7 @@ omopsimNetwork <- function(
   base_seed_dec <- .format_uint64(seed, "seed", max_str = "18446744073709551615", allow_zero = TRUE)
   dgp_ver_dec <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
   bg_cloud_dec <- .format_uint64(backgroundCloud, "backgroundCloud", allow_zero = TRUE)
-  bin <- omopsimCliPath(cliPath)
+  bin <- if (!is.null(cliPath)) omopsimCliPath(cliPath) else NULL
 
   # Order-independent offsets matching Python `NetworkSimulation.build_simulations()`.
   site_offsets <- character(length(sites))

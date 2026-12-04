@@ -588,12 +588,16 @@ omopsimGenerate <- function(
   if (!is.null(dbPath)) {
     dbPath <- .validate_path_scalar(dbPath, "dbPath")
   }
-  bin <- omopsimCliPath(cliPath)
+  use_cli <- !is.null(cliPath)
+  bin <- if (use_cli) omopsimCliPath(cliPath) else NULL
 
   cli_args_extra <- character(0)
+  athena_norm <- NULL
+  threads_int <- NULL
   if (!is.null(configPath)) {
     configPath <- .validate_path_scalar(configPath, "configPath")
-    cli_args_extra <- c("--config", normalizePath(configPath, mustWork = TRUE))
+    config_norm <- normalizePath(configPath, mustWork = TRUE)
+    cli_args_extra <- c("--config", config_norm)
   } else {
     n_str <- .format_uint64(n, "n", allow_zero = FALSE)
     dgp_str <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
@@ -622,7 +626,8 @@ omopsimGenerate <- function(
   }
   if (!is.null(athenaDir)) {
     athenaDir <- .validate_path_scalar(athenaDir, "athenaDir")
-    cli_args_extra <- c(cli_args_extra, "--athena-dir", normalizePath(athenaDir, mustWork = TRUE))
+    athena_norm <- normalizePath(athenaDir, mustWork = TRUE)
+    cli_args_extra <- c(cli_args_extra, "--athena-dir", athena_norm)
   }
   if (!isTRUE(oracle)) {
     cli_args_extra <- c(cli_args_extra, "--no-oracle")
@@ -632,6 +637,7 @@ omopsimGenerate <- function(
   }
   if (!is.null(threads)) {
     threads_str <- .format_uint64(threads, "threads", max_str = "2147483647", allow_zero = FALSE)
+    threads_int <- as.integer(threads_str)
     cli_args_extra <- c(cli_args_extra, "--threads", threads_str)
   }
 
@@ -649,9 +655,41 @@ omopsimGenerate <- function(
   dir.create(outDir, recursive = TRUE, showWarnings = FALSE)
   pqDir <- file.path(outDir, "parquet")
 
-  args <- c("generate", "--out", pqDir, cli_args_extra)
-  cli_res <- .run_omopsim_cli(bin, args = args, action = "generate")
-  meta <- jsonlite::fromJSON(paste(cli_res$stdout, collapse = "\n"), simplifyVector = TRUE)
+  if (use_cli) {
+    args <- c("generate", "--out", pqDir, cli_args_extra)
+    cli_res <- .run_omopsim_cli(bin, args = args, action = "generate")
+    meta <- jsonlite::fromJSON(paste(cli_res$stdout, collapse = "\n"), simplifyVector = TRUE)
+  } else {
+    meta_json <- if (!is.null(configPath)) {
+      rust_generate_from_config(
+        config_path = config_norm,
+        out_dir = pqDir,
+        athena_dir = athena_norm,
+        write_oracle = isTRUE(oracle),
+        allow_int64_keys = isTRUE(allowInt64Keys),
+        threads = threads_int
+      )
+    } else {
+      rust_generate_from_preset(
+        out_dir = pqDir,
+        n_str = n_str,
+        site = site,
+        cdm_version = cdmVersion,
+        dgp_version_str = dgp_str,
+        seed_str = seed_str,
+        cal_start = cal_start,
+        cal_end = cal_end,
+        age_dist = age_dist,
+        person_id_offset_str = offset_str,
+        bg_cloud_str = bg_str,
+        athena_dir = athena_norm,
+        write_oracle = isTRUE(oracle),
+        allow_int64_keys = isTRUE(allowInt64Keys),
+        threads = threads_int
+      )
+    }
+    meta <- jsonlite::fromJSON(meta_json, simplifyVector = TRUE)
+  }
 
   resolvedDb <- NULL
   cdmSchema <- "main"

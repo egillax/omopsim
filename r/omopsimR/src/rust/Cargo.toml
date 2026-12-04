@@ -1,0 +1,24 @@
+[package]
+name = "omopsim_r"
+publish = false
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+name = "omopsim_r"
+
+[[bin]]
+name = "document"
+path = "document.rs"
+
+[dependencies]
+extendr-api = "0.9.0"
+omopsim-native = { path = "../../../../rust", default-features = false }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
