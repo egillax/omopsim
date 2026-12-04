@@ -70,13 +70,17 @@ with sim.generate("./out_ehr", oracle=True) as run:
     hr = run.oracle.true_hr("gi_bleed", "celecoxib", "non_selective_nsaid")
 ```
 
-### R (`omopsimR` — zero Python, zero Rust compiler required)
+### R (`omopsimR` — zero Python, embedded native Rust via `extendr`)
 
-`omopsimR` drives the precompiled `omopsim-cli` binary directly and connects to DARWIN EU (`CDMConnector`) and OHDSI HADES (`DatabaseConnector`, `PatientLevelPrediction`, `CohortMethod`).
+`omopsimR` compiles the native Rust engine directly into the R package via `extendr` (no Python, no `reticulate`, and no external CLI binary needed) and connects to DARWIN EU (`CDMConnector`) and OHDSI HADES (`DatabaseConnector`). Requires Rust >= 1.85 when installing from source.
 
 ```r
-remotes::install_github("egillax/omopsim", subdir = "r/omopsimR")
-omopsimR::omopsimInstallCli()
+# Install self-contained offline vendored source tarball from GitHub Releases:
+install.packages(
+  "https://github.com/egillax/omopsim/releases/latest/download/omopsimR_0.1.0.tar.gz",
+  repos = NULL,
+  type = "source"
+)
 
 library(omopsimR)
 
@@ -89,8 +93,9 @@ ds <- omopsimGenerate(
   format = "duckdb"
 )
 
-cdm <- omopsimCdm(ds)                     # DARWIN EU CDMConnector
-conn <- omopsimConnectionDetails(ds)      # OHDSI HADES DatabaseConnector
+cdm  <- omopsimCdm(ds)                     # DARWIN EU CDMConnector
+conn <- omopsimConnectionDetails(ds)       # OHDSI HADES DatabaseConnector
+hr   <- omopsimTrueHr(ds, "gi_bleed", "celecoxib", "non_selective_nsaid")
 
 net <- omopsimNetwork(
   outDir = "./out_net",
@@ -145,8 +150,9 @@ uv run lint-imports
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --lib
 uv run pytest
-R CMD INSTALL --install-tests --no-multiarch r/omopsimR
-OMOPSIM_CLI="$PWD/rust/target/release/omopsim-cli" Rscript -e 'testthat::test_package("omopsimR", stop_on_failure = TRUE)'
+NOT_CRAN=true R CMD INSTALL --install-tests --no-multiarch r/omopsimR
+Rscript -e 'testthat::test_package("omopsimR", stop_on_failure = TRUE)'
+python3 tools/stage_cran_tarball.py --out-dir /tmp/cran_out --max-mb 5.0
 ```
 
 Design specifications: [design/architecture.md](design/architecture.md) · [design/dgp_spec.md](design/dgp_spec.md) · [design/vocab_manifest.md](design/vocab_manifest.md) · [design/omop_v54_contract.md](design/omop_v54_contract.md).

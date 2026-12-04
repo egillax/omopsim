@@ -18,15 +18,15 @@ name = "omopsim-cli"
 path = "src/bin/omopsim_cli.rs"
 
 [features]
-default = []
+default = ["snappy"]
+snappy = ["parquet/snap"]
 extension-module = ["dep:pyo3", "dep:numpy", "pyo3/extension-module"]
 
 [dependencies]
 arrow-array = "55"
 arrow-schema = "55"
-bytes = "1"
 numpy = { version = "0.30", optional = true }
-parquet = { version = "55", default-features = false, features = ["arrow", "snap", "flate2", "lz4", "zstd"] }
+parquet = { version = "55", default-features = false, features = ["arrow", "zstd"] }
 pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
 rayon = "1.12"
 rustc-hash = "2.1"

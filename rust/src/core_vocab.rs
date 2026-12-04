@@ -6,43 +6,40 @@ use std::path::Path;
 
 use crate::sha256::Sha256;
 
+macro_rules! include_core_vocab {
+    ($file:literal) => {
+        include_bytes!(concat!(env!("OMOPSIM_CORE_VOCAB_DIR"), "/", $file))
+    };
+}
+
 /// All 9 OMOP CDM v5.4 vocabulary Parquet files embedded directly in the native engine.
 pub const V54_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
-    (
-        "concept.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept.parquet"),
-    ),
-    (
-        "vocabulary.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/vocabulary.parquet"),
-    ),
-    (
-        "domain.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/domain.parquet"),
-    ),
+    ("concept.parquet", include_core_vocab!("concept.parquet")),
+    ("vocabulary.parquet", include_core_vocab!("vocabulary.parquet")),
+    ("domain.parquet", include_core_vocab!("domain.parquet")),
     (
         "concept_class.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_class.parquet"),
+        include_core_vocab!("concept_class.parquet"),
     ),
     (
         "concept_relationship.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_relationship.parquet"),
+        include_core_vocab!("concept_relationship.parquet"),
     ),
     (
         "relationship.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/relationship.parquet"),
+        include_core_vocab!("relationship.parquet"),
     ),
     (
         "concept_synonym.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_synonym.parquet"),
+        include_core_vocab!("concept_synonym.parquet"),
     ),
     (
         "concept_ancestor.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_ancestor.parquet"),
+        include_core_vocab!("concept_ancestor.parquet"),
     ),
     (
         "drug_strength.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/drug_strength.parquet"),
+        include_core_vocab!("drug_strength.parquet"),
     ),
 ];
 
@@ -50,15 +47,15 @@ pub const V54_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
 pub const V55_EXTRA_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
     (
         "pack_content.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/pack_content.parquet"),
+        include_core_vocab!("pack_content.parquet"),
     ),
     (
         "concept_metadata.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_metadata.parquet"),
+        include_core_vocab!("concept_metadata.parquet"),
     ),
     (
         "concept_relationship_metadata.parquet",
-        include_bytes!("../../src/omopsim/vocab/_core/concept_relationship_metadata.parquet"),
+        include_core_vocab!("concept_relationship_metadata.parquet"),
     ),
 ];
 
@@ -119,6 +116,59 @@ pub fn write_embedded_core_vocab(cdm_dir: &Path, is_v55: bool) -> Result<(), Str
             let p = cdm_dir.join(name);
             if p.symlink_metadata().is_ok() {
                 fs::remove_file(&p)
+                    .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hard-link (falling back to copy) compiled Tier-1 Athena vocabulary Parquets into `cdm_dir`.
+pub fn copy_or_link_athena_vocab(
+    vocab_dir: &Path,
+    cdm_dir: &Path,
+    is_v55: bool,
+) -> Result<(), String> {
+    fs::create_dir_all(cdm_dir)
+        .map_err(|e| format!("failed to create {}: {e}", cdm_dir.display()))?;
+    let mut names: Vec<&str> = V54_CORE_VOCAB_FILES.iter().map(|(n, _)| *n).collect();
+    if is_v55 {
+        names.extend(V55_EXTRA_CORE_VOCAB_FILES.iter().map(|(n, _)| *n));
+    }
+    for name in names {
+        let src = vocab_dir.join(name);
+        if !src.is_file() {
+            if is_v55 && V55_EXTRA_CORE_VOCAB_FILES.iter().any(|(n, _)| *n == name) {
+                if let Some((_, bytes)) =
+                    V55_EXTRA_CORE_VOCAB_FILES.iter().find(|(n, _)| *n == name)
+                {
+                    let dst = cdm_dir.join(name);
+                    if dst.symlink_metadata().is_ok() {
+                        fs::remove_file(&dst)
+                            .map_err(|e| format!("failed to replace fallback {name}: {e}"))?;
+                    }
+                    fs::write(&dst, bytes)
+                        .map_err(|e| format!("failed to write fallback {name}: {e}"))?;
+                    continue;
+                }
+            }
+            return Err(format!("missing Athena vocabulary file: {}", src.display()));
+        }
+        let dst = cdm_dir.join(name);
+        if dst.symlink_metadata().is_ok() {
+            fs::remove_file(&dst)
+                .map_err(|e| format!("failed to replace {}: {e}", dst.display()))?;
+        }
+        if fs::hard_link(&src, &dst).is_err() {
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+        }
+    }
+    if !is_v55 {
+        for (name, _) in V55_EXTRA_CORE_VOCAB_FILES {
+            let stale = cdm_dir.join(name);
+            if stale.symlink_metadata().is_ok() {
+                fs::remove_file(&stale)
                     .map_err(|e| format!("failed to remove stale v5.5 vocab {name}: {e}"))?;
             }
         }

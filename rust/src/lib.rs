@@ -8,6 +8,7 @@ pub mod lens;
 pub mod oracle;
 pub mod oracle_prep;
 pub mod ou_labs;
+pub mod pipeline;
 pub mod presets;
 pub mod rng;
 pub mod sccs;

@@ -53,15 +53,17 @@ no_rustc_msg <- c(
   "-------------------------------------------------------------------"
 )
 
-# Add {user}/.cargo/bin to path before checking
-new_path <- paste0(
-  Sys.getenv("PATH"),
-  ":",
-  paste0(Sys.getenv("HOME"), "/.cargo/bin")
-)
-
-# set the path with the new path
-Sys.setenv("PATH" = new_path)
+# Add {user}/.cargo/bin to PATH before checking (portable across Unix & Windows)
+user_home <- if (.Platform[["OS.type"]] == "windows") {
+  hp <- Sys.getenv("USERPROFILE", unset = "")
+  if (nzchar(hp)) hp else Sys.getenv("HOME", unset = "")
+} else {
+  Sys.getenv("HOME", unset = "")
+}
+if (nzchar(user_home)) {
+  cargo_bin <- file.path(user_home, ".cargo", "bin")
+  Sys.setenv(PATH = paste(Sys.getenv("PATH"), cargo_bin, sep = .Platform[["path.sep"]]))
+}
 
 # check for rustc installation
 rustc_version <- tryCatch(

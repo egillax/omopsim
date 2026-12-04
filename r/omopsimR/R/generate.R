@@ -198,6 +198,12 @@
 #' @param resultsSchema Target DuckDB schema name for OHDSI results/cohort tables (default `"results"`).
 #' @param oracleSchema Target DuckDB schema name for isolated oracle tables (default `"oracle"`).
 #' @return Normalized path to `dbPath`.
+#' @examples
+#' out <- tempfile("omopsim_ddb_")
+#' ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+#' ddb <- omopsimLoadParquetToDuckdb(ds$parquet_dir, file.path(out, "cdm.duckdb"))
+#' file.exists(ddb)
+#' unlink(out, recursive = TRUE)
 #' @export
 omopsimLoadParquetToDuckdb <- function(
     parquetDir,
@@ -269,7 +275,7 @@ omopsimLoadParquetToDuckdb <- function(
     }
   }, add = TRUE)
 
-  con <- DBI::dbConnect(duckdb::duckdb(), dbdir = stagePath)
+  con <- .duckdb_connect(dbdir = stagePath)
   closed <- FALSE
 
   kind <- if (isTRUE(materialize)) "TABLE" else "VIEW"
@@ -354,6 +360,16 @@ omopsimLoadParquetToDuckdb <- function(
 #' @param overwrite If `TRUE`, replace an existing file at `dbPath`.
 #' @param chunkSize Positive integer batch size for bounded-memory streaming (default `50000L`).
 #' @return Normalized path to `dbPath`.
+#' @examples
+#' \donttest{
+#' if (requireNamespace("RSQLite", quietly = TRUE)) {
+#'   out <- tempfile("omopsim_sq_")
+#'   ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+#'   sq <- omopsimLoadParquetToSqlite(ds$parquet_dir, file.path(out, "cdm.sqlite"))
+#'   file.exists(sq)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 omopsimLoadParquetToSqlite <- function(
     parquetDir,
@@ -412,7 +428,7 @@ omopsimLoadParquetToSqlite <- function(
 
   has_bit64 <- requireNamespace("bit64", quietly = TRUE)
   bigint_mode <- if (has_bit64) "integer64" else "numeric"
-  dcon <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = bigint_mode)
+  dcon <- .duckdb_connect(dbdir = ":memory:", bigint = bigint_mode)
   d_closed <- FALSE
   scon <- DBI::dbConnect(RSQLite::SQLite(), dbname = stagePath)
   s_closed <- FALSE
@@ -527,16 +543,17 @@ omopsimLoadParquetToSqlite <- function(
   normalizePath(dbPath, mustWork = TRUE)
 }
 
-#' Generate a synthetic OMOP CDM v5.4/v5.5 database with zero Python dependencies
+#' Generate a synthetic OMOP CDM v5.4/v5.5 database in-process
 #'
-#' Invokes the standalone Rust `omopsim-cli` binary and optionally materializes
-#' the Parquet output into a HADES- and DARWIN-EU-ready DuckDB or SQLite file.
+#' Calls the embedded native Rust engine directly via `extendr` and optionally
+#' materializes the Parquet output into a HADES- and `CDMConnector`-ready
+#' DuckDB or SQLite file.
 #'
 #' @param outDir Directory for generated Parquet tables (defaults to a temp directory).
 #' @param n Number of patients to simulate (ignored when `configPath` is supplied).
 #' @param site Built-in site preset: `"gp"`, `"claims"`, `"ehr"`, or `"linked"`.
 #' @param cdmVersion Target OMOP CDM version: `"5.4"` or `"5.5"`.
-#' @param dgpVersion DGP reproducibility version (`1`, `2`, or `3`).
+#' @param dgpVersion Data generating process reproducibility version (`1`, `2`, or `3`).
 #' @param seed Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 #'   or non-negative base-10 digit string up to `2^64 - 1`).
 #' @param calendarStart Study start date (`YYYY-MM-DD`).
@@ -544,19 +561,25 @@ omopsimLoadParquetToSqlite <- function(
 #' @param ageDist Age pyramid preset (`"general_adult"`, `"us_adult"`, `"us_commercial"`, `"eu_gp"`, `"elderly_medicare"`, `"all_ages"`).
 #' @param personIdOffset Non-negative writer-only additive offset on emitted `person_id`s
 #'   (numeric up to `2^53 - 1`, `bit64::integer64`, or base-10 digit string up to `2^63 - 1`).
-#' @param allowInt64Keys Logical flag; when `TRUE`, passes `--allow-int64-keys` to
-#'   `omopsim-cli generate` so emitted `person_id` and event primary keys may exceed
-#'   signed 32-bit `INT32_MAX` (`2147483647`). Default `FALSE`.
+#' @param allowInt64Keys Logical flag; when `TRUE`, allows emitted `person_id` and
+#'   event primary keys to exceed signed 32-bit `INT32_MAX` (`2147483647`). Cannot be
+#'   combined with `configPath` (set `allow_int64_keys` inside the JSON spec instead).
 #' @param backgroundCloud Zipf background concept cloud size.
-#' @param athenaDir Optional compiled Tier-1 Athena Parquet directory.
+#' @param athenaDir Optional compiled Tier-1 Athena Parquet directory (cannot be combined
+#'   with `configPath`; set `vocab.tier` and `vocab.path` inside the JSON spec instead).
 #' @param oracle Whether to generate the isolated `oracle/` sidecar.
-#' @param threads Optional Rayon worker thread count.
+#' @param threads Optional Rayon worker thread count (automatically capped at 2 under
+#'   `R CMD check` core limits).
 #' @param configPath Optional path to a shareable `study.json` config file.
 #' @param format Output format: `"duckdb"` (default), `"parquet"`, or `"sqlite"`.
 #' @param dbPath Optional destination path for `.duckdb` or `.sqlite` file.
-#' @param initAchillesTables Pre-create lowercase `achilles_*` tables for Achilles/CodelistGenerator.
-#' @param cliPath Optional explicit path to `omopsim-cli`.
+#' @param initAchillesTables Pre-create lowercase `achilles_*` tables for OHDSI results schemas.
 #' @return An S3 `omopsim_dataset` object.
+#' @examples
+#' out <- tempfile("omopsim_gen_")
+#' ds <- omopsimGenerate(outDir = out, n = 50L, site = "gp", seed = 42L, threads = 1L)
+#' print(ds)
+#' unlink(out, recursive = TRUE)
 #' @export
 omopsimGenerate <- function(
     outDir = NULL,
@@ -577,8 +600,7 @@ omopsimGenerate <- function(
     configPath = NULL,
     format = c("duckdb", "parquet", "sqlite"),
     dbPath = NULL,
-    initAchillesTables = TRUE,
-    cliPath = NULL) {
+    initAchillesTables = TRUE) {
   site <- match.arg(site)
   cdmVersion <- match.arg(cdmVersion)
   format <- match.arg(format)
@@ -588,16 +610,18 @@ omopsimGenerate <- function(
   if (!is.null(dbPath)) {
     dbPath <- .validate_path_scalar(dbPath, "dbPath")
   }
-  use_cli <- !is.null(cliPath)
-  bin <- if (use_cli) omopsimCliPath(cliPath) else NULL
 
-  cli_args_extra <- character(0)
   athena_norm <- NULL
   threads_int <- NULL
   if (!is.null(configPath)) {
     configPath <- .validate_path_scalar(configPath, "configPath")
     config_norm <- normalizePath(configPath, mustWork = TRUE)
-    cli_args_extra <- c("--config", config_norm)
+    if (!is.null(athenaDir)) {
+      stop("Cannot combine `configPath` with `athenaDir`; configure `vocab` inside the JSON spec.", call. = FALSE)
+    }
+    if (isTRUE(allowInt64Keys)) {
+      stop("Cannot combine `configPath` with `allowInt64Keys = TRUE`; set `allow_int64_keys` inside the JSON spec.", call. = FALSE)
+    }
   } else {
     n_str <- .format_uint64(n, "n", allow_zero = FALSE)
     dgp_str <- .format_uint64(dgpVersion, "dgpVersion", max_str = "4294967295", allow_zero = FALSE)
@@ -610,35 +634,14 @@ omopsimGenerate <- function(
       stop("`calendarStart` must precede `calendarEnd`.", call. = FALSE)
     }
     age_dist <- .validate_non_empty_scalar_chr(ageDist, "ageDist")
-
-    cli_args_extra <- c(
-      "--n", n_str,
-      "--site", site,
-      "--cdm-version", cdmVersion,
-      "--dgp-version", dgp_str,
-      "--seed", seed_str,
-      "--calendar-start", cal_start,
-      "--calendar-end", cal_end,
-      "--age-dist", age_dist,
-      "--person-id-offset", offset_str,
-      "--background-cloud", bg_str
-    )
-  }
-  if (!is.null(athenaDir)) {
-    athenaDir <- .validate_path_scalar(athenaDir, "athenaDir")
-    athena_norm <- normalizePath(athenaDir, mustWork = TRUE)
-    cli_args_extra <- c(cli_args_extra, "--athena-dir", athena_norm)
-  }
-  if (!isTRUE(oracle)) {
-    cli_args_extra <- c(cli_args_extra, "--no-oracle")
-  }
-  if (isTRUE(allowInt64Keys)) {
-    cli_args_extra <- c(cli_args_extra, "--allow-int64-keys")
+    if (!is.null(athenaDir)) {
+      athenaDir <- .validate_path_scalar(athenaDir, "athenaDir")
+      athena_norm <- normalizePath(athenaDir, mustWork = TRUE)
+    }
   }
   if (!is.null(threads)) {
     threads_str <- .format_uint64(threads, "threads", max_str = "2147483647", allow_zero = FALSE)
     threads_int <- as.integer(threads_str)
-    cli_args_extra <- c(cli_args_extra, "--threads", threads_str)
   }
 
   auto_out_dir <- is.null(outDir)
@@ -655,41 +658,33 @@ omopsimGenerate <- function(
   dir.create(outDir, recursive = TRUE, showWarnings = FALSE)
   pqDir <- file.path(outDir, "parquet")
 
-  if (use_cli) {
-    args <- c("generate", "--out", pqDir, cli_args_extra)
-    cli_res <- .run_omopsim_cli(bin, args = args, action = "generate")
-    meta <- jsonlite::fromJSON(paste(cli_res$stdout, collapse = "\n"), simplifyVector = TRUE)
+  meta_json <- if (!is.null(configPath)) {
+    rust_generate_from_config(
+      config_path = config_norm,
+      out_dir = pqDir,
+      write_oracle = isTRUE(oracle),
+      threads = threads_int
+    )
   } else {
-    meta_json <- if (!is.null(configPath)) {
-      rust_generate_from_config(
-        config_path = config_norm,
-        out_dir = pqDir,
-        athena_dir = athena_norm,
-        write_oracle = isTRUE(oracle),
-        allow_int64_keys = isTRUE(allowInt64Keys),
-        threads = threads_int
-      )
-    } else {
-      rust_generate_from_preset(
-        out_dir = pqDir,
-        n_str = n_str,
-        site = site,
-        cdm_version = cdmVersion,
-        dgp_version_str = dgp_str,
-        seed_str = seed_str,
-        cal_start = cal_start,
-        cal_end = cal_end,
-        age_dist = age_dist,
-        person_id_offset_str = offset_str,
-        bg_cloud_str = bg_str,
-        athena_dir = athena_norm,
-        write_oracle = isTRUE(oracle),
-        allow_int64_keys = isTRUE(allowInt64Keys),
-        threads = threads_int
-      )
-    }
-    meta <- jsonlite::fromJSON(meta_json, simplifyVector = TRUE)
+    rust_generate_from_preset(
+      out_dir = pqDir,
+      n_str = n_str,
+      site = site,
+      cdm_version = cdmVersion,
+      dgp_version_str = dgp_str,
+      seed_str = seed_str,
+      cal_start = cal_start,
+      cal_end = cal_end,
+      age_dist = age_dist,
+      person_id_offset_str = offset_str,
+      bg_cloud_str = bg_str,
+      athena_dir = athena_norm,
+      write_oracle = isTRUE(oracle),
+      allow_int64_keys = isTRUE(allowInt64Keys),
+      threads = threads_int
+    )
   }
+  meta <- jsonlite::fromJSON(meta_json, simplifyVector = TRUE)
 
   resolvedDb <- NULL
   cdmSchema <- "main"
@@ -746,9 +741,14 @@ omopsimGenerate <- function(
 
 #' Print an `omopsim_dataset` summary
 #'
-#' @param x An `omopsim_dataset` object returned by `omopsimGenerate()`.
+#' @param x An `omopsim_dataset` object returned by [omopsimGenerate()].
 #' @param ... Additional arguments (ignored).
 #' @return Invisibly returns `x`.
+#' @examples
+#' out <- tempfile("omopsim_pr_")
+#' ds <- omopsimGenerate(outDir = out, n = 25L, format = "parquet", threads = 1L)
+#' print(ds)
+#' unlink(out, recursive = TRUE)
 #' @export
 print.omopsim_dataset <- function(x, ...) {
   cat(sprintf(

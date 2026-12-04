@@ -1,45 +1,38 @@
 Package: omopsimR
-Title: Fast Deterministic Synthetic OMOP CDM v5.4/v5.5 Generator for OHDSI HADES and DARWIN EU
+Title: Synthetic OMOP Common Data Model Database Generator
 Version: 0.1.0
 Authors@R:
-    person("Egill", "Fridgeirsson", role = c("aut", "cre"), email = "egillax@gmail.com")
-Author: Egill Fridgeirsson [aut, cre]
-Maintainer: Egill Fridgeirsson <egillax@gmail.com>
+    person("Egill", "Fridgeirsson", role = c("aut", "cre", "cph"), email = "egillax@gmail.com")
 URL: https://egillax.github.io/omopsim/, https://github.com/egillax/omopsim
 BugReports: https://github.com/egillax/omopsim/issues
-Description: Zero-Python R interface powered directly by the embedded native Rust `omopsim`
-    engine (via `extendr`) for generating 100% DQD-compliant synthetic OMOP CDM v5.4/v5.5
-    databases in DuckDB, SQLite, and Parquet with an isolated biological/counterfactual oracle
-    schema. Supports both OHDSI HADES (`DatabaseConnector`, `CohortGenerator`,
-    `PatientLevelPrediction`, `CohortMethod`, `SelfControlledCaseSeries`, `Strategus`) and
-    DARWIN EU (`CDMConnector`, `omopgenerics`, `IncidencePrevalence`, `DrugUtilisation`).
+Description: Zero-Python R interface powered by an embedded native 'Rust'
+    engine for generating deterministic synthetic Observational Medical
+    Outcomes Partnership (OMOP) Common Data Model (CDM) databases in 'DuckDB',
+    'SQLite', and 'Parquet' with an isolated biological and counterfactual
+    oracle schema. Produces databases compatible with Observational Health Data
+    Sciences and Informatics (OHDSI) 'DatabaseConnector' and 'CDMConnector'
+    workflows, along with exact forward-conditioned risk and marginal causal
+    effect evaluation.
 License: Apache License (>= 2)
 Encoding: UTF-8
+Depends:
+    R (>= 4.2)
 Imports:
     DBI,
     duckdb,
     jsonlite,
-    tools,
-    utils
+    tools
 Suggests:
-    Achilles,
     CDMConnector,
-    CohortGenerator,
-    CohortMethod,
-    DataQualityDashboard,
     DatabaseConnector,
     IncidencePrevalence,
-    PatientLevelPrediction,
     RSQLite,
-    SelfControlledCaseSeries,
-    Strategus,
     bit64,
     dplyr,
     omopgenerics,
     testthat (>= 3.0.0)
-Config/testthat/edition: 3
-Config/roxygen2/version: 8.0.0
-Config/rextendr/version: 0.5.0
 SystemRequirements: Cargo (Rust's package manager), rustc >= 1.85.0, xz
-Depends: 
-    R (>= 4.2)
+Config/testthat/edition: 3
+Config/rextendr/version: 0.5.0
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 8.0.0

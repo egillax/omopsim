@@ -4112,7 +4112,11 @@ pub fn true_structural_hr(
         | (OracleOutcome::Sepsis, _, _)
         | (OracleOutcome::Nausea, _, _)
         | (OracleOutcome::CustomTco(_), _, _) => 0.0,
-        _ => unreachable!(),
+        _ => {
+            return Err(format!(
+                "unsupported treatment contrast ({treat_1} vs {treat_0}) for outcome '{outcome_name}'"
+            ));
+        }
     };
     Ok(log_hr.exp())
 }

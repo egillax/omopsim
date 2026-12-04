@@ -344,7 +344,7 @@ fn sample_baseline_age(rng: &mut Pcg64, age_dist: &str, shift_years: f64) -> f64
                 63.0 + 30.0 * (1.0 - (1.0 - t).powf(0.55))
             }
         }
-        // US commercial insured working-age pyramid: strictly 18..=64
+        // US commercial insured working-age pyramid: strictly 18..=64 (commercial claims-like)
         "us_commercial" => {
             if u < 0.25 {
                 18.0 + 12.0 * (u / 0.25)

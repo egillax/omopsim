@@ -64,7 +64,7 @@ Layer 0 (Core / Native):     omopsim._spec, omopsim._errors, omopsim._rust
 
 ### Zero-Python R Interface (`r/omopsimR/`)
 
-`omopsimR` invokes the standalone native Rust `omopsim-cli` binary (compiled from the exact same crate with `Vocab.core()` embedded and auto-installed via `omopsimInstallCli()` from SHA-256-verified GitHub Releases). It loads Parquet directly into DuckDB or SQLite via native `DBI`/`duckdb`/`RSQLite`, exposing `omopsimCdm()` for DARWIN EU `CDMConnector`, `omopsimConnectionDetails()` for OHDSI HADES `DatabaseConnector`, `omopsimNetwork()` for federated multi-site studies, and `omopsimEvaluateOracleRisk()` for exact Rust Oracle parity without requiring Python or a Rust compiler.
+`omopsimR` embeds the `omopsim-native` Rust crate directly in-process via `extendr` (with `Vocab.core()` bundled and zero subprocess or temporary CSV marshaling). It loads Parquet directly into DuckDB or SQLite via native `DBI`/`duckdb`/`RSQLite`, exposing `omopsimCdm()` for DARWIN EU `CDMConnector`, `omopsimConnectionDetails()` for OHDSI HADES `DatabaseConnector`, `omopsimNetwork()` for federated multi-site studies, and `omopsimEvaluateOracleRisk()` / `omopsimTrueHr()` / `omopsimMarginalEffect()` for exact Rust Oracle parity without Python. Standalone CRAN/release tarballs are staged by `tools/stage_cran_tarball.py`.
 
 ### Python / Rust Seam
 
@@ -79,11 +79,20 @@ Layer 0 (Core / Native):     omopsim._spec, omopsim._errors, omopsim._rust
 | Module | Responsibility |
 |---|---|
 | `lib.rs` | PyO3 `_native` module registration & thin Python bindings |
+| `pipeline.rs` | Shared config loading, vocab provenance, thread-scoping, and generation/info orchestration for `omopsim-cli` and `omopsimR` |
+| `presets.rs` | Canonical `SiteProfile` presets, `SimulationSpec` builders, and SHA-256 canonicalization |
+| `core_vocab.rs` | Embedded Tier-0 OMOP vocabulary Parquets (via `build.rs`) and Tier-1 Athena copy/digest helpers |
+| `vocab_index.rs` | Compact in-memory Tier-0/Tier-1 leaf-scattering and negative-control index |
+| `calendar.rs` | Pure-integer ISO date/epoch calendar arithmetic |
+| `sha256.rs` | Zero-dependency FIPS 180-4 SHA-256 implementation |
+| `ou_labs.rs` | Strictly forward-adapted continuous-time Ornstein-Uhlenbeck biomarker chains |
+| `sccs.rs` | Forward-causal self-controlled case series (SCCS) bivariate point process |
+| `oracle_prep.rs` | Direct Parquet-to-cohort oracle feature reconstruction |
 | `rng.rs` | `SplitMix64` key derivation + NumPy-compatible `PCG64` (`bio` & `site` streams) + standard Normal / Exponential / Gamma / Zipf / Poisson samplers |
-| `spec.rs` | `serde` structs for `SimulationSpec`, parameter validation, and compact in-memory `VocabIndex` |
+| `spec.rs` | `serde` structs for `SimulationSpec` and strict parameter validation |
 | `biology.rs` | Layer 1: demographics, 5-factor Gaussian copula + $U^{\text{unobs}}$, piecewise-Weibull/Gompertz + Ogata thinning competing risks, Hawkes cascades, OU biomarkers, treatment & PDC, negative controls |
 | `hazards.rs` | Single-source-of-truth piecewise-constant / Gompertz / seasonal-Hawkes hazard & competing-risk kernels shared by `biology.rs` and `oracle.rs` |
-| `oracle.rs` | Rao-Blackwellized forward-conditioned competing-risk CIF $p^*$ (+ `true_risk_se`), survival $S^*$, structural `true_hr`, and counterfactuals |
+| `oracle.rs` | Rao-Blackwellized forward-conditioned competing-risk CIF $p^*$ (+ `true_risk_se`), survival $S^*$, structural `true_hr`, conditional HR, counterfactuals, and marginal causal effects |
 | `lens.rs` | Layer 2: `SiteProfile` observation projection (`claims`, `gp`, `ehr`, `linked`), visit generation, causal MNAR lab ordering, inline per-patient `condition_era` & `drug_era` (30-day persistence) |
 | `writer.rs` | Chunked Rayon pool → SoA Arrow/Parquet buffers → sequential ID prefix sums → Zstd Parquet files (CDM v5.4 & v5.5) |
 

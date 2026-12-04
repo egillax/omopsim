@@ -2,7 +2,7 @@
 % Please edit documentation in R/oracle.R
 \name{omopsimEvaluateOracleRisk}
 \alias{omopsimEvaluateOracleRisk}
-\title{Evaluate exact forward-conditioned analytical oracle risk with zero Python dependencies}
+\title{Evaluate exact forward-conditioned analytical oracle risk in-process}
 \usage{
 omopsimEvaluateOracleRisk(
   x,
@@ -11,48 +11,60 @@ omopsimEvaluateOracleRisk(
   horizonDays = 365,
   intervention = "observed",
   peerIntervention = NULL,
-  cliPath = NULL
+  threads = NULL
 )
 }
 \arguments{
-\item{x}{An `omopsim_dataset` returned by `omopsimGenerate()`, or a character
-path to an `oracle/` directory or dataset root containing `oracle/`.}
+\item{x}{An \code{omopsim_dataset} returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}, or a character
+path to an \verb{oracle/} directory or dataset root containing \verb{oracle/}.}
 
-\item{cohort}{A `data.frame` containing `person_id` (or `subject_id`) and
-`cohort_start_date` (or `index_date`) as `Date`, `POSIXt`, or ISO `YYYY-MM-DD` strings.}
+\item{cohort}{A \code{data.frame} containing \code{person_id} (or \code{subject_id}) and
+\code{cohort_start_date} (or \code{index_date}) as \code{Date}, \code{POSIXt}, or ISO \code{YYYY-MM-DD} strings.}
 
-\item{outcome}{Target outcome name or standard OMOP `concept_id`
-(e.g., `"gi_bleed"`, `"stroke"`, `"ami"`, `"death"`, `"negative_control:0"`,
-or `"custom_tco:<name>"`).}
+\item{outcome}{Target outcome name or standard OMOP \code{concept_id}
+(e.g., \code{"gi_bleed"}, \code{"stroke"}, \code{"ami"}, \code{"chf"}, \code{"ckd"}, \code{"dementia"},
+\code{"sepsis"}, \code{"nausea"}, \code{"death"}, \code{"negative_control:0"},
+or \code{"custom_tco:<name>"}).}
 
-\item{horizonDays}{Positive numeric forward prediction horizon in days (default `365`).}
+\item{horizonDays}{Positive numeric forward prediction horizon in days (default \code{365}).}
 
-\item{intervention}{`"observed"` (default) or a sustained counterfactual
-intervention (e.g., `"celecoxib"`, `"non_selective_nsaid"`, `"no_nsaid"`,
-`"doac"`, `"warfarin"`, `"no_anticoag"`, `"omeprazole"`, `"no_ppi"`,
-`"custom_target"`, `"custom_comparator"`, or `"none"`).}
+\item{intervention}{\code{"observed"} (default) or a sustained counterfactual
+intervention (e.g., \code{"celecoxib"}, \code{"non_selective_nsaid"}, \code{"no_nsaid"},
+\code{"doac"}, \code{"warfarin"}, \code{"no_anticoag"}, \code{"omeprazole"}, \code{"no_ppi"},
+\code{"custom_target"}, \code{"custom_comparator"}, or \code{"none"}).}
 
 \item{peerIntervention}{Optional peer intervention string used to disambiguate
-`intervention = "none"`.}
+\code{intervention = "none"}.}
 
-\item{cliPath}{Optional explicit path to the `omopsim-cli` executable.}
+\item{threads}{Optional Rayon worker thread count (automatically capped at 2 under
+\verb{R CMD check} core limits).}
 }
 \value{
-A `data.frame` with columns `person_id`, `cohort_start_date` (`Date`),
-  `true_risk`, `true_risk_se`, `true_survival`, `true_competing_death_risk`,
-  and `true_annual_hazard`.
+A \code{data.frame} with columns \code{person_id}, \code{cohort_start_date} (\code{Date}),
+\code{true_risk}, \code{true_risk_se}, \code{true_survival}, \code{true_competing_death_risk},
+and \code{true_annual_hazard}.
 }
 \description{
-Invokes the standalone Rust `omopsim-cli oracle` evaluator directly against an
-`oracle/` Parquet directory to compute exact cause-specific cumulative incidence
-(`true_risk`), Monte Carlo standard error (`true_risk_se`), event-free survival
-(`true_survival`), competing mortality risk (`true_competing_death_risk`), and
-annual hazard (`true_annual_hazard`) conditioned strictly on history
-`<= cohort_start_date`.
+Evaluates cause-specific cumulative incidence (\code{true_risk}), Monte Carlo
+standard error (\code{true_risk_se}), event-free survival (\code{true_survival}),
+competing mortality risk (\code{true_competing_death_risk}), and annual hazard
+(\code{true_annual_hazard}) conditioned strictly on history \verb{<= cohort_start_date}
+directly in-process via the embedded native Rust engine (zero temporary CSVs).
 }
 \details{
-Preserves timezone-local calendar dates for `POSIXt` inputs and lossless 64-bit
-`person_id` precision (returning `integer` when numeric/integer inputs fit in
-32-bit integers, `bit64::integer64` for `integer64` inputs, and exact `character`
-for `character` inputs or values exceeding `2^53 - 1`).
+Preserves timezone-local calendar dates for \code{POSIXt} inputs and lossless 64-bit
+\code{person_id} precision (returning \code{integer} when numeric/integer inputs fit in
+32-bit integers, \code{bit64::integer64} for \code{integer64} inputs, and exact \code{character}
+for \code{character} inputs or values exceeding \code{2^53 - 1}).
+}
+\examples{
+out <- tempfile("omopsim_risk_")
+ds <- omopsimGenerate(outDir = out, n = 50L, format = "parquet", threads = 1L)
+cohort <- data.frame(
+  person_id = 1:5,
+  cohort_start_date = as.Date("2018-01-01")
+)
+risk <- omopsimEvaluateOracleRisk(ds, cohort, outcome = "gi_bleed", horizonDays = 365, threads = 1L)
+head(risk)
+unlink(out, recursive = TRUE)
 }

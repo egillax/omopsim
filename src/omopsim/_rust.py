@@ -16,11 +16,6 @@ def native_version() -> str:
     return cast(str, native().native_version())
 
 
-def validate_spec_json(spec_json: str) -> str:
-    """Parse and validate a canonical ``SimulationSpec`` JSON payload in Rust."""
-    return cast(str, native().validate_spec_json(spec_json))
-
-
 def canonical_spec_and_sha256(spec_json: str) -> tuple[str, str]:
     """Validate and return ``(canonical_json, sha256_hex)`` computed in Rust."""
     return cast(tuple[str, str], native().canonical_spec_and_sha256(spec_json))

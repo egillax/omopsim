@@ -2,25 +2,36 @@
 % Please edit documentation in R/connect.R
 \name{omopsimCdm}
 \alias{omopsimCdm}
-\title{Open an `omopsim` database as a DARWIN EU `CDMConnector` / `omopgenerics` `cdm_reference`}
+\title{Open an \code{omopsim} database as a \code{CDMConnector} \code{cdm_reference}}
 \usage{
 omopsimCdm(x, writeSchema = NULL, cdmName = NULL, ...)
 }
 \arguments{
-\item{x}{An `omopsim_dataset` returned by `omopsimGenerate()`, or path to a `.duckdb`/`.sqlite` file.}
+\item{x}{An \code{omopsim_dataset} returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}, or path to a \code{.duckdb}/\code{.sqlite} file.}
 
-\item{writeSchema}{Writable results schema name (default `"results"` for DuckDB, `"main"` for SQLite).}
+\item{writeSchema}{Writable results schema name (default \code{"results"} for DuckDB, \code{"main"} for SQLite).}
 
-\item{cdmName}{Optional custom CDM name (defaults to `cdm_source.cdm_source_name`).}
+\item{cdmName}{Optional custom CDM name (defaults to \code{cdm_source.cdm_source_name}).}
 
-\item{...}{Additional arguments forwarded to `CDMConnector::cdmFromCon()`.}
+\item{...}{Additional arguments forwarded to \code{CDMConnector::cdmFromCon()}.}
 }
 \value{
-A `CDMConnector` / `omopgenerics` `cdm_reference` object (call `CDMConnector::cdmDisconnect(cdm)` when done).
+A \code{CDMConnector} / \code{omopgenerics} \code{cdm_reference} object (call \code{CDMConnector::cdmDisconnect(cdm)} when done).
 }
 \description{
-Connects to a DuckDB (or SQLite) `omopsim` database via DBI and wraps it with
-`CDMConnector::cdmFromCon()`, ready for `IncidencePrevalence`, `DrugUtilisation`,
-`PatientProfiles`, and `CohortSurvival`. Automatically closes the DBI connection
-if `CDMConnector::cdmFromCon()` fails.
+Connects to a DuckDB (or SQLite) \code{omopsim} database via DBI and wraps it with
+\code{CDMConnector::cdmFromCon()}, ready for \code{omopgenerics} and \code{IncidencePrevalence}
+workflows. Automatically closes the DBI connection if \code{CDMConnector::cdmFromCon()}
+fails.
+}
+\examples{
+\donttest{
+if (requireNamespace("CDMConnector", quietly = TRUE)) {
+  out <- tempfile("omopsim_cdm_")
+  ds <- omopsimGenerate(outDir = out, n = 50L, threads = 1L)
+  cdm <- omopsimCdm(ds)
+  CDMConnector::cdmDisconnect(cdm)
+  unlink(out, recursive = TRUE)
+}
+}
 }

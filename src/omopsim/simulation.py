@@ -14,13 +14,14 @@ from typing import Any, Self
 
 import duckdb
 
-from omopsim import _native, _rust
+from omopsim import _rust
 from omopsim._errors import SpecificationError, VocabularyError
 from omopsim._spec import (
     DEFAULT_DGP_VERSION,
     SPEC_SCHEMA_VERSION,
     DgpVersion,
     canonical_spec_json,
+    dump_toml,
 )
 from omopsim.clinical import ClinicalModel
 from omopsim.io import (
@@ -37,52 +38,6 @@ from omopsim.site import SiteProfile
 from omopsim.vocab import Vocab, core_vocab_dir
 
 _MAX_CHUNK_SIZE = 10_000_000
-
-
-def _toml_scalar(val: Any) -> str:  # noqa: ANN401
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, float):
-        return repr(val)
-    if isinstance(val, str):
-        return json.dumps(val)
-    if isinstance(val, (list, tuple)):
-        return "[" + ", ".join(_toml_scalar(x) for x in val) + "]"
-    raise SpecificationError(f"Unsupported TOML scalar type: {type(val).__name__}")
-
-
-def _dump_toml(data: dict[str, Any]) -> str:
-    """Serialize a validated ``SimulationSpec`` dict to clean, readable TOML."""
-    lines: list[str] = []
-
-    def emit_table(prefix: str, mapping: dict[str, Any]) -> None:
-        nested_tables: list[tuple[str, dict[str, Any]]] = []
-        array_tables: list[tuple[str, list[dict[str, Any]]]] = []
-        for key, val in mapping.items():
-            if val is None:
-                continue
-            if isinstance(val, dict):
-                nested_tables.append((key, val))
-            elif isinstance(val, list) and val and all(isinstance(item, dict) for item in val):
-                array_tables.append((key, val))
-            else:
-                lines.append(f"{key} = {_toml_scalar(val)}")
-        for key, sub in nested_tables:
-            sec = f"{prefix}.{key}" if prefix else key
-            lines.append("")
-            lines.append(f"[{sec}]")
-            emit_table(sec, sub)
-        for key, items in array_tables:
-            sec = f"{prefix}.{key}" if prefix else key
-            for item in items:
-                lines.append("")
-                lines.append(f"[[{sec}]]")
-                emit_table(sec, item)
-
-    emit_table("", data)
-    return "\n".join(lines).lstrip() + "\n"
 
 
 @dataclass(slots=True)
@@ -246,7 +201,8 @@ class Simulation:
         vocab: Vocabulary tier (defaults to zero-download ``Vocab.core()``).
         cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
         dgp_version: DGP reproducibility version (``1`` = frozen v0.1 single-stream RNG;
-            ``2`` = keyed per-feature RNG substreams).
+            ``2`` = keyed per-feature RNG substreams; ``3`` = current default with expanded
+            clinical breadth, informative lab ordering, and site demographic profiles).
         seed: Master deterministic 64-bit RNG seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
         allow_int64_keys: If ``False`` (default), enforce ``int32``-safe sequential primary keys
@@ -370,7 +326,7 @@ class Simulation:
         if suffix == ".json":
             dst.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         elif suffix == ".toml":
-            dst.write_text(_dump_toml(payload), encoding="utf-8")
+            dst.write_text(dump_toml(payload), encoding="utf-8")
         else:
             raise SpecificationError(
                 f"Unsupported config file extension {dst.suffix!r}; expected '.json' or '.toml'"
@@ -514,7 +470,7 @@ class Simulation:
             target_dir = Path(temp_dir.name)
             try:
                 try:
-                    row_counts = _native.generate_parquet(
+                    row_counts = _rust.generate_parquet(
                         spec_json,
                         digest,
                         str(target_dir),
@@ -564,7 +520,7 @@ class Simulation:
             )
             try:
                 try:
-                    row_counts = _native.generate_parquet(
+                    row_counts = _rust.generate_parquet(
                         spec_json,
                         digest,
                         str(stage_dir),

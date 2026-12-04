@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, prototype/extendr]
     paths-ignore:
       - "**.md"
       - "design/**"
@@ -73,7 +73,7 @@ jobs:
       - run: uv sync --no-install-project --python 3.11
       - name: Build abi3-py311 wheel
         run: uv run --no-sync maturin build --release --out dist
-      - name: Verify wheel includes bundled Tier-0 vocabulary
+      - name: Verify wheel includes bundled vocab & cohort definitions
         run: |
           uv run --no-sync python -c '
           import glob, zipfile
@@ -97,7 +97,9 @@ jobs:
                   "concept_relationship_metadata",
               ):
                   assert f"omopsim/vocab/_core/{tbl}.parquet" in names, f"missing {tbl}"
-          print("Wheel vocab packaging verified:", wheels[0])
+              cohort_jsons = [n for n in names if n.startswith("omopsim/cohorts/_definitions/") and n.endswith(".json")]
+              assert len(cohort_jsons) >= 1, "missing bundled cohort definition JSONs"
+          print("Wheel vocab & cohorts packaging verified:", wheels[0])
           '
       - name: Build standalone omopsim-cli
         run: cargo build --release --manifest-path rust/Cargo.toml --bin omopsim-cli
@@ -167,31 +169,75 @@ jobs:
           print("Installed wheel:", whls[0], "| CLI:", cli_path)
           '
       - name: Run pytest against installed wheel
-        run: uv run --no-sync pytest tests
+        run: uv run --no-sync pytest
 
-  r-tests:
-    name: R omopsimR tests (ubuntu-latest)
-    needs: [build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  r-extendr:
+    name: R omopsimR in-process extendr (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: ""
+          - os: macos-latest
+            target: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: dist-ubuntu-latest
-          path: dist
-      - name: Mark omopsim-cli executable
-        run: chmod +x dist/omopsim-cli
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "r/omopsimR/src/rust -> target"
+          key: r-extendr-${{ matrix.os }}
       - uses: r-lib/actions/setup-r@v2
         with:
           use-public-rspm: true
-      - name: Install omopsimR dependencies
+      - name: Install R dependencies
         shell: Rscript {0}
         run: |
           install.packages(c("DBI", "duckdb", "jsonlite", "testthat", "RSQLite", "bit64", "dplyr"))
-      - name: Install and test omopsimR
+      - name: Install omopsimR (in-process extendr)
         env:
-          OMOPSIM_CLI: ${{ github.workspace }}/dist/omopsim-cli
+          NOT_CRAN: "true"
+        shell: bash
+        run: R CMD INSTALL --install-tests --no-multiarch r/omopsimR
+      - name: Verify extendr backend and run testthat suite
+        shell: Rscript {0}
         run: |
-          R CMD INSTALL --install-tests --no-multiarch r/omopsimR
-          Rscript -e 'testthat::test_package("omopsimR", stop_on_failure = TRUE)'
+          info <- omopsimR::omopsimInfo()
+          stopifnot(identical(info$backend, "extendr"))
+          cat("Verified in-process extendr backend:", info$version, "| dgp:", info$default_dgp_version, "\n")
+          flush.console()
+          testthat::test_package("omopsimR", stop_on_failure = TRUE)
+
+  r-cran-check:
+    name: R omopsimR Offline CRAN Tarball & R CMD check --as-cran
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install checkbashisms, cargo-vendor-filterer, and R dependencies
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq devscripts
+          cargo install --locked cargo-vendor-filterer
+          Rscript -e 'install.packages(c("DBI", "duckdb", "jsonlite", "testthat", "RSQLite", "bit64", "dplyr"))'
+      - name: Stage vendored CRAN tarball and run offline R CMD check --as-cran
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+          python3 tools/stage_cran_tarball.py --out-dir "$STAGE" --max-mb 5.0
+          cd "$STAGE"
+          unset NOT_CRAN
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --as-cran --no-manual omopsimR_*.tar.gz || rc=$?
+          cat omopsimR.Rcheck/00check.log
+          exit "${rc:-0}"

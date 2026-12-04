@@ -1,4 +1,4 @@
-//! Chunk-parallel Rayon streaming Parquet writer for OMOP CDM v5.4 + `oracle.*`.
+//! Chunk-parallel Rayon streaming Parquet writer for OMOP CDM v5.4/v5.5 + `oracle.*`.
 //!
 //! Guarantees:
 //! - Bit-for-bit thread invariance across any Rayon thread count.
@@ -37,7 +37,7 @@ const CDM_V54_CONCEPT_ID: i32 = 756265;
 const CDM_V55_STR: &str = "v5.5";
 const CDM_V55_CONCEPT_ID: i32 = 902984;
 
-/// Row count summary returned to Python after generation completes.
+/// Row count and provenance summary returned after generation completes.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationStats {
     pub persons: u64,
@@ -53,11 +53,34 @@ pub struct GenerationStats {
     pub procedures: u64,
     pub deaths: u64,
     pub payer_plan_periods: u64,
+    pub bio_spec_sha256: String,
 }
 
-fn writer_props() -> WriterProperties {
+impl GenerationStats {
+    /// Total clinical rows across all populated OMOP CDM clinical tables.
+    pub fn total_clinical_rows(&self) -> u64 {
+        self.persons
+            + self.observation_periods
+            + self.visits
+            + self.visit_details
+            + self.conditions
+            + self.condition_eras
+            + self.drugs
+            + self.drug_eras
+            + self.measurements
+            + self.observations
+            + self.procedures
+            + self.deaths
+            + self.payer_plan_periods
+    }
+}
+
+/// Default ZSTD-compressed Parquet writer properties shared across the engine and CLI.
+pub fn writer_props() -> WriterProperties {
     WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(1).expect("valid ZSTD compression level 1"),
+        ))
         .set_max_row_group_size(256_000)
         .build()
 }
@@ -1186,7 +1209,10 @@ pub fn generate_to_parquet(
     };
 
     let mut seq = SeqIds::default();
-    let mut stats = GenerationStats::default();
+    let mut stats = GenerationStats {
+        bio_spec_sha256: bio_sha,
+        ..GenerationStats::default()
+    };
     let total_n = spec.population.n as i64;
     let chunk_size = spec.chunk_size.max(1) as i64;
 

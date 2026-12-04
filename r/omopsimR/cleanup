@@ -1,1 +1,2 @@
-rm -f src/Makevars
+#!/bin/sh
+rm -Rf src/Makevars src/.cargo src/vendor

@@ -7,7 +7,7 @@ PKG_LIBS = -L$(LIBDIR) -lomopsim_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdl
 
 all: $(SHLIB) rust_clean
 
-.PHONY: $(STATLIB)
+.PHONY: all $(STATLIB) rust_clean clean
 
 $(SHLIB): $(STATLIB)
 
@@ -32,8 +32,9 @@ $(STATLIB):
 	if [ -f "$(CARGOTMP)/config.toml" ] || [ -z "$$NOT_CRAN" ]; then \
 		export CARGO_HOME=$(CARGOTMP); \
 	fi; \
+	export PATH="$(PATH):$(USERPROFILE)/.cargo/bin:$(HOME)/.cargo/bin" && \
 	export LIBRARY_PATH="$(LIBRARY_PATH);$(CARGOTMP)/libgcc_mock" && \
-	RUSTFLAGS="$(RUSTFLAGS) --print=native-static-libs" cargo build @CRAN_FLAGS@ --target=$(TARGET) --lib @PROFILE@ --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR)
+	cargo build @CRAN_FLAGS@ --target=$(TARGET) --lib @PROFILE@ --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR)
 
 	rm -Rf $(CARGOTMP)
 
@@ -41,4 +42,4 @@ rust_clean: $(SHLIB)
 	rm -Rf $(CARGOTMP) $(VENDOR_DIR) @CLEAN_TARGET@
 
 clean:
-	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR) $(VENDOR_DIR)
+	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(CARGOTMP) $(TARGET_DIR) $(VENDOR_DIR)

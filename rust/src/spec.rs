@@ -177,10 +177,10 @@ fn default_sccs_mort_days() -> i32 {
     30
 }
 fn default_sccs_exp_drug() -> i32 {
-    1_551_170
+    crate::biology::DRUG_PREDNISONE.0
 }
 fn default_sccs_exp_ingr() -> i32 {
-    1_551_099
+    crate::biology::DRUG_PREDNISONE.1
 }
 fn default_sccs_out_cid() -> i32 {
     4_245_975

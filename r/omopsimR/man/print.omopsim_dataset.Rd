@@ -2,18 +2,24 @@
 % Please edit documentation in R/generate.R
 \name{print.omopsim_dataset}
 \alias{print.omopsim_dataset}
-\title{Print an `omopsim_dataset` summary}
+\title{Print an \code{omopsim_dataset} summary}
 \usage{
 \method{print}{omopsim_dataset}(x, ...)
 }
 \arguments{
-\item{x}{An `omopsim_dataset` object returned by `omopsimGenerate()`.}
+\item{x}{An \code{omopsim_dataset} object returned by \code{\link[=omopsimGenerate]{omopsimGenerate()}}.}
 
 \item{...}{Additional arguments (ignored).}
 }
 \value{
-Invisibly returns `x`.
+Invisibly returns \code{x}.
 }
 \description{
-Print an `omopsim_dataset` summary
+Print an \code{omopsim_dataset} summary
+}
+\examples{
+out <- tempfile("omopsim_pr_")
+ds <- omopsimGenerate(outDir = out, n = 25L, format = "parquet", threads = 1L)
+print(ds)
+unlink(out, recursive = TRUE)
 }

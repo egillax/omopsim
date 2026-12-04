@@ -1,11 +1,11 @@
-"""Fast, deterministic multi-modality synthetic OMOP CDM v5.4 generator."""
+"""Fast, deterministic multi-modality synthetic OMOP CDM v5.4 / v5.5 generator."""
 
 from __future__ import annotations
 
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from omopsim import _native, cohorts
+from omopsim import _rust, cohorts
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
 from omopsim.clinical import (
     KNOWN_PATHWAYS,
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
         TransportabilityReport,
     )
 
-__version__: str = _native.native_version()
+__version__: str = _rust.native_version()
 
 _NETWORK_EXPORTS: frozenset[str] = frozenset(
     {
@@ -80,7 +80,7 @@ _NETWORK_EXPORTS: frozenset[str] = frozenset(
 
 
 def __getattr__(name: str) -> Any:  # noqa: ANN401
-    """Lazily resolve Layer-2 ``omopsim.network`` re-exports (PEP 562)."""
+    """Lazily resolve Layer-4 ``omopsim.network`` re-exports (PEP 562)."""
     if name in _NETWORK_EXPORTS:
         mod = importlib.import_module("omopsim.network")
         value = getattr(mod, name)
