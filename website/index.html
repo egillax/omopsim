@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>omopsim — Synthetic OMOP CDM v5.4/v5.5 Generator with Analytical Oracle</title>
-  <meta name="description" content="Deterministic, zero-PHI synthetic OMOP CDM v5.4/v5.5 generator in Rust, Python, and R (omopsimR) with a forward-conditioned competing-risk and counterfactual oracle." />
+  <meta name="description" content="Deterministic synthetic Observational Medical Outcomes Partnership Common Data Model (OMOP CDM v5.4/v5.5) generator in Rust, Python, and R (omopsimR) with zero protected health information and an analytical ground-truth oracle." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -37,10 +37,10 @@
     <section class="intro">
       <div class="container intro-grid">
         <div>
-          <div class="intro-meta">OMOP CDM v5.4 &amp; v5.5 · Rust / Python / R · Apache-2.0</div>
+          <div class="intro-meta">OMOP Common Data Model v5.4 &amp; v5.5 · Rust / Python / R · Apache-2.0</div>
           <h1>Deterministic synthetic OMOP CDM data with an analytical ground-truth oracle</h1>
           <p class="intro-lead">
-            <code>omopsim</code> generates zero-PHI synthetic observational health databases from a continuous-time clinical DGP separated from healthcare-system observation filters (<code>gp</code>, <code>claims</code>, <code>ehr</code>, <code>linked</code>). It runs on CPU at ~27,000 patients/second and evaluates exact competing-risk incidence, hazard ratios, and counterfactuals from an isolated <code>oracle.*</code> schema.
+            <code>omopsim</code> generates synthetic observational health databases without real patient records or protected health information (PHI), using a continuous-time clinical data-generating process (DGP) separated from healthcare-system observation filters: general practice (<code>gp</code>), insurance claims (<code>claims</code>), hospital electronic health records (<code>ehr</code>), and linked national registries (<code>linked</code>). It runs on CPU at ~27,000 patients/second and evaluates exact competing-risk incidence, hazard ratios, and counterfactuals from an isolated <code>oracle.*</code> schema.
           </p>
           <div class="btn-row">
             <a class="btn btn-primary" href="docs.html">Read Documentation</a>
@@ -50,18 +50,18 @@
           <dl class="facts-line">
             <div>
               <dt>1M Tier-1 Athena generation</dt>
-              <dd>36.5 s (27,421 pts/s)</dd>
+              <dd>36.5 s (27,421 patients/s)</dd>
             </div>
             <div>
-              <dt>OHDSI DQD 2.9.1 (v5.4 &amp; v5.5)</dt>
-              <dd>10,376 / 10,376 passed</dd>
+              <dt>OHDSI DataQualityDashboard 2.9.1</dt>
+              <dd>10,376 / 10,376 passed (v5.4 &amp; v5.5)</dd>
             </div>
             <div>
-              <dt>Streaming Parquet peak RSS</dt>
+              <dt>Streaming Parquet peak memory</dt>
               <dd>1.06 GB at 1M patients</dd>
             </div>
             <div>
-              <dt>Bundled clean-room vocab</dt>
+              <dt>Bundled clean-room vocabulary</dt>
               <dd>80 KB offline (513 Athena IDs)</dd>
             </div>
           </dl>
@@ -124,151 +124,151 @@ omopsim vocab compile /path/to/athena.zip --out ./athena_parquet</code></pre>
     <section class="section">
       <div class="container">
         <h2>Two-layer generative architecture</h2>
-        <p class="section-lead">
-          Each patient uses two independent <code>SplitMix64 &rarr; PCG64</code> streams: one for latent clinical biology (Layer 1) and one for healthcare-system observation (Layer 2). Holding <code>(population, clinical, seed)</code> constant while changing <code>SiteProfile</code> projects the same biological timelines into different OMOP CDM modalities.
-        </p>
+          <p class="section-lead">
+            Each patient uses two independent random number generator (<code>SplitMix64 &rarr; PCG64</code>) streams: one for latent clinical biology (Layer 1) and one for healthcare-system observation (Layer 2). Holding <code>(population, clinical, seed)</code> constant while changing <code>SiteProfile</code> projects the same biological timelines into different OMOP Common Data Model modalities.
+          </p>
 
-        <div class="figure-box">
-          <svg viewBox="0 0 880 210" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two-layer omopsim data flow">
-            <!-- Layer 1 -->
-            <rect x="8" y="24" width="272" height="162" rx="6" fill="var(--bg-alt)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="22" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Layer 1: Latent Biology (RNG_bio)</text>
-            <line x1="22" y1="57" x2="266" y2="57" stroke="var(--border)" stroke-width="1"/>
-            <text x="22" y="76" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">5-factor copula + 4D orthogonal U_unobs</text>
-            <text x="22" y="96" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">10 feature clusters · 100 bg conditions</text>
-            <text x="22" y="116" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">65 RxNorm drugs · 40 OU LOINCs · 23 procs</text>
-            <text x="22" y="136" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Competing risks + Hawkes acute cascades</text>
-            <text x="22" y="156" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">25 disjoint exact-null negative controls</text>
-            <text x="22" y="176" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">dgp_version=3 (default)</text>
+          <div class="figure-box">
+            <svg viewBox="0 0 880 210" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Two-layer omopsim data flow">
+              <!-- Layer 1 -->
+              <rect x="8" y="24" width="272" height="162" rx="6" fill="var(--bg-alt)" stroke="var(--border-strong)" stroke-width="1.2"/>
+              <text x="22" y="47" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Layer 1: Latent Biology</text>
+              <line x1="22" y1="57" x2="266" y2="57" stroke="var(--border)" stroke-width="1"/>
+              <text x="22" y="76" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">5-factor copula + 4D unmeasured U</text>
+              <text x="22" y="96" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">10 feature clusters · 100 bg diseases</text>
+              <text x="22" y="116" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">65 drugs · 40 LOINC labs · 23 procedures</text>
+              <text x="22" y="136" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Competing risks + Hawkes acute cascades</text>
+              <text x="22" y="156" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">25 disjoint exact-null negative controls</text>
+              <text x="22" y="176" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">dgp_version=3 (default)</text>
 
-            <!-- Connectors -->
-            <path d="M280 76 H328" stroke="var(--ink-muted)" stroke-width="1.4" marker-end="url(#arr)"/>
-            <path d="M280 144 H328" stroke="var(--ink-muted)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+              <!-- Connectors -->
+              <path d="M280 76 H328" stroke="var(--ink-muted)" stroke-width="1.4" marker-end="url(#arr)"/>
+              <path d="M280 144 H328" stroke="var(--ink-muted)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr)"/>
 
-            <!-- Layer 2 -->
-            <rect x="332" y="12" width="268" height="114" rx="6" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="346" y="34" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Layer 2: SiteProfile Lens (RNG_site)</text>
-            <line x1="346" y1="44" x2="586" y2="44" stroke="var(--border)" stroke-width="1"/>
-            <text x="346" y="63" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Enrollment spells, churn &amp; LTFU floor</text>
-            <text x="346" y="82" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Site vitals, lab MNAR, race/age rules</text>
-            <text x="346" y="101" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Inline 30-day eras + Tier-0/Tier-1 vocab</text>
-            <text x="346" y="118" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">gp | claims | ehr | linked</text>
+              <!-- Layer 2 -->
+              <rect x="332" y="12" width="268" height="114" rx="6" fill="var(--bg)" stroke="var(--border-strong)" stroke-width="1.2"/>
+              <text x="346" y="34" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Layer 2: SiteProfile Lens</text>
+              <line x1="346" y1="44" x2="586" y2="44" stroke="var(--border)" stroke-width="1"/>
+              <text x="346" y="63" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Enrollment spells, churn &amp; follow-up loss</text>
+              <text x="346" y="82" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Site vitals, lab ordering &amp; age/race rules</text>
+              <text x="346" y="101" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Inline 30-day eras + Tier-0 / Athena vocab</text>
+              <text x="346" y="118" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">gp | claims | ehr | linked</text>
 
-            <!-- Oracle -->
-            <rect x="332" y="138" width="268" height="60" rx="6" fill="var(--bg)" stroke="var(--accent)" stroke-width="1.2"/>
-            <text x="346" y="159" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Isolated Oracle Sidecar (oracle.*)</text>
-            <text x="346" y="179" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Shared Rust hazard kernels · &le; t0 only</text>
-            <text x="346" y="192" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">predict_risk · counterfactuals · true_hr</text>
+              <!-- Oracle -->
+              <rect x="332" y="138" width="268" height="60" rx="6" fill="var(--bg)" stroke="var(--accent)" stroke-width="1.2"/>
+              <text x="346" y="159" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Isolated Oracle Sidecar (oracle.*)</text>
+              <text x="346" y="179" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Shared Rust hazard kernels · &le; t0 only</text>
+              <text x="346" y="192" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">predict_risk · counterfactuals · true_hr</text>
 
-            <!-- Output connectors -->
-            <path d="M600 68 H644" stroke="var(--ink-muted)" stroke-width="1.4" marker-end="url(#arr)"/>
-            <path d="M600 168 H644" stroke="var(--accent)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrAccent)"/>
+              <!-- Output connectors -->
+              <path d="M600 68 H644" stroke="var(--ink-muted)" stroke-width="1.4" marker-end="url(#arr)"/>
+              <path d="M600 168 H644" stroke="var(--accent)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrAccent)"/>
 
-            <!-- Output -->
-            <rect x="648" y="12" width="224" height="186" rx="6" fill="var(--bg-alt)" stroke="var(--border-strong)" stroke-width="1.2"/>
-            <text x="662" y="34" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Materialized Outputs</text>
-            <line x1="662" y1="44" x2="858" y2="44" stroke="var(--border)" stroke-width="1"/>
-            <text x="662" y="64" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Zstd Parquet (cdm/ + oracle/)</text>
-            <text x="662" y="84" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">DuckDB (main.*, results.*, oracle.*)</text>
-            <text x="662" y="104" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">SQLite (CDM + separate oracle db)</text>
-            <text x="662" y="124" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">PostgreSQL via ADBC bulk copy</text>
-            <line x1="662" y1="138" x2="858" y2="138" stroke="var(--border)" stroke-width="1"/>
-            <text x="662" y="157" fill="var(--ink-muted)" font-family="Inter, sans-serif" font-size="11.5">Thread-invariant (1..64 cores)</text>
-            <text x="662" y="175" fill="var(--ink-muted)" font-family="Inter, sans-serif" font-size="11.5">Prefix-stable (10k &sub; 1M exact)</text>
-            <text x="662" y="190" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">int32-safe sequential IDs</text>
+              <!-- Output -->
+              <rect x="648" y="12" width="224" height="186" rx="6" fill="var(--bg-alt)" stroke="var(--border-strong)" stroke-width="1.2"/>
+              <text x="662" y="34" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600">Materialized Outputs</text>
+              <line x1="662" y1="44" x2="858" y2="44" stroke="var(--border)" stroke-width="1"/>
+              <text x="662" y="64" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">Zstd Parquet (cdm/ + oracle/)</text>
+              <text x="662" y="84" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">DuckDB (main.*, results.*, oracle.*)</text>
+              <text x="662" y="104" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">SQLite (CDM + separate oracle db)</text>
+              <text x="662" y="124" fill="var(--ink-secondary)" font-family="Inter, sans-serif" font-size="12">PostgreSQL via bulk Arrow copy</text>
+              <line x1="662" y1="138" x2="858" y2="138" stroke="var(--border)" stroke-width="1"/>
+              <text x="662" y="157" fill="var(--ink-muted)" font-family="Inter, sans-serif" font-size="11.5">Thread-invariant (1..64 cores)</text>
+              <text x="662" y="175" fill="var(--ink-muted)" font-family="Inter, sans-serif" font-size="11.5">Prefix-stable (10k &sub; 1M exact)</text>
+              <text x="662" y="190" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">32-bit-safe sequential IDs</text>
 
-            <defs>
-              <marker id="arr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--ink-muted)"/>
-              </marker>
-              <marker id="arrAccent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"/>
-              </marker>
-            </defs>
-          </svg>
-          <div class="figure-caption">
-            Figure 1. Separation of biological simulation (Layer 1) from site observation (Layer 2) ensures zero ground-truth leakage into <code>cdm.*</code> tables while preserving exact hazard-kernel parity inside <code>oracle.*</code>.
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--ink-muted)"/>
+                </marker>
+                <marker id="arrAccent" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"/>
+                </marker>
+              </defs>
+            </svg>
+            <div class="figure-caption">
+              Figure 1. Separating biological simulation (Layer 1) from site observation (Layer 2) keeps ground-truth latent variables out of <code>cdm.*</code> tables while preserving exact hazard-kernel parity inside <code>oracle.*</code>.
+            </div>
           </div>
-        </div>
 
-        <h3 style="margin-top: 28px; margin-bottom: 8px; font-size: 1.08rem;">Modality signatures across the four built-in site presets</h3>
-        <p style="font-size: 0.92rem; color: var(--ink-muted); margin-bottom: 12px;">
-          Observed characteristics measured on the 1M Tier-1 Athena audit and single-population modality comparisons. Use the highlight toggle to focus one column.
-        </p>
+          <h3 style="margin-top: 28px; margin-bottom: 8px; font-size: 1.08rem;">Modality signatures across the four built-in site presets</h3>
+          <p style="font-size: 0.92rem; color: var(--ink-muted); margin-bottom: 12px;">
+            Observed characteristics measured on the 1M Tier-1 Athena audit and single-population modality comparisons. Use the highlight toggle to focus one column.
+          </p>
 
-        <div class="seg-controls" role="group" aria-label="Highlight modality column">
-          <span>Highlight column:</span>
-          <button class="seg-btn active" type="button" data-col-focus="all">None</button>
-          <button class="seg-btn" type="button" data-col-focus="gp">gp</button>
-          <button class="seg-btn" type="button" data-col-focus="claims">claims</button>
-          <button class="seg-btn" type="button" data-col-focus="ehr">ehr</button>
-          <button class="seg-btn" type="button" data-col-focus="linked">linked</button>
-        </div>
+          <div class="seg-controls" role="group" aria-label="Highlight modality column">
+            <span>Highlight column:</span>
+            <button class="seg-btn active" type="button" data-col-focus="all">None</button>
+            <button class="seg-btn" type="button" data-col-focus="gp">gp</button>
+            <button class="seg-btn" type="button" data-col-focus="claims">claims</button>
+            <button class="seg-btn" type="button" data-col-focus="ehr">ehr</button>
+            <button class="seg-btn" type="button" data-col-focus="linked">linked</button>
+          </div>
 
-        <div class="table-wrap">
-          <table id="modality-table">
-            <thead>
-              <tr>
-                <th>Observation property</th>
-                <th data-col="gp">gp (EU Primary Care)</th>
-                <th data-col="claims">claims (US Claims)</th>
-                <th data-col="ehr">ehr (Hospital EHR)</th>
-                <th data-col="linked">linked (Registry)</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Observation periods</td>
-                <td data-col="gp">Long registration (p10 0.65y)</td>
-                <td data-col="claims">Closed spells + churn (1.27/pt)</td>
-                <td data-col="ehr">Encounter-inferred (p10 0.26y)</td>
-                <td data-col="linked">Continuous + registry (mean 7.6y)</td>
-              </tr>
-              <tr>
-                <td>Vitals capture (BMI / BP)</td>
-                <td data-col="gp" class="num">93.7%</td>
-                <td data-col="claims" class="num">1.2&ndash;1.7%</td>
-                <td data-col="ehr" class="num">90.1%</td>
-                <td data-col="linked" class="num">95.0%</td>
-              </tr>
-              <tr>
-                <td>Numeric lab values</td>
-                <td data-col="gp" class="num">88.0%</td>
-                <td data-col="claims" class="num">18.0% (order-only)</td>
-                <td data-col="ehr" class="num">94.0%</td>
-                <td data-col="linked" class="num">95.0%</td>
-              </tr>
-              <tr>
-                <td>Agniel lab-presence lift (CHF / AMI)</td>
-                <td data-col="gp">Mild chronic monitoring</td>
-                <td data-col="claims" class="num">+0.0009 / -0.0021</td>
-                <td data-col="ehr" class="num">+0.0055 / +0.0026</td>
-                <td data-col="linked">Mixed outpatient + IP</td>
-              </tr>
-              <tr>
-                <td>Death table capture</td>
-                <td data-col="gp" class="num">67.2% (lagged)</td>
-                <td data-col="claims" class="num">15.7% (in-hosp)</td>
-                <td data-col="ehr" class="num">15.4% (in-hosp)</td>
-                <td data-col="linked" class="num">90.9% (registry)</td>
-              </tr>
-              <tr>
-                <td>Demographics &amp; privacy</td>
-                <td data-col="gp">EU GDPR (0% race)</td>
-                <td data-col="claims">Comm 18&ndash;64 cliff (p90 64)</td>
-                <td data-col="ehr">US adult mix + race</td>
-                <td data-col="linked">Full national cohort</td>
-              </tr>
-              <tr>
-                <td>GI Bleed 1-code PPV (1M Athena)</td>
-                <td data-col="gp" class="num">0.811</td>
-                <td data-col="claims" class="num">0.641&ndash;0.830</td>
-                <td data-col="ehr" class="num">0.816 (IP/ER 0.93&ndash;0.97)</td>
-                <td data-col="linked" class="num">&gt; 0.85</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+          <div class="table-wrap">
+            <table id="modality-table">
+              <thead>
+                <tr>
+                  <th>Observation property</th>
+                  <th data-col="gp">gp (European primary care)</th>
+                  <th data-col="claims">claims (US insurance claims)</th>
+                  <th data-col="ehr">ehr (Hospital EHR)</th>
+                  <th data-col="linked">linked (National registry)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Observation periods</td>
+                  <td data-col="gp">Long registration (10th pct 0.65y)</td>
+                  <td data-col="claims">Closed spells + churn (1.27/patient)</td>
+                  <td data-col="ehr">Encounter-inferred (10th pct 0.26y)</td>
+                  <td data-col="linked">Continuous + registry (mean 7.6y)</td>
+                </tr>
+                <tr>
+                  <td>Vitals capture (body mass index / blood pressure)</td>
+                  <td data-col="gp" class="num">93.7%</td>
+                  <td data-col="claims" class="num">1.2&ndash;1.7%</td>
+                  <td data-col="ehr" class="num">90.1%</td>
+                  <td data-col="linked" class="num">95.0%</td>
+                </tr>
+                <tr>
+                  <td>Numeric lab values</td>
+                  <td data-col="gp" class="num">88.0%</td>
+                  <td data-col="claims" class="num">18.0% (order-only)</td>
+                  <td data-col="ehr" class="num">94.0%</td>
+                  <td data-col="linked" class="num">95.0%</td>
+                </tr>
+                <tr>
+                  <td>Lab-presence area under the receiver operating characteristic curve (AUROC) lift (heart failure / myocardial infarction)</td>
+                  <td data-col="gp">Mild chronic monitoring</td>
+                  <td data-col="claims" class="num">+0.0009 / -0.0021</td>
+                  <td data-col="ehr" class="num">+0.0055 / +0.0026</td>
+                  <td data-col="linked">Mixed outpatient + inpatient</td>
+                </tr>
+                <tr>
+                  <td>Death table capture</td>
+                  <td data-col="gp" class="num">67.2% (lagged)</td>
+                  <td data-col="claims" class="num">15.7% (in-hospital)</td>
+                  <td data-col="ehr" class="num">15.4% (in-hospital)</td>
+                  <td data-col="linked" class="num">90.9% (registry)</td>
+                </tr>
+                <tr>
+                  <td>Demographics &amp; privacy</td>
+                  <td data-col="gp">EU General Data Protection Regulation (GDPR): 0% race recorded</td>
+                  <td data-col="claims">Commercial 18&ndash;64 age cap (90th pct 64)</td>
+                  <td data-col="ehr">US adult mix + race</td>
+                  <td data-col="linked">Full national cohort</td>
+                </tr>
+                <tr>
+                  <td>Gastrointestinal bleed 1-code positive predictive value</td>
+                  <td data-col="gp" class="num">0.811</td>
+                  <td data-col="claims" class="num">0.641&ndash;0.830</td>
+                  <td data-col="ehr" class="num">0.816 (inpatient/ER 0.93&ndash;0.97)</td>
+                  <td data-col="linked" class="num">&gt; 0.85</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
       </div>
     </section>
 
@@ -279,15 +279,15 @@ omopsim vocab compile /path/to/athena.zip --out ./athena_parquet</code></pre>
         <div class="spec-list">
           <div class="spec-item">
             <h3>General-population CDM (<code>dgp_version=3</code>)</h3>
-            <p>A single database simultaneously models cardiometabolic, renal, AFib/stroke, OA/NSAID/GI bleed, mental health, acute respiratory/sepsis, and dementia pathways across 65 RxNorm ingredients, 40 LOINC labs, 23 procedures, 100 structured background conditions, and 25 exact-null negative controls.</p>
+            <p>A single database simultaneously models cardiometabolic, renal, atrial fibrillation and stroke, osteoarthritis/NSAID gastrointestinal bleeding, mental health, acute respiratory infection/sepsis, and dementia pathways across 65 RxNorm drug ingredients, 40 LOINC labs, 23 procedures, 100 structured background conditions, and 25 exact-null negative controls.</p>
           </div>
           <div class="spec-item">
             <h3>Forward-conditioned analytical oracle</h3>
-            <p>Evaluates exact competing-risk cumulative incidence (<code>predict_risk</code> with Monte Carlo SE <code>true_risk_se</code>), structural hazard ratios (<code>true_hr</code>), counterfactuals (<code>counterfactuals</code>, <code>marginal_effect</code>), phenotype PPV/sensitivity (<code>evaluate_phenotype</code>), incidence/prevalence, DUS, and SCCS IRR strictly from <code>&le; cohort_start_date</code> history.</p>
+            <p>Evaluates exact competing-risk cumulative incidence (<code>predict_risk</code> with Monte Carlo standard error <code>true_risk_se</code>), structural hazard ratios (<code>true_hr</code>), counterfactuals (<code>counterfactuals</code>, <code>marginal_effect</code>), phenotype sensitivity and positive predictive value (<code>evaluate_phenotype</code>), incidence and prevalence, drug utilization, and self-controlled case series incidence rate ratios strictly from <code>&le; cohort_start_date</code> history.</p>
           </div>
           <div class="spec-item">
             <h3>Federated networks &amp; transportability</h3>
-            <p><code>NetworkSimulation</code> (Python) and <code>omopsimNetwork()</code> (R) generate multi-site databases across 5 archetypes (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>, <code>nordic_linked</code>), random-effects causal heterogeneity networks, and Shapley transportability decompositions.</p>
+            <p><code>NetworkSimulation</code> (Python) and <code>omopsimNetwork()</code> (R) generate multi-site databases across five healthcare archetypes (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>, <code>nordic_linked</code>), random-effects causal heterogeneity networks, and Shapley transportability decompositions.</p>
           </div>
           <div class="spec-item">
             <h3>Zero-Python R interface (<code>omopsimR</code>)</h3>
@@ -295,11 +295,11 @@ omopsim vocab compile /path/to/athena.zip --out ./athena_parquet</code></pre>
           </div>
           <div class="spec-item">
             <h3>2-tier clean-room vocabulary</h3>
-            <p>Ships an 80 KB offline <code>Vocab.core()</code> (513 Athena-verified non-custom concepts from OMOP structural, NLM RxNorm, LOINC, UCUM, and ICD-10/9-CM; zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution). Users with Athena access can compile local CSVs via <code>omopsim vocab compile</code> for full leaf scattering.</p>
+            <p>Ships an 80 KB offline <code>Vocab.core()</code> (513 Athena-verified non-custom concepts from OMOP structural vocabularies, NLM RxNorm, LOINC, UCUM, and ICD-10-CM/ICD-9-CM; zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution). Users with Athena access can compile local CSVs via <code>omopsim vocab compile</code> for full leaf scattering.</p>
           </div>
           <div class="spec-item">
             <h3>Configurable stress-test scenarios</h3>
-            <p>Supports custom target-comparator-outcome pathways (<code>CustomTcoPathway</code>), non-PH / HTE scenarios (<code>CausalScenarioConfig</code>), self-controlled case series (<code>SccsScenarioConfig</code>), nonlinear biomarker hazards, coding misclassification, calendar shocks, and deliberate ETL quirks.</p>
+            <p>Supports custom target-comparator-outcome pathways (<code>CustomTcoPathway</code>), non-proportional hazards and heterogeneous treatment effect scenarios (<code>CausalScenarioConfig</code>), self-controlled case series (<code>SccsScenarioConfig</code>), nonlinear biomarker hazards, coding misclassification, calendar shocks, and deliberate extract-transform-load (ETL) quirks.</p>
           </div>
         </div>
       </div>

@@ -4,9 +4,9 @@
 
 `omopsim` is a standalone Apache-2.0 **Python + R (`omopsimR`) + Rust CLI** library that generates **realistic, multi-modality synthetic observational health data natively in OMOP CDM v5.4 and v5.5** at **100k–10M patient scale in seconds** on CPU, with:
 
-- **Zero real patient data** (no PHI, no DUA, no GPU training, zero memorization/privacy risk).
+- **Zero real patient data:** no protected health information (PHI), no data use agreement (DUA), no GPU training, and zero memorization or privacy risk.
 - **One unified general-population database** queried by standard OHDSI cohort definitions (`Circe`, `PredictionTaskCatalogue`, `PhenotypeLibrary`, `CohortGenerator`, `prognos`, HADES) rather than one-off per-task toy tables.
-- **Two-Layer DGP** separating latent clinical biology ($\mathcal{B}$) from healthcare-system observation filters ($\mathcal{O}_s$: `claims`, `gp`, `ehr`, `linked`).
+- **Two-layer data-generating process (DGP)** separating latent clinical biology ($\mathcal{B}$) from healthcare-system observation filters ($\mathcal{O}_s$: insurance `claims`, general practice `gp`, hospital electronic health record `ehr`, and `linked` national registry).
 - **Rao-Blackwellized forward-conditioned ground-truth oracle (`oracle.*`)** kept strictly outside `cdm.*`.
 - **Zero-friction Tier-0 standard vocabulary (`vocab="core"`)** bundled in the wheel, plus an optional **Tier-1 Athena Parquet compiler (`Vocab.athena()`)**.
 

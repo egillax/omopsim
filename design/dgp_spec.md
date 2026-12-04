@@ -95,7 +95,7 @@ $$\text{logit}\,P(A_i = 1 \mid \mathcal{F}_{t^-}) = \gamma_0 + \boldsymbol{\gamm
 
 Layer 2 transforms each patient's continuous latent timeline into OMOP CDM v5.4 / v5.5 tables according to site profile $s$:
 
-| Dimension | `claims` *(Commercial & Medicare claims)* | `gp` *(European primary care)* | `ehr` *(Hospital EHR)* | `linked` *(Linked national registry)* |
+| Dimension | `claims` *(US commercial / Medicare-age claims)* | `gp` *(European general practice)* | `ehr` *(Hospital electronic health record)* | `linked` *(Linked national registry)* |
 |---|---|---|---|---|
 | **Demographics & Privacy** | Commercial 18–64 age cliff (`p90 ≈ 64`, `0` aged 80+) or Medicare 65+ | EU GDPR race suppression (`0%` known race) | Full hospital adult mix + US race/ethnicity | Full national population registry |
 | **`observation_period`** | Closed enrollment spells with churn, multi-spell re-enrollment & orthogonal LTFU floor | Long continuous registration (`p10 ≈ 0.65y`) | Open-world encounter-inferred (`p10 ≈ 0.26y`) | Long closed registration + registry linkage |

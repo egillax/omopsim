@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Benchmarks &amp; Validation — omopsim</title>
-  <meta name="description" content="1,000,000-patient Tier-1 Athena OHDSI validation (dgp_version=2 vs 3), DataQualityDashboard 2.9.1 compliance, CohortMethod, PatientLevelPrediction, and scaling benchmarks." />
+  <meta name="description" content="1,000,000-patient Tier-1 Athena OHDSI validation of the omopsim data-generating process (dgp_version=2 vs 3), DataQualityDashboard 2.9.1 compliance, CohortMethod, PatientLevelPrediction, and scaling benchmarks." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -45,8 +45,8 @@
           <span>Show:</span>
           <button class="seg-btn active" type="button" data-bench-filter="all">All</button>
           <button class="seg-btn" type="button" data-bench-filter="scorecard">1M v2 &rarr; v3 Audit</button>
-          <button class="seg-btn" type="button" data-bench-filter="causal">CohortMethod &amp; PLP</button>
-          <button class="seg-btn" type="button" data-bench-filter="dqd">DQD 2.9.1 &amp; Scaling</button>
+          <button class="seg-btn" type="button" data-bench-filter="causal">CohortMethod &amp; Prediction</button>
+          <button class="seg-btn" type="button" data-bench-filter="dqd">DataQualityDashboard &amp; Scaling</button>
         </div>
       </div>
     </section>
@@ -54,9 +54,9 @@
     <!-- 1. 1M Audit Scorecard -->
     <section class="section" data-bench-group="scorecard">
       <div class="container">
-        <h2>1. 1,000,000-patient Tier-1 Athena audit (<code>dgp_version=2 &rarr; 3</code>)</h2>
+        <h2>1. 1,000,000-patient Tier-1 Athena audit (data-generating process <code>v2 &rarr; v3</code>)</h2>
         <p class="section-lead">
-          Four archetypes (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>) at <code>N = 250,000</code> patients per site with full Athena SNOMED/RxNorm leaf scattering.
+          Four healthcare archetypes (European general practice <code>eu_gp</code>, US commercial insurance claims <code>us_commercial_claims</code>, US Medicare-age claims <code>us_medicare_claims</code>, and hospital electronic health records <code>hospital_ehr</code>) at <code>N = 250,000</code> patients per site with full Athena SNOMED/RxNorm leaf scattering.
         </p>
         <div class="table-wrap">
           <table>
@@ -73,7 +73,7 @@
                 <td>Throughput &amp; size</td>
                 <td>1M generation wall time / Zstd Parquet</td>
                 <td class="num">32.42 s / 5.34 GB</td>
-                <td class="num">36.47 s (27,421 pts/s) / 6.02 GB</td>
+                <td class="num">36.47 s (27,421 patients/s) / 6.02 GB</td>
               </tr>
               <tr>
                 <td>Feature geometry</td>
@@ -83,55 +83,55 @@
               </tr>
               <tr>
                 <td>Feature correlation</td>
-                <td><code>frac(|r| &gt; 0.20)</code> / top-10 eig %</td>
+                <td><code>frac(|r| &gt; 0.20)</code> / top-10 eigenvalue share</td>
                 <td class="num">0.0000 / 5.2%</td>
                 <td class="num">0.0072&ndash;0.0085 / 12.4&ndash;12.9%</td>
               </tr>
               <tr>
                 <td>Clinical breadth</td>
-                <td>Distinct LOINCs / Procedures (all 4 sites)</td>
+                <td>Distinct LOINC labs / Procedures (all 4 sites)</td>
                 <td class="num">10 / ~4</td>
                 <td class="num">40 / 23</td>
               </tr>
               <tr>
                 <td>Claims vitals capture</td>
-                <td>Commercial / Medicare BMI &amp; BP capture</td>
+                <td>Commercial / Medicare-age body mass index &amp; blood pressure capture</td>
                 <td class="num">~100% / ~100%</td>
                 <td class="num">1.7% / 1.2% (GP 93.7%, EHR 90.1%)</td>
               </tr>
               <tr>
-                <td>Demographics &amp; GDPR</td>
-                <td>Commercial p90 age (80+) / EU GP race</td>
+                <td>Demographics &amp; privacy</td>
+                <td>Commercial 90th-percentile age (80+) / European GP race (General Data Protection Regulation)</td>
                 <td class="num">76 (present) / 100%</td>
                 <td class="num">64 (0 aged 80+) / 0.0%</td>
               </tr>
               <tr>
-                <td>ER &amp; secondary IP</td>
-                <td>ER visits/py / T2DM-CHF IP-ER Sens &amp; PPV</td>
+                <td>Emergency &amp; inpatient coding</td>
+                <td>Emergency room visits/person-year / diabetes-heart-failure inpatient sensitivity &amp; positive predictive value</td>
                 <td class="num">0.005&ndash;0.011 / Sens 0.000</td>
-                <td class="num">0.27&ndash;0.89 / Sens 0.25&ndash;0.41, PPV 0.94&ndash;0.98</td>
+                <td class="num">0.27&ndash;0.89 / sensitivity 0.25&ndash;0.41, positive predictive value 0.94&ndash;0.98</td>
               </tr>
               <tr>
-                <td>Agniel (2018) EHR MNAR</td>
-                <td>EHR <code>lab_presence_only</code> AUROC lift (CHF / AMI)</td>
+                <td>Informative EHR lab ordering (Agniel 2018)</td>
+                <td>Hospital EHR lab-presence-only area under the receiver operating characteristic curve (AUROC) lift (heart failure / myocardial infarction)</td>
                 <td class="num">-0.0024 / +0.0010</td>
                 <td class="num">+0.0055 / +0.0026 (Claims ~0)</td>
               </tr>
               <tr>
-                <td>GI Bleed PPV &amp; PLP</td>
-                <td>1-code PPV / EHR PLP AUROC (Cox E/O)</td>
+                <td>Gastrointestinal bleed validity &amp; prediction</td>
+                <td>1-code positive predictive value / EHR AUROC (Cox expected-to-observed ratio)</td>
                 <td class="num">0.146&ndash;0.371 / 0.546 (4.39)</td>
                 <td class="num">0.641&ndash;0.830 / 0.716 (1.13)</td>
               </tr>
               <tr>
                 <td>Empirical calibration</td>
-                <td>Site-TCOs with <code>null_sd &gt; 0.01</code> / NC Type-I</td>
+                <td>Site-comparisons with empirical null SD &gt; 0.01 / negative-control Type-I error</td>
                 <td class="num">7/20 (med 0.000) / 7.6%</td>
                 <td class="num">15/20 (med 0.071) / 3.2%</td>
               </tr>
               <tr>
                 <td>Oracle coverage</td>
-                <td>PLP site &times; outcome cells with exact Oracle</td>
+                <td>Prediction site &times; outcome cells scored against exact Oracle</td>
                 <td class="num">12 / 32</td>
                 <td class="num">32 / 32 (all 8 endpoints)</td>
               </tr>
@@ -144,14 +144,14 @@
     <!-- 2. CohortMethod + PLP -->
     <section class="section section-subtle" data-bench-group="causal">
       <div class="container">
-        <h2>2. Multi-site CohortMethod &amp; multi-task PLP vs. Oracle</h2>
+        <h2>2. Multi-site CohortMethod &amp; PatientLevelPrediction vs. Oracle</h2>
 
-        <h3 style="margin-top: 20px; font-size: 1.05rem;">Pooled random-effects meta-analysis (1:1 PS-matched &amp; empirically calibrated)</h3>
+        <h3 style="margin-top: 20px; font-size: 1.05rem;">Pooled random-effects meta-analysis (1:1 propensity-score matched &amp; empirically calibrated hazard ratios)</h3>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Comparison (True HR)</th>
+                <th>Comparison (True hazard ratio)</th>
                 <th>Estimator</th>
                 <th class="num">v2 Pooled HR [95% CI]</th>
                 <th class="num">v3 Pooled HR [95% CI]</th>
@@ -160,41 +160,41 @@
             </thead>
             <tbody>
               <tr>
-                <td>OA Celecoxib vs NSAID (<code>0.705</code>)</td>
-                <td>Calibrated 1:1 PS</td>
+                <td>Osteoarthritis: celecoxib vs non-selective NSAID (<code>0.705</code>)</td>
+                <td>Calibrated 1:1 matched</td>
                 <td class="num">0.902 [0.847, 0.960]</td>
                 <td class="num">0.839 [0.724, 0.971]</td>
                 <td>4 / 4 sites</td>
               </tr>
               <tr>
-                <td>AFib DOAC vs Warfarin (<code>0.905</code>)</td>
-                <td>Calibrated 1:1 PS</td>
+                <td>Atrial fibrillation: DOAC vs warfarin (<code>0.905</code>)</td>
+                <td>Calibrated 1:1 matched</td>
                 <td class="num">0.938 [0.888, 0.990]</td>
                 <td class="num">0.911 [0.833, 0.997]</td>
                 <td>Covers truth</td>
               </tr>
               <tr>
-                <td>T2DM SGLT2i vs SU (<code>1.000</code>)</td>
-                <td>Calibrated 1:1 PS</td>
+                <td>Type 2 diabetes: SGLT2i vs sulfonylurea (<code>1.000</code>)</td>
+                <td>Calibrated 1:1 matched</td>
                 <td class="num">0.981 [0.908, 1.059]</td>
                 <td class="num">1.021 [0.962, 1.083]</td>
                 <td>Covers truth</td>
               </tr>
               <tr>
-                <td>Custom PC 2&times; confounded (<code>2.000</code>)</td>
-                <td>Crude &rarr; Calibrated PS</td>
+                <td>Custom positive control, 2&times; confounded (<code>2.000</code>)</td>
+                <td>Crude &rarr; Calibrated matched</td>
                 <td class="num">3.742 &rarr; 2.500</td>
                 <td class="num">3.499 &rarr; 2.545</td>
-                <td>Expected residual U bias</td>
+                <td>Expected residual unmeasured bias</td>
               </tr>
             </tbody>
           </table>
         </div>
         <p style="font-size: 0.86rem; color: var(--ink-muted);">
-          Note: After the 1M audit above, <code>htn_class_probs_v3</code> latent weights were calibrated prior to setting <code>DEFAULT_DGP_VERSION = 3</code>, lowering <code>ACEi vs CCB</code> IPTW RR from 1.28 to 1.10 (<code>uc=0.0</code>) / 1.15 (<code>uc=0.5</code>) at observable <code>PS AUC = 0.74</code> (verified at <code>N = 40,000</code>).
+          Note: After the 1M audit above, <code>htn_class_probs_v3</code> latent prescribing weights were calibrated prior to setting <code>DEFAULT_DGP_VERSION = 3</code>, lowering hypertension ACE inhibitor vs calcium channel blocker inverse-probability-weighted risk ratio from 1.28 to 1.10 (zero unmeasured confounding) / 1.15 (moderate unmeasured confounding) at observable propensity score AUROC = 0.74 (verified at <code>N = 40,000</code>).
         </p>
 
-        <h3 style="margin-top: 28px; font-size: 1.05rem;">Hospital EHR internal LASSO LR vs. exact Oracle (<code>N = 250,000</code>, <code>dgp_version=3</code>)</h3>
+        <h3 style="margin-top: 28px; font-size: 1.05rem;">Hospital EHR internal LASSO logistic regression vs. exact Oracle (<code>N = 250,000</code>, <code>dgp_version=3</code>)</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -204,7 +204,7 @@
                 <th class="num">v3 AUROC</th>
                 <th class="num">v3 Oracle AUROC</th>
                 <th class="num">Regret</th>
-                <th class="num">v3 E/O vs Oracle (LR / Cox)</th>
+                <th class="num">v3 Expected/Observed vs Oracle (LR / Cox)</th>
               </tr>
             </thead>
             <tbody>
@@ -227,7 +227,7 @@
       <div class="container">
         <h2>3. OHDSI DataQualityDashboard 2.9.1 &amp; scaling</h2>
 
-        <h3 style="margin-top: 20px; font-size: 1.05rem;">DQD 2.9.1 pass matrix across CDM v5.4 &amp; v5.5 (<code>benchmarks/run_dqd_and_hades.R</code>)</h3>
+        <h3 style="margin-top: 20px; font-size: 1.05rem;">DataQualityDashboard 2.9.1 pass matrix across OMOP CDM v5.4 &amp; v5.5 (<code>benchmarks/run_dqd_and_hades.R</code>)</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -264,7 +264,7 @@
           OHDSI <code>Achilles 1.7.2</code> also executed all default CDM v5.4 analyses on a 5,000-patient GP database with 0 SQL errors (277 analyses, 84 distributions).
         </p>
 
-        <h3 style="margin-top: 28px; font-size: 1.05rem;">Isolated-process scaling &amp; memory (24 vCPUs, <code>gp</code>, CDM v5.5, <code>oracle=True</code>)</h3>
+        <h3 style="margin-top: 28px; font-size: 1.05rem;">Isolated-process scaling &amp; peak memory (resident set size, 24 vCPUs, <code>gp</code>, CDM v5.5, <code>oracle=True</code>)</h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -274,7 +274,7 @@
                 <th class="num">Parquet time</th>
                 <th class="num">Throughput</th>
                 <th class="num">Zstd Parquet</th>
-                <th class="num">Parquet peak RSS</th>
+                <th class="num">Peak memory (RSS)</th>
                 <th class="num">DuckDB load</th>
               </tr>
             </thead>

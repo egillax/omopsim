@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Documentation — omopsim</title>
-  <meta name="description" content="Installation, verified Python/R/CLI recipes, exact API signatures, OMOP CDM and oracle schemas, DGP v3 specification, and vocabulary manifest for omopsim." />
+  <meta name="description" content="Installation, verified Python/R/CLI recipes, exact API signatures, OMOP Common Data Model and oracle schemas, data-generating process (DGP) v3 specification, and vocabulary manifest for omopsim." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -41,7 +41,7 @@
         <a href="#quickstart-sql">DuckDB SQL Recipe</a>
         <div class="toc-group">Python Guide</div>
         <a href="#oracle">Oracle &amp; Causal Truth</a>
-        <a href="#phenotypes-epi">Phenotypes &amp; Epi Truth</a>
+        <a href="#phenotypes-epi">Phenotypes &amp; Epidemiology</a>
         <a href="#networks">Multi-Site Networks</a>
         <a href="#stress-tests">Scenarios &amp; ETL Quirks</a>
         <div class="toc-group">R &amp; CLI</div>
@@ -50,7 +50,7 @@
         <div class="toc-group">Reference</div>
         <a href="#api-reference">Valid Names &amp; Aliases</a>
         <a href="#schemas">CDM &amp; Oracle Schemas</a>
-        <a href="#dgp-vocab">DGP v3 &amp; Vocabulary</a>
+        <a href="#dgp-vocab">Data-Generating Process &amp; Vocab</a>
       </nav>
     </aside>
 
@@ -58,15 +58,15 @@
       <!-- 1. Installation -->
       <section id="install" class="doc-section">
         <h2>Installation <a class="anchor-link" href="#install">#</a></h2>
-        <p>Precompiled <code>abi3</code> wheels (Python 3.11&ndash;3.14) and standalone <code>omopsim-cli</code> binaries for Linux (<code>x86_64</code>, <code>aarch64</code>), macOS (<code>arm64</code>, <code>x86_64</code>), and Windows (<code>x86_64</code>) are published on <a href="https://github.com/egillax/omopsim/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
+        <p>Precompiled <code>abi3</code> Python wheels (Python 3.11&ndash;3.14) and standalone command-line (<code>omopsim-cli</code>) binaries for Linux (<code>x86_64</code>, <code>aarch64</code>), macOS (<code>arm64</code>, <code>x86_64</code>), and Windows (<code>x86_64</code>) are published on <a href="https://github.com/egillax/omopsim/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
 
         <h3>Python</h3>
         <div class="doc-code">
           <button class="copy-btn" type="button" data-copy-target="#c-inst-py">Copy</button>
-          <pre id="c-inst-py"><code># From GitHub source (requires Rust >= 1.85) or prebuilt wheel from GitHub Releases
+          <pre id="c-inst-py"><code># From GitHub source (requires Rust &gt;= 1.85) or prebuilt wheel from GitHub Releases
 pip install git+https://github.com/egillax/omopsim.git
 
-# Optional extras for PostgreSQL ADBC loading and Circe cohorts
+# Optional extras for PostgreSQL bulk loading (Arrow Database Connectivity) and Circe cohorts
 pip install "omopsim[postgresql,cohorts]"
 
 # Local development environment with uv
@@ -84,7 +84,7 @@ omopsimR::omopsimInstallCli()
 omopsimR::omopsimInfo()</code></pre>
         </div>
         <div class="note">
-          <strong>Air-gapped / HPC environments:</strong> Point <code>omopsimInstallCli(baseUrl = "file:///path/to/mirror")</code> at a local directory containing the binary and <code>SHA256SUMS.txt</code>, or set <code>OMOPSIM_CLI=/path/to/omopsim-cli</code>.
+          <strong>Air-gapped / high-performance computing (HPC) environments:</strong> Point <code>omopsimInstallCli(baseUrl = "file:///path/to/mirror")</code> at a local directory containing the binary and <code>SHA256SUMS.txt</code>, or set <code>OMOPSIM_CLI=/path/to/omopsim-cli</code>.
         </div>
       </section>
 
@@ -154,15 +154,15 @@ with sim.generate(oracle=True) as run:
         "cohort_start_date": ["2019-01-01"] * 5,
     }
 
-    # 1. Forward-conditioned competing-risk cumulative incidence (+ MC standard error)
+    # 1. Forward-conditioned competing-risk cumulative incidence (+ Monte Carlo standard error)
     risks = run.oracle.predict_risk(cohort, outcome="ami", horizon_days=730)
     print(risks.column_names)  # includes true_risk, true_risk_se, true_survival, ...
 
-    # 2. Exact structural hazard ratio (fails loudly if non-PH / HTE is enabled)
+    # 2. Exact structural hazard ratio (fails loudly if non-proportional hazards or heterogeneous treatment effects are enabled)
     hr = run.oracle.true_hr("gi_bleed", "celecoxib", "non_selective_nsaid")
     print(f"True structural HR (celecoxib vs nsNSAID -> gi_bleed): {hr:.4f}")
 
-    # 3. Individual counterfactuals Y(1) vs Y(0) and cohort marginal risk difference / ratio
+    # 3. Individual counterfactuals Y(1) vs Y(0) and cohort marginal risk difference, risk ratio, and restricted mean survival time (RMST) difference
     cf = run.oracle.counterfactuals(
         cohort, outcome="gi_bleed",
         treat_1="celecoxib", treat_0="non_selective_nsaid", horizon_days=365,
@@ -205,7 +205,7 @@ with sim.generate(oracle=True) as run:
         "cohort_start_date": [r[1] for r in rows],
     }
 
-    # Exact sensitivity, specificity, PPV, NPV, and index-date lag vs true biological onset
+    # Exact sensitivity, specificity, positive/negative predictive value, and index-date lag
     report = run.oracle.evaluate_phenotype(cohort, true_condition="gi_bleed", mode="person_incident")
     print(report.overall)
 
@@ -255,8 +255,8 @@ re_net = osim.NetworkSimulation.random_effects(
 
       <!-- 6. Stress Tests & ETL Quirks -->
       <section id="stress-tests" class="doc-section">
-        <h2>Custom pathways, SCCS &amp; ETL quirk toggles <a class="anchor-link" href="#stress-tests">#</a></h2>
-        <p>Inject custom target-comparator-outcome (TCO) pathways, self-controlled case series (SCCS) signals, nonlinear biomarker hazards, coding misclassification, or deliberate ETL defects without modifying Rust.</p>
+        <h2>Custom pathways, self-controlled case series &amp; ETL quirks <a class="anchor-link" href="#stress-tests">#</a></h2>
+        <p>Inject custom target-comparator-outcome (TCO) pathways, self-controlled case series (SCCS) signals, nonlinear biomarker hazards, coding misclassification, or deliberate extract-transform-load (ETL) defects without modifying Rust.</p>
         <div class="doc-code">
           <button class="copy-btn" type="button" data-copy-target="#c-stress">Copy</button>
           <pre id="c-stress"><code>import omopsim as osim
@@ -445,12 +445,12 @@ omopsim-cli info</code></pre>
                 <td><code>concept</code>, <code>vocabulary</code>, <code>domain</code>, <code>concept_class</code>, <code>concept_relationship</code>, <code>relationship</code>, <code>concept_synonym</code>, <code>concept_ancestor</code>, <code>drug_strength</code> (+ v5.5: <code>pack_content</code>, <code>concept_metadata</code>, <code>concept_relationship_metadata</code>)</td>
               </tr>
               <tr>
-                <td><strong>Structural stubs</strong> (empty, DQD-compliant)</td>
+                <td><strong>Structural stubs</strong> (empty, DataQualityDashboard-compliant)</td>
                 <td><code>device_exposure</code>, <code>specimen</code>, <code>note</code>, <code>note_nlp</code>, <code>cost</code>, <code>dose_era</code>, <code>episode</code>, <code>episode_event</code>, <code>fact_relationship</code>, <code>metadata</code>, <code>source_to_concept_map</code>, <code>cohort</code>, <code>cohort_definition</code></td>
               </tr>
               <tr>
                 <td><strong>Isolated Oracle sidecar</strong> (<code>oracle.*</code>)</td>
-                <td><code>oracle_person</code> (demographics, <code>true_death_date</code>, <code>u1..u5</code>, <code>u_unobs</code>, <code>u_unobs_2..4</code>, deprivation, care-seeking, adherence PDC, provider IVs), <code>oracle_disease_onset</code>, <code>oracle_treatment</code>, <code>oracle_metadata</code>, optional <code>oracle_coded_event</code></td>
+                <td><code>oracle_person</code> (demographics, <code>true_death_date</code>, latent factors <code>u1..u5</code>, unmeasured confounders <code>u_unobs</code> and <code>u_unobs_2..4</code>, deprivation, care-seeking, adherence proportion of days covered, provider instrumental variables), <code>oracle_disease_onset</code>, <code>oracle_treatment</code>, <code>oracle_metadata</code>, optional <code>oracle_coded_event</code></td>
               </tr>
             </tbody>
           </table>
@@ -459,14 +459,14 @@ omopsim-cli info</code></pre>
 
       <!-- 11. DGP & Vocab -->
       <section id="dgp-vocab" class="doc-section">
-        <h2>DGP v3 &amp; 2-tier vocabulary licensing <a class="anchor-link" href="#dgp-vocab">#</a></h2>
+        <h2>Data-generating process (DGP v3) &amp; 2-tier vocabulary <a class="anchor-link" href="#dgp-vocab">#</a></h2>
         <p>Full mathematical equations and architecture decisions live in the repository design docs: <a href="https://github.com/egillax/omopsim/blob/main/design/dgp_spec.md" target="_blank" rel="noopener"><code>design/dgp_spec.md</code></a>, <a href="https://github.com/egillax/omopsim/blob/main/design/architecture.md" target="_blank" rel="noopener"><code>design/architecture.md</code></a>, and <a href="https://github.com/egillax/omopsim/blob/main/design/vocab_manifest.md" target="_blank" rel="noopener"><code>design/vocab_manifest.md</code></a>.</p>
         <ul>
-          <li><strong>Tier-0 <code>Vocab.core()</code> (default, 80 KB bundled):</strong> 1,723 concepts (513 verified Athena non-custom concepts across OHDSI Apache-2.0 structural tables, NLM public-domain RxNorm + <code>drug_strength</code>, Regenstrief LOINC &amp; UCUM, US public-domain ICD-10-CM/9-CM, clean-room anchor SNOMED rows, and 1,210 local <code>omopsim_bg</code> concepts). Zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution.</li>
+          <li><strong>Tier-0 <code>Vocab.core()</code> (default, 80 KB bundled):</strong> 1,723 concepts (513 verified Athena non-custom concepts across OHDSI Apache-2.0 structural tables, NLM public-domain RxNorm + <code>drug_strength</code>, Regenstrief LOINC &amp; UCUM, US public-domain ICD-10-CM/ICD-9-CM, clean-room anchor SNOMED rows, and 1,210 local <code>omopsim_bg</code> concepts). Zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution.</li>
           <li><strong>Tier-1 <code>Vocab.athena(path)</code>:</strong> Compiles a user-supplied Athena download into Zstd Parquet with granular SNOMED leaf scattering and full WHO ATC support.</li>
         </ul>
         <div class="note note-warn">
-          <strong>Disclaimer:</strong> All databases generated by <code>omopsim</code> are purely synthetic and intended solely for methods benchmarking, software verification, and teaching&mdash;never clinical evidence.
+          <strong>Disclaimer:</strong> All databases generated by <code>omopsim</code> are purely synthetic with zero protected health information (PHI), and are intended solely for methods benchmarking, software verification, and teaching&mdash;never clinical evidence.
         </div>
       </section>
     </article>
