@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Validation &amp; Benchmarks — omopsim</title>
+  <title>Validation &amp; Benchmarks | omopsim</title>
   <meta name="description" content="OHDSI DataQualityDashboard 2.9.1 compliance, 1,000,000-patient multi-site Athena observational realism, CohortMethod and PatientLevelPrediction validation against Oracle ground truth, and CPU scaling benchmarks for omopsim." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <script>(function(){try{var s=localStorage.getItem("omopsim-theme");var d=window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches;document.documentElement.setAttribute("data-theme",s||(d?"dark":"light"));}catch(e){}})();</script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="assets/style.css" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="assets/style.css?v=2" />
 </head>
 <body>
   <header class="site-header">
@@ -23,7 +23,7 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="dgp.html">DGP</a>
-        <a href="docs.html">Documentation</a>
+        <a href="docs.html">Docs</a>
         <a href="benchmarks.html" class="active">Benchmarks</a>
       </nav>
       <div class="nav-actions">
@@ -34,7 +34,7 @@
           <div class="mobile-drawer">
             <a href="index.html">Overview</a>
             <a href="dgp.html">DGP</a>
-            <a href="docs.html">Documentation</a>
+            <a href="docs.html">Docs</a>
             <a href="benchmarks.html" class="active">Benchmarks</a>
             <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
           </div>
@@ -43,143 +43,134 @@
     </div>
   </header>
 
-  <main>
-    <section class="section">
-      <div class="container">
-        <div class="kicker">Reproducible evaluation &middot; benchmarks/</div>
-        <h1 class="mt-0 mb-1">Validation &amp; scaling benchmarks</h1>
-        <p class="section-lead mb-1">
-          Evaluated across four pillars using real OHDSI packages (<code>DataQualityDashboard 2.9.1</code>, <code>Achilles 1.7.2</code>, <code>CohortMethod</code>, <code>EmpiricalCalibration</code>, <code>PatientLevelPrediction</code>) and isolated-process scaling scripts in <a href="https://github.com/egillax/omopsim/tree/main/benchmarks" target="_blank" rel="noopener"><code>benchmarks/</code></a>.
-        </p>
-        <nav class="jump-bar" aria-label="Benchmark sections">
-          <a class="jump-link" href="#compliance">1. Schema Compliance</a>
-          <a class="jump-link" href="#realism">2. 1M Observational Realism</a>
-          <a class="jump-link" href="#oracle-validity">3. Causal &amp; Prediction vs. Oracle</a>
-          <a class="jump-link" href="#scaling">4. Scaling &amp; Memory</a>
-        </nav>
-      </div>
+  <main class="container page-main">
+    <section class="page-sec">
+      <h1>Validation and scaling benchmarks</h1>
+      <p class="lead">
+        Evaluated across four areas using OHDSI packages (<code>DataQualityDashboard 2.9.1</code>, <code>Achilles 1.7.2</code>, <code>CohortMethod</code>, <code>EmpiricalCalibration</code>, <code>PatientLevelPrediction</code>) and isolated-process scaling scripts in <a href="https://github.com/egillax/omopsim/tree/main/benchmarks" target="_blank" rel="noopener"><code>benchmarks/</code></a>.
+      </p>
+      <ul class="jump-list" aria-label="Benchmark sections">
+        <li><a href="#compliance">1. Schema compliance</a></li>
+        <li><a href="#realism">2. 1M observational realism</a></li>
+        <li><a href="#oracle-validity">3. Causal &amp; prediction vs. Oracle</a></li>
+        <li><a href="#scaling">4. CPU scaling &amp; memory</a></li>
+      </ul>
     </section>
 
     <!-- 1. Schema Compliance -->
-    <section id="compliance" class="section section-subtle">
-      <div class="container">
-        <h2>1. Schema compliance (OHDSI DataQualityDashboard &amp; Achilles)</h2>
-        <p class="section-lead">
-          Executed on DuckDB databases built directly with <code>Simulation(...).generate(...).to_duckdb(...)</code> using bundled <code>Vocab.core()</code> (<code>N = 2,000</code> per site &times; CDM version via <code>benchmarks/run_dqd_and_hades.R</code>).
-        </p>
+    <section id="compliance" class="page-sec">
+      <h2>1. Schema compliance (OHDSI DataQualityDashboard &amp; Achilles)</h2>
+      <p>
+        Executed on DuckDB databases built with <code>Simulation(...).generate(...).to_duckdb(...)</code> using bundled <code>Vocab.core()</code> (N = 2,000 per site &times; CDM version via <code>benchmarks/run_dqd_and_hades.R</code>).
+      </p>
 
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>OMOP CDM version (<code>cdm_version_concept_id</code>)</th>
-                <th class="num">gp</th>
-                <th class="num">claims</th>
-                <th class="num">ehr</th>
-                <th class="num">linked</th>
-                <th class="num">Failed / SQL errors</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>CDM v5.4 (<code>756265</code>)</td>
-                <td class="num">1,271 / 1,271</td>
-                <td class="num">1,309 / 1,309</td>
-                <td class="num">1,271 / 1,271</td>
-                <td class="num">1,309 / 1,309</td>
-                <td class="num">0 / 0</td>
-              </tr>
-              <tr>
-                <td>CDM v5.5 (<code>902984</code>)</td>
-                <td class="num">1,285 / 1,285</td>
-                <td class="num">1,323 / 1,323</td>
-                <td class="num">1,285 / 1,285</td>
-                <td class="num">1,323 / 1,323</td>
-                <td class="num">0 / 0</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p class="small muted">
-          All 10,376 evaluated DataQualityDashboard 2.9.1 checks passed (100.0%). OHDSI <code>Achilles 1.7.2</code> also executed all default CDM v5.4 analyses on a 5,000-patient GP database with 0 SQL errors (277 analyses, 84 distributions).
-        </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>OMOP CDM version (<code>cdm_version_concept_id</code>)</th>
+              <th class="num">gp</th>
+              <th class="num">claims</th>
+              <th class="num">ehr</th>
+              <th class="num">linked</th>
+              <th class="num">Failed / SQL errors</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>CDM v5.4 (756265)</td>
+              <td class="num">1,271 / 1,271</td>
+              <td class="num">1,309 / 1,309</td>
+              <td class="num">1,271 / 1,271</td>
+              <td class="num">1,309 / 1,309</td>
+              <td class="num">0 / 0</td>
+            </tr>
+            <tr>
+              <td>CDM v5.5 (902984)</td>
+              <td class="num">1,285 / 1,285</td>
+              <td class="num">1,323 / 1,323</td>
+              <td class="num">1,285 / 1,285</td>
+              <td class="num">1,323 / 1,323</td>
+              <td class="num">0 / 0</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
+      <p class="small muted">
+        All 10,376 evaluated DataQualityDashboard 2.9.1 checks passed (100.0%). OHDSI <code>Achilles 1.7.2</code> also executed all default CDM v5.4 analyses on a 5,000-patient GP database with 0 SQL errors (277 analyses, 84 distributions).
+      </p>
     </section>
 
     <!-- 2. Observational Realism -->
-    <section id="realism" class="section">
-      <div class="container">
-        <h2>2. 1,000,000-patient observational realism (Tier-1 Athena)</h2>
-        <p class="section-lead">
-          Synthetic datasets often look valid on schema checks yet fail as realistic method benchmarks—for example, when codes are independent noise, vitals appear identically in claims and EHR, or diagnosis codes have unrealistically high specificity. The table below summarizes empirical properties measured across a 4-site &times; 250,000-patient federated network (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>) compiled with Tier-1 Athena leaf scattering, and why each property matters when evaluating observational methods.
-        </p>
+    <section id="realism" class="page-sec">
+      <h2>2. 1,000,000-patient observational realism (Tier-1 Athena)</h2>
+      <p>
+        Schema checks alone do not verify realistic method behavior (for instance, when codes are independent noise, vitals appear identically in claims and EHR, or diagnosis codes have unrealistically high specificity). The table below summarizes empirical properties measured across a 4-site &times; 250,000-patient federated network (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>) compiled with Tier-1 Athena leaf scattering.
+      </p>
 
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Property</th>
-                <th>Measured in <code>omopsim</code> (1M Tier-1 Athena)</th>
-                <th>Why it matters for method benchmarking</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Correlated comorbidity structure</strong></td>
-                <td>Top-10 principal components explain <code>12.4&ndash;12.9%</code> of variance across the top 300 features (effective rank ratio <code>0.76&ndash;0.78</code>, vs. ~5% / ~0.97 under independent codes).</td>
-                <td>Real conditions, drugs, and labs cluster around shared patient pathophysiology; collinearity stresses regularized regression and large-scale propensity score models.</td>
-              </tr>
-              <tr>
-                <td><strong>Multi-domain clinical coverage</strong></td>
-                <td>Scattered SNOMED condition leaves plus <code>65</code> structured RxNorm drug classes, <code>40</code> coupled longitudinal LOINC lab/vital panels, and <code>23</code> diagnostic/inpatient procedures.</td>
-                <td>Exercises conditions, drug eras, numeric measurements, visits, and procedures together in one database rather than single-domain toy fixtures.</td>
-              </tr>
-              <tr>
-                <td><strong>Claims vs. clinical vitals capture</strong></td>
-                <td>BMI/BP recorded for <code>1.2&ndash;1.7%</code> of patients in claims vs. <code>93.7%</code> in GP and <code>90.1%</code> in hospital EHR.</td>
-                <td>Insurance claims rarely capture routine vitals; tests whether models trained on EHR/GP vitals degrade or adapt when transported to claims.</td>
-              </tr>
-              <tr>
-                <td><strong>Cross-site demographic &amp; missingness shift</strong></td>
-                <td>Commercial claims 90th-percentile age is <code>64</code> (<code>0</code> aged 80+); European GP records <code>0.0%</code> known race (<code>race_concept_id = 0</code>) while US sites populate race.</td>
-                <td>Mirrors real transatlantic OHDSI networks: working-age commercial insurance drop-off at 65, and European primary-care databases where race is routinely uncollected.</td>
-              </tr>
-              <tr>
-                <td><strong>Emergency &amp; inpatient-only coding</strong></td>
-                <td>ER rate <code>0.27&ndash;0.89</code> visits/person-year; inpatient/ER-only diabetes and heart failure definitions yield PPV <code>0.94&ndash;0.98</code> and sensitivity <code>0.25&ndash;0.41</code>.</td>
-                <td>Most chronic disease is managed outpatient, so inpatient-restricted definitions trade lower sensitivity for high PPV—reproducing real phenotype trade-offs.</td>
-              </tr>
-              <tr>
-                <td><strong>Informative acute lab ordering</strong><br/><span class="small muted">(Agniel et al., <em>BMJ</em> 2018)</span></td>
-                <td>Adding lab-order presence alone (without numeric values) lifts hospital EHR AUROC by <code>+0.0055</code> (CHF) and <code>+0.0026</code> (AMI), vs. <code>~0</code> in claims.</td>
-                <td>Clinicians order acute workup panels when deterioration is suspected, so ordering itself predicts outcomes in hospital EHRs; inpatient labs are bundled into hospital facility claims rather than itemized individually, creating realistic EHR-to-claims transport failure.</td>
-              </tr>
-              <tr>
-                <td><strong>Outcome phenotype misclassification</strong></td>
-                <td>1-code GI bleed PPV is <code>0.64&ndash;0.83</code> across sites, rising to <code>0.93&ndash;0.97</code> when restricted to inpatient/ER encounters.</td>
-                <td>Outpatient single-code definitions mix true events with rule-out/coding noise, letting researchers quantify bias from imperfect phenotypes vs. stricter definitions.</td>
-              </tr>
-              <tr>
-                <td><strong>Negative-control residual bias</strong></td>
-                <td><code>15/20</code> site-comparisons show non-zero empirical null spread (median SD <code>0.071</code>); empirical calibration brings negative-control Type-I error to <code>3.2%</code>.</td>
-                <td>A realistic benchmark must exhibit measurable residual confounding across exact-null outcomes so empirical calibration can be tested meaningfully (not trivially zero).</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>Measured in <code>omopsim</code> (1M Tier-1 Athena)</th>
+              <th>Why it matters for method benchmarking</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Correlated comorbidity structure</strong></td>
+              <td>Top-10 principal components explain 12.4&ndash;12.9% of variance across the top 300 features (effective rank ratio 0.76&ndash;0.78, vs. ~5% / ~0.97 under independent codes).</td>
+              <td>Real conditions, drugs, and labs cluster around shared patient pathophysiology; collinearity stresses regularized regression and large-scale propensity score models.</td>
+            </tr>
+            <tr>
+              <td><strong>Multi-domain clinical coverage</strong></td>
+              <td>Scattered SNOMED condition leaves plus 65 structured RxNorm drug classes, 40 coupled longitudinal LOINC lab/vital panels, and 23 diagnostic/inpatient procedures.</td>
+              <td>Exercises conditions, drug eras, numeric measurements, visits, and procedures together in one database rather than single-domain toy fixtures.</td>
+            </tr>
+            <tr>
+              <td><strong>Claims vs. clinical vitals capture</strong></td>
+              <td>BMI/BP recorded for 1.2&ndash;1.7% of patients in claims vs. 93.7% in GP and 90.1% in hospital EHR.</td>
+              <td>Insurance claims rarely capture routine vitals; tests whether models trained on EHR/GP vitals degrade or adapt when transported to claims.</td>
+            </tr>
+            <tr>
+              <td><strong>Cross-site demographic &amp; missingness shift</strong></td>
+              <td>Commercial claims 90th-percentile age is 64 (0 aged 80+); European GP records 0.0% known race (<code>race_concept_id = 0</code>) while US sites populate race.</td>
+              <td>Mirrors real transatlantic OHDSI networks: working-age commercial insurance drop-off at 65, and European primary-care databases where race is routinely uncollected.</td>
+            </tr>
+            <tr>
+              <td><strong>Emergency &amp; inpatient-only coding</strong></td>
+              <td>ER rate 0.27&ndash;0.89 visits/person-year; inpatient/ER-only diabetes and heart failure definitions yield PPV 0.94&ndash;0.98 and sensitivity 0.25&ndash;0.41.</td>
+              <td>Most chronic disease is managed outpatient, so inpatient-restricted definitions trade lower sensitivity for high PPV, reproducing real phenotype trade-offs.</td>
+            </tr>
+            <tr>
+              <td><strong>Informative acute lab ordering</strong><br/><span class="small muted">(Agniel et al., <em>BMJ</em> 2018)</span></td>
+              <td>Adding lab-order presence alone (without numeric values) lifts hospital EHR AUROC by +0.0055 (CHF) and +0.0026 (AMI), vs. ~0 in claims.</td>
+              <td>Clinicians order acute workup panels when deterioration is suspected, so ordering itself predicts outcomes in hospital EHRs; inpatient labs are bundled into hospital facility claims rather than itemized individually, creating realistic EHR-to-claims transport failure.</td>
+            </tr>
+            <tr>
+              <td><strong>Outcome phenotype misclassification</strong></td>
+              <td>1-code GI bleed PPV is 0.64&ndash;0.83 across sites, rising to 0.93&ndash;0.97 when restricted to inpatient/ER encounters.</td>
+              <td>Outpatient single-code definitions mix true events with rule-out and coding noise, letting researchers quantify bias from imperfect phenotypes vs. stricter definitions.</td>
+            </tr>
+            <tr>
+              <td><strong>Negative-control residual bias</strong></td>
+              <td>15/20 site-comparisons show non-zero empirical null spread (median SD 0.071); empirical calibration brings negative-control Type-I error to 3.2%.</td>
+              <td>A realistic benchmark must exhibit measurable residual confounding across exact-null outcomes so empirical calibration can be tested meaningfully (not trivially zero).</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
     <!-- 3. Causal & Prediction Validity vs. Oracle -->
-    <section id="oracle-validity" class="section section-subtle">
-      <div class="container">
-        <h2>3. Causal &amp; prediction validity against Oracle truth</h2>
-        <p class="section-lead">
-          Because the generative hazard kernels are known, <code>omopsim</code> enables direct evaluation of causal estimators (bias, CI coverage, empirical calibration) and prediction models (AUROC regret = <code>Oracle AUROC &minus; Model AUROC</code>).
-        </p>
+    <section id="oracle-validity" class="page-sec">
+      <h2>3. Causal and prediction validity against Oracle truth</h2>
+      <p>
+        Because the generative hazard kernels are known, <code>omopsim</code> enables direct evaluation of causal estimators (bias, CI coverage, empirical calibration) and prediction models (AUROC regret = Oracle AUROC &minus; Model AUROC).
+      </p>
 
-        <!-- SVG Chart 1: CohortMethod Forest Plot -->
-        <div class="figure-box">
+      <div class="figure">
           <div class="legend-row">
             <span class="legend-swatch"><span class="dot dot-oracle"></span> True structural HR (Oracle)</span>
             <span class="legend-swatch"><span class="dot dot-cdm"></span> Calibrated PS-matched HR (95% CI)</span>
@@ -194,45 +185,45 @@
               <line x1="720" y1="22" x2="720" y2="190" stroke="var(--border)" stroke-width="1"/>
               <line x1="250" y1="190" x2="730" y2="190" stroke="var(--ink-muted)" stroke-width="1"/>
 
-              <text x="246" y="208" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.5</text>
-              <text x="401" y="208" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">1.0</text>
-              <text x="556" y="208" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">2.0</text>
-              <text x="711" y="208" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">4.0</text>
-              <text x="442" y="222" fill="var(--ink-muted)" font-family="IBM Plex Sans, sans-serif" font-size="11">Hazard Ratio (log scale)</text>
+              <text x="246" y="208" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.5</text>
+              <text x="401" y="208" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">1.0</text>
+              <text x="556" y="208" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">2.0</text>
+              <text x="711" y="208" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">4.0</text>
+              <text x="442" y="222" fill="var(--ink-muted)" font-family="Source Sans 3, sans-serif" font-size="11">Hazard Ratio (log scale)</text>
 
               <!-- Row 1: OA Celecoxib vs NSAID (1M 4-site): true 0.705 (x=332), cal 0.839 [0.724, 0.971] (x=371 [338, 403]) -->
-              <text x="8" y="48" fill="var(--ink)" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="500">OA: Celecoxib vs. nsNSAID</text>
-              <text x="8" y="63" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
+              <text x="8" y="48" fill="var(--ink)" font-family="Source Sans 3, sans-serif" font-size="12" font-weight="500">OA: Celecoxib vs. nsNSAID</text>
+              <text x="8" y="63" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
               <line x1="332" y1="35" x2="332" y2="63" stroke="var(--oracle)" stroke-width="2.2"/>
               <line x1="338" y1="49" x2="403" y2="49" stroke="var(--accent)" stroke-width="2.4"/>
               <circle cx="371" cy="49" r="5" fill="var(--accent)"/>
-              <text x="742" y="53" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11">0.84 [0.72, 0.97]</text>
+              <text x="742" y="53" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">0.84 [0.72, 0.97]</text>
 
               <!-- Row 2: AFib DOAC vs Warfarin (1M): true 0.905 (x=388), cal 0.911 [0.833, 0.997] (x=389 [369, 409]) -->
-              <text x="8" y="92" fill="var(--ink)" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="500">AFib: DOAC vs. Warfarin</text>
-              <text x="8" y="107" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
+              <text x="8" y="92" fill="var(--ink)" font-family="Source Sans 3, sans-serif" font-size="12" font-weight="500">AFib: DOAC vs. Warfarin</text>
+              <text x="8" y="107" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
               <line x1="388" y1="79" x2="388" y2="107" stroke="var(--oracle)" stroke-width="2.2"/>
               <line x1="369" y1="93" x2="409" y2="93" stroke="var(--accent)" stroke-width="2.4"/>
               <circle cx="389" cy="93" r="5" fill="var(--accent)"/>
-              <text x="742" y="97" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11">0.91 [0.83, 1.00]</text>
+              <text x="742" y="97" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">0.91 [0.83, 1.00]</text>
 
               <!-- Row 3: T2DM SGLT2i vs SU (1M): true 1.000 (x=410), cal 1.021 [0.962, 1.083] (x=415 [401, 428]) -->
-              <text x="8" y="136" fill="var(--ink)" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="500">T2DM: SGLT2i vs. Sulfonylurea</text>
-              <text x="8" y="151" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
+              <text x="8" y="136" fill="var(--ink)" font-family="Source Sans 3, sans-serif" font-size="12" font-weight="500">T2DM: SGLT2i vs. Sulfonylurea</text>
+              <text x="8" y="151" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">1M Athena · 4-site calibrated</text>
               <line x1="410" y1="123" x2="410" y2="151" stroke="var(--oracle)" stroke-width="2.2"/>
               <line x1="401" y1="137" x2="428" y2="137" stroke="var(--accent)" stroke-width="2.4"/>
               <circle cx="415" cy="137" r="5" fill="var(--accent)"/>
-              <text x="742" y="141" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11">1.02 [0.96, 1.08]</text>
+              <text x="742" y="141" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">1.02 [0.96, 1.08]</text>
 
               <!-- Row 4: Strong unmeasured confounding stress test (40k GP): true 0.705 (x=332), uncal 1.81 [0.83, 4.25] (x=543 [369, 730]), cal 1.49 [0.66, 3.40] (x=500 [317, 684]) -->
-              <text x="8" y="172" fill="var(--ink)" font-family="IBM Plex Sans, sans-serif" font-size="12" font-weight="500">OA: Strong U=1.0 stress test</text>
-              <text x="8" y="186" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10">40k GP · uncal &rarr; calibrated</text>
+              <text x="8" y="172" fill="var(--ink)" font-family="Source Sans 3, sans-serif" font-size="12" font-weight="500">OA: Strong U=1.0 stress test</text>
+              <text x="8" y="186" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10">40k GP · uncal &rarr; calibrated</text>
               <line x1="332" y1="160" x2="332" y2="188" stroke="var(--oracle)" stroke-width="2.2"/>
               <line x1="369" y1="168" x2="725" y2="168" stroke="var(--ink-muted)" stroke-width="1.6" stroke-dasharray="3 2"/>
               <circle cx="543" cy="168" r="4" fill="var(--ink-muted)"/>
               <line x1="317" y1="181" x2="684" y2="181" stroke="var(--accent)" stroke-width="2.4"/>
               <circle cx="500" cy="181" r="5" fill="var(--accent)"/>
-              <text x="742" y="178" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11">1.49 [0.66, 3.40]</text>
+              <text x="742" y="178" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11">1.49 [0.66, 3.40]</text>
             </svg>
           </div>
           <div class="figure-caption">
@@ -240,8 +231,7 @@
           </div>
         </div>
 
-        <!-- SVG Chart 2: EHR PLP AUROC Dumbbell Chart -->
-        <div class="figure-box">
+        <div class="figure">
           <div class="legend-row">
             <span class="legend-swatch"><span class="dot dot-cdm"></span> LASSO logistic regression AUROC (<code>PatientLevelPrediction</code>)</span>
             <span class="legend-swatch"><span class="dot dot-oracle"></span> Bayes-optimal Oracle ceiling AUROC</span>
@@ -258,74 +248,74 @@
               <line x1="710" y1="18" x2="710" y2="232" stroke="var(--border)" stroke-width="1"/>
               <line x1="200" y1="232" x2="710" y2="232" stroke="var(--ink-muted)" stroke-width="1"/>
 
-              <text x="188" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.65</text>
-              <text x="273" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.70</text>
-              <text x="358" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.75</text>
-              <text x="443" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.80</text>
-              <text x="528" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.85</text>
-              <text x="613" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.90</text>
-              <text x="698" y="250" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="11">0.95</text>
-              <text x="410" y="266" fill="var(--ink-muted)" font-family="IBM Plex Sans, sans-serif" font-size="11">AUROC (Hospital EHR, N = 250,000)</text>
+              <text x="188" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.65</text>
+              <text x="273" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.70</text>
+              <text x="358" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.75</text>
+              <text x="443" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.80</text>
+              <text x="528" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.85</text>
+              <text x="613" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.90</text>
+              <text x="698" y="250" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="11">0.95</text>
+              <text x="410" y="266" fill="var(--ink-muted)" font-family="Source Sans 3, sans-serif" font-size="11">AUROC (Hospital EHR, N = 250,000)</text>
 
               <!-- dementia: 0.8963 (x=619) -> 0.9171 (x=654) regret 0.0208 -->
-              <text x="12" y="39" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">dementia</text>
+              <text x="12" y="39" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">dementia</text>
               <line x1="619" y1="35" x2="654" y2="35" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="619" cy="35" r="5" fill="var(--accent)"/>
               <circle cx="654" cy="35" r="5" fill="var(--oracle)"/>
-              <text x="728" y="39" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.021 (0.896 / 0.917)</text>
+              <text x="716" y="39" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.021 (0.896 / 0.917)</text>
 
               <!-- sepsis: 0.8324 (x=510) -> 0.8699 (x=574) regret 0.0375 -->
-              <text x="12" y="65" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">sepsis</text>
+              <text x="12" y="65" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">sepsis</text>
               <line x1="510" y1="61" x2="574" y2="61" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="510" cy="61" r="5" fill="var(--accent)"/>
               <circle cx="574" cy="61" r="5" fill="var(--oracle)"/>
-              <text x="728" y="65" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.038 (0.832 / 0.870)</text>
+              <text x="716" y="65" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.038 (0.832 / 0.870)</text>
 
               <!-- ami: 0.8199 (x=489) -> 0.8543 (x=547) regret 0.0345 -->
-              <text x="12" y="91" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">ami</text>
+              <text x="12" y="91" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">ami</text>
               <line x1="489" y1="87" x2="547" y2="87" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="489" cy="87" r="5" fill="var(--accent)"/>
               <circle cx="547" cy="87" r="5" fill="var(--oracle)"/>
-              <text x="728" y="91" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.035 (0.820 / 0.854)</text>
+              <text x="716" y="91" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.035 (0.820 / 0.854)</text>
 
               <!-- stroke: 0.8092 (x=471) -> 0.8585 (x=554) regret 0.0493 -->
-              <text x="12" y="117" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">stroke</text>
+              <text x="12" y="117" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">stroke</text>
               <line x1="471" y1="113" x2="554" y2="113" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="471" cy="113" r="5" fill="var(--accent)"/>
               <circle cx="554" cy="113" r="5" fill="var(--oracle)"/>
-              <text x="728" y="117" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.049 (0.809 / 0.859)</text>
+              <text x="716" y="117" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.049 (0.809 / 0.859)</text>
 
               <!-- chf: 0.7780 (x=418) -> 0.8258 (x=499) regret 0.0478 -->
-              <text x="12" y="143" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">chf</text>
+              <text x="12" y="143" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">chf</text>
               <line x1="418" y1="139" x2="499" y2="139" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="418" cy="139" r="5" fill="var(--accent)"/>
               <circle cx="499" cy="139" r="5" fill="var(--oracle)"/>
-              <text x="728" y="143" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.048 (0.778 / 0.826)</text>
+              <text x="716" y="143" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.048 (0.778 / 0.826)</text>
 
               <!-- nausea: 0.7253 (x=328) -> 0.8640 (x=564) regret 0.1387 -->
-              <text x="12" y="169" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">nausea</text>
+              <text x="12" y="169" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">nausea</text>
               <line x1="328" y1="165" x2="564" y2="165" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="328" cy="165" r="5" fill="var(--accent)"/>
               <circle cx="564" cy="165" r="5" fill="var(--oracle)"/>
-              <text x="728" y="169" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.139 (0.725 / 0.864)</text>
+              <text x="716" y="169" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.139 (0.725 / 0.864)</text>
 
               <!-- gi_bleed: 0.7155 (x=311) -> 0.7904 (x=439) regret 0.0749 -->
-              <text x="12" y="195" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">gi_bleed</text>
+              <text x="12" y="195" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">gi_bleed</text>
               <line x1="311" y1="191" x2="439" y2="191" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="311" cy="191" r="5" fill="var(--accent)"/>
               <circle cx="439" cy="191" r="5" fill="var(--oracle)"/>
-              <text x="728" y="195" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.075 (0.716 / 0.790)</text>
+              <text x="716" y="195" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.075 (0.716 / 0.790)</text>
 
               <!-- ckd: 0.7069 (x=297) -> 0.7808 (x=422) regret 0.0739 -->
-              <text x="12" y="221" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11.5">ckd</text>
+              <text x="12" y="221" fill="var(--ink)" font-family="JetBrains Mono, monospace" font-size="11.5">ckd</text>
               <line x1="297" y1="217" x2="422" y2="217" stroke="var(--border-strong)" stroke-width="2.5"/>
               <circle cx="297" cy="217" r="5" fill="var(--accent)"/>
               <circle cx="422" cy="217" r="5" fill="var(--oracle)"/>
-              <text x="728" y="221" fill="var(--ink-muted)" font-family="IBM Plex Mono, monospace" font-size="10.5">&Delta; 0.074 (0.707 / 0.781)</text>
+              <text x="716" y="221" fill="var(--ink-muted)" font-family="JetBrains Mono, monospace" font-size="10.5">&Delta; 0.074 (0.707 / 0.781)</text>
             </svg>
           </div>
           <div class="figure-caption">
-            Figure 2. Hospital EHR internal validation (<code>N = 250,000</code>, Tier-1 Athena) comparing regularized logistic regression against the Bayes-optimal Oracle risk ceiling. <code>&Delta;</code> denotes AUROC regret (<code>Oracle AUROC &minus; Model AUROC</code>).
+            Figure 2. Hospital EHR internal validation (N = 250,000, Tier-1 Athena) comparing regularized logistic regression against the Bayes-optimal Oracle risk ceiling. &Delta; denotes AUROC regret (Oracle AUROC &minus; Model AUROC).
           </div>
         </div>
 
@@ -345,26 +335,24 @@
               <tr><td><code>stroke</code></td><td class="num">0.8092</td><td class="num">0.8585</td><td class="num">0.0493</td><td class="num">0.714 / 1.027</td></tr>
               <tr><td><code>gi_bleed</code></td><td class="num">0.7155</td><td class="num">0.7904</td><td class="num">0.0749</td><td class="num">0.804 / 1.130</td></tr>
               <tr><td><code>chf</code></td><td class="num">0.7780</td><td class="num">0.8258</td><td class="num">0.0478</td><td class="num">0.869 / 1.210</td></tr>
-              <tr><td><code>ckd</code></td><td class="num">0.7069</td><td class="num">0.7808</td><td class="num">0.0739</td><td class="num">0.644 / &mdash;</td></tr>
-              <tr><td><code>dementia</code></td><td class="num">0.8963</td><td class="num">0.9171</td><td class="num">0.0208</td><td class="num">0.880 / &mdash;</td></tr>
-              <tr><td><code>nausea</code></td><td class="num">0.7253</td><td class="num">0.8640</td><td class="num">0.1387</td><td class="num">0.639 / &mdash;</td></tr>
-              <tr><td><code>sepsis</code></td><td class="num">0.8324</td><td class="num">0.8699</td><td class="num">0.0375</td><td class="num">0.708 / &mdash;</td></tr>
+              <tr><td><code>ckd</code></td><td class="num">0.7069</td><td class="num">0.7808</td><td class="num">0.0739</td><td class="num">0.644 / &ndash;</td></tr>
+              <tr><td><code>dementia</code></td><td class="num">0.8963</td><td class="num">0.9171</td><td class="num">0.0208</td><td class="num">0.880 / &ndash;</td></tr>
+              <tr><td><code>nausea</code></td><td class="num">0.7253</td><td class="num">0.8640</td><td class="num">0.1387</td><td class="num">0.639 / &ndash;</td></tr>
+              <tr><td><code>sepsis</code></td><td class="num">0.8324</td><td class="num">0.8699</td><td class="num">0.0375</td><td class="num">0.708 / &ndash;</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="small muted">
-          *Censoring-aware Cox models were fit for the four primary acute/cardiorenal survival endpoints (<code>ami</code>, <code>stroke</code>, <code>gi_bleed</code>, <code>chf</code>); binary logistic regression expected/observed ratios reflect right-censoring under 3-year time-at-risk follow-up.
-        </p>
-      </div>
+      <p class="small muted">
+        *Censoring-aware Cox models were fit for the four primary acute/cardiorenal survival endpoints (<code>ami</code>, <code>stroke</code>, <code>gi_bleed</code>, <code>chf</code>); binary logistic regression expected/observed ratios reflect right-censoring under 3-year time-at-risk follow-up.
+      </p>
     </section>
 
     <!-- 4. Scaling & Memory -->
-    <section id="scaling" class="section">
-      <div class="container">
-        <h2>4. CPU scaling &amp; bounded memory</h2>
-        <p class="section-lead">
-          Measured in isolated fresh child processes (Intel Core Ultra 9 285HX, 24 vCPUs, 61 GB RAM, <code>gp</code> preset, CDM v5.5, <code>Vocab.core()</code>, <code>oracle=True</code>) via <code>benchmarks/run_realism_and_speed.py</code>:
-        </p>
+    <section id="scaling" class="page-sec">
+      <h2>4. CPU scaling and bounded memory</h2>
+      <p>
+        Measured in isolated fresh child processes (Intel Core Ultra 9 285HX, 24 vCPUs, 61 GB RAM, <code>gp</code> preset, CDM v5.5, <code>Vocab.core()</code>, <code>oracle=True</code>) via <code>benchmarks/run_realism_and_speed.py</code>:
+      </p>
 
         <div class="table-wrap">
           <table>
@@ -414,16 +402,15 @@
           On a 32-thread Linux server generating the 4-site &times; 250,000 = 1,000,000-patient federated network with full Tier-1 Athena vocabulary tables bundled per site, total Parquet generation takes <strong>36.5 s</strong> (27,421 patients/s; <strong>6.02 GB</strong> total Zstd Parquet, where the larger footprint reflects full Athena vocabulary Parquet tables copied across four site directories plus expanded multi-panel measurements).
         </p>
 
-        <div class="code-box mt-2">
-          <div class="code-bar">
-            <span class="code-label">bash · reproduce locally</span>
-            <button class="copy-btn" type="button" data-copy-target="#c-repro">Copy</button>
-          </div>
-          <div class="code-body">
-            <pre id="c-repro"><code>python benchmarks/run_realism_and_speed.py
+      <div class="code-box mt-2">
+        <div class="code-bar">
+          <span class="code-label">bash · reproduce locally</span>
+          <button class="copy-btn" type="button" data-copy-target="#c-repro">Copy</button>
+        </div>
+        <div class="code-body">
+          <pre id="c-repro"><code>python benchmarks/run_realism_and_speed.py
 Rscript benchmarks/run_dqd_and_hades.R
 python -m benchmarks.run_suite --suite all</code></pre>
-          </div>
         </div>
       </div>
     </section>
@@ -432,7 +419,7 @@ python -m benchmarks.run_suite --suite all</code></pre>
   <footer class="site-footer">
     <div class="container">
       <p class="mb-0">
-        <strong>omopsim</strong> v0.1.0 &middot; Apache-2.0 &middot; Purely synthetic data (zero protected health information), never clinical evidence &middot; <a href="index.html">Overview</a> &middot; <a href="dgp.html">DGP</a> &middot; <a href="docs.html">Documentation</a> &middot; <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
+        <strong>omopsim</strong> v0.1.0 &middot; Apache-2.0 &middot; Purely synthetic data (zero PHI), never clinical evidence &middot; <a href="index.html">Overview</a> &middot; <a href="dgp.html">DGP</a> &middot; <a href="docs.html">Docs</a> &middot; <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
       </p>
     </div>
   </footer>
