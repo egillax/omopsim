@@ -38,7 +38,7 @@ fn print_usage() {
            --n <INT>                  Number of patients (default: 10000)\n\
            --site <PRESET>            Site preset: gp | claims | ehr | linked (default: gp)\n\
            --cdm-version <VER>        OMOP CDM version: 5.4 | 5.5 (default: 5.4)\n\
-           --dgp-version <INT>        DGP version: 1 | 2 | 3 (default: {})\n\
+           --dgp-version <INT>        DGP version (default: {})\n\
            --seed <INT>               Deterministic master seed (default: 42)\n\
            --calendar-start <DATE>    ISO YYYY-MM-DD (default: 2016-01-01)\n\
            --calendar-end <DATE>      ISO YYYY-MM-DD (default: 2024-12-31)\n\
@@ -490,10 +490,9 @@ fn run_oracle(args: &[String]) -> Result<(), String> {
     let (pids, idxs) = read_cohort_file(&cpath)?;
     let (meta, norm_outcome, cohort) =
         prepare_oracle_cohort_from_parquet(&eff_oracle_dir, &pids, &idxs, &outcome_str)?;
-    let view = cohort.as_view();
     let res = evaluate_risk_batch(
         &meta.spec,
-        &view,
+        &cohort,
         &norm_outcome,
         horizon,
         &intervention,

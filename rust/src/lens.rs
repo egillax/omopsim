@@ -442,7 +442,7 @@ fn dot10(w: &[f64; 10], x: &[f64; 10]) -> f64 {
     s
 }
 
-/// Sample one strictly F_{t-}-adapted piecewise-exponential LTFU spell end day in `dgp_version >= 3`
+/// Sample one strictly F_{t-}-adapted piecewise-exponential LTFU spell end day
 /// WITHOUT EVER reading `latent.true_death_day` (zero future-death leakage, no static 0.40 floor).
 fn sample_v3_ltfu_planned_end(
     latent: &LatentPerson,
@@ -555,101 +555,33 @@ fn sample_observation_periods(
 
     let mut periods = Vec::with_capacity(2);
 
-    if spec.dgp_version >= 3 {
-        // Strictly F_{t-}-adapted piecewise-exponential LTFU (zero death lookahead, no 0.40 floor)
-        let planned_end1 = sample_v3_ltfu_planned_end(latent, spec, cal_start, cal_end, min_start, rng);
-        let died_in_spell1 = death_day.is_some_and(|dd| dd <= planned_end1);
-        let end1 = death_day
-            .map_or(planned_end1, |dd| planned_end1.min(dd))
-            .max(min_start);
-        periods.push(ObsPeriodRec {
-            start_day: min_start,
-            end_day: end1,
-            period_type_concept_id: period_type,
-        });
-        if spec.site.observation_mode == "enrollment"
-            && !died_in_spell1
-            && planned_end1 < cal_end - 180
-            && rng.next_bernoulli(0.32)
-        {
-            let gap = 45 + (rng.next_uniform_open01() * 300.0) as i32;
-            let start2 = planned_end1.saturating_add(gap);
-            if start2 <= cal_end && death_day.is_none_or(|dd| dd >= start2) {
-                let planned_end2 =
-                    sample_v3_ltfu_planned_end(latent, spec, cal_start, cal_end, start2, rng);
-                let end2 = death_day
-                    .map_or(planned_end2, |dd| planned_end2.min(dd))
-                    .max(start2);
-                periods.push(ObsPeriodRec {
-                    start_day: start2,
-                    end_day: end2,
-                    period_type_concept_id: period_type,
-                });
-            }
-        }
-    } else {
-        // Use strictly calendar span (NEVER `true_death_day`!) to draw start & LTFU durations
-        let cal_span_days = (i64::from(cal_end) - i64::from(min_start)).max(1) as f64;
-        let target_days = (spec.site.median_obs_years * DAYS_PER_YEAR).clamp(30.0, 36_525.0);
-        let ltfu_mult = (-spec.site.ltfu_frailty_slope * latent.u[4])
-            .clamp(-15.0, 15.0)
-            .exp();
-        let eff_target = (target_days * ltfu_mult).clamp(30.0, 73_050.0);
-
-        if spec.site.observation_mode == "enrollment" {
-            // Claims-style closed enrollment spells with forward-in-time churn & re-enrollment
-            let min_dur = 60.0_f64.min(cal_span_days);
-            let dur1 = (eff_target * (0.40 + 0.90 * rng.next_exponential()))
-                .clamp(min_dur, cal_span_days) as i32;
-            let planned_end1 = (min_start.saturating_add(dur1)).min(cal_end);
-            let died_in_spell1 = death_day.is_some_and(|dd| dd <= planned_end1);
-            let end1 = death_day.map_or(planned_end1, |dd| planned_end1.min(dd)).max(min_start);
+    // Strictly F_{t-}-adapted piecewise-exponential LTFU (zero death lookahead, no 0.40 floor)
+    let planned_end1 = sample_v3_ltfu_planned_end(latent, spec, cal_start, cal_end, min_start, rng);
+    let died_in_spell1 = death_day.is_some_and(|dd| dd <= planned_end1);
+    let end1 = death_day
+        .map_or(planned_end1, |dd| planned_end1.min(dd))
+        .max(min_start);
+    periods.push(ObsPeriodRec {
+        start_day: min_start,
+        end_day: end1,
+        period_type_concept_id: period_type,
+    });
+    if spec.site.observation_mode == "enrollment"
+        && !died_in_spell1
+        && planned_end1 < cal_end - 180
+        && rng.next_bernoulli(0.32)
+    {
+        let gap = 45 + (rng.next_uniform_open01() * 300.0) as i32;
+        let start2 = planned_end1.saturating_add(gap);
+        if start2 <= cal_end && death_day.is_none_or(|dd| dd >= start2) {
+            let planned_end2 =
+                sample_v3_ltfu_planned_end(latent, spec, cal_start, cal_end, start2, rng);
+            let end2 = death_day
+                .map_or(planned_end2, |dd| planned_end2.min(dd))
+                .max(start2);
             periods.push(ObsPeriodRec {
-                start_day: min_start,
-                end_day: end1,
-                period_type_concept_id: period_type,
-            });
-            // Independent forward-in-time re-enrollment spell if alive at `start2`
-            if !died_in_spell1 && planned_end1 < cal_end - 180 && rng.next_bernoulli(0.32) {
-                let gap = 45 + (rng.next_uniform_open01() * 300.0) as i32;
-                let start2 = planned_end1.saturating_add(gap);
-                if start2 <= cal_end && death_day.is_none_or(|dd| dd >= start2) {
-                    let rem_span = (i64::from(cal_end) - i64::from(start2)).max(1) as f64;
-                    let dur2 = (eff_target * (0.40 + 0.90 * rng.next_exponential()))
-                        .clamp(60.0_f64.min(rem_span), rem_span) as i32;
-                    let planned_end2 = (start2.saturating_add(dur2)).min(cal_end);
-                    let end2 = death_day.map_or(planned_end2, |dd| planned_end2.min(dd)).max(start2);
-                    periods.push(ObsPeriodRec {
-                        start_day: start2,
-                        end_day: end2,
-                        period_type_concept_id: period_type,
-                    });
-                }
-            }
-        } else if spec.site.observation_mode == "linked_registry" {
-            // Linked national registry: full longitudinal follow-up from calendar start
-            let max_dur = (cal_span_days * 2.0).max(1.0);
-            let min_dur = 180.0_f64.min(max_dur);
-            let dur = (eff_target * (0.55 + 0.95 * rng.next_exponential()))
-                .clamp(min_dur, max_dur) as i32;
-            let planned_end = (min_start.saturating_add(dur)).min(cal_end);
-            let end = death_day.map_or(planned_end, |dd| planned_end.min(dd)).max(min_start);
-            periods.push(ObsPeriodRec {
-                start_day: min_start,
-                end_day: end,
-                period_type_concept_id: period_type,
-            });
-        } else {
-            // GP registration or EHR baseline catchment window starting strictly at `min_start`
-            let max_dur = (cal_span_days * 1.5).max(1.0);
-            let min_dur = 90.0_f64.min(max_dur);
-            let dur = (eff_target * (0.35 + 0.85 * rng.next_exponential()))
-                .clamp(min_dur, max_dur) as i32;
-            let planned_end = (min_start.saturating_add(dur)).min(cal_end);
-            let end = death_day.map_or(planned_end, |dd| planned_end.min(dd)).max(min_start);
-            periods.push(ObsPeriodRec {
-                start_day: min_start,
-                end_day: end,
+                start_day: start2,
+                end_day: end2,
                 period_type_concept_id: period_type,
             });
         }
@@ -758,293 +690,6 @@ fn build_drug_eras(drugs: &[DrugRec]) -> Vec<DrugEraRec> {
     eras
 }
 
-/// Exact per-patient Ornstein-Uhlenbeck longitudinal biomarker state tracker.
-///
-/// Tracks zero-mean continuous-time OU residuals `R(t)` around time-varying mean `mu(t)`
-/// (including causal disease AND medication effects):
-/// `R(t) = R_prev * exp(-theta * dt) + sd_stat * sqrt(1 - exp(-2*theta*dt)) * Z`,
-/// `Y(t) = mu(t) + R(t)`.
-///
-/// Because `PendingLab` records are sorted strictly chronologically before evaluation and
-/// driven by the biological RNG stream, within-person residuals exhibit genuine positive
-/// continuous-time OU autocorrelation AND identical underlying physiology across sites.
-/// Exact race-free CKD-EPI 2021 creatinine equation (Inker et al., NEJM 2021).
-#[inline]
-fn ckd_epi_2021(scr_mg_dl: f64, age_years: f64, female: bool) -> f64 {
-    let (kappa, alpha, sex_mult) = if female {
-        (0.7, -0.241, 1.012)
-    } else {
-        (0.9, -0.302, 1.000)
-    };
-    let ratio = (scr_mg_dl / kappa).max(1e-4);
-    142.0 * ratio.min(1.0).powf(alpha) * ratio.max(1.0).powf(-1.200) * 0.9938_f64.powf(age_years) * sex_mult
-}
-
-/// Deterministic SplitMix64 mixing helper for site-invariant OU Brownian bridge draws.
-#[inline]
-fn det_standard_normal(seed: u64, person_id: i64, tag: u64, day: i32) -> f64 {
-    #[inline]
-    fn sm64(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    let h = seed
-        ^ (person_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ tag.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ ((day as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-    let w1 = sm64(h);
-    let w2 = sm64(w1);
-    const INV_2_53: f64 = 1.0 / ((1_u64 << 53) as f64);
-    let u1 = (((w1 >> 11) as f64) + 0.5) * INV_2_53;
-    let u2 = (((w2 >> 11) as f64) + 0.5) * INV_2_53;
-    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
-}
-
-/// Site-invariant continuous-time Ornstein-Uhlenbeck biomarker field.
-///
-/// Pre-generates exact stationary continuous-time OU trajectories on a fixed 30-day biological
-/// knot grid using strictly the biological RNG stream (`bio_lab_rng`) independent of any site's
-/// visit or lab-ordering schedule, then evaluates in-between days via conditionally independent
-/// stationary OU Brownian bridges. Consequently, projecting the same latent patient through `gp`,
-/// `claims`, `ehr`, and `linked` yields the **exact same underlying biological biomarker value**
-/// on any shared `(person_id, lab_concept_id, day)` (including acute inflammatory/cardiac/anemia
-/// shifts driven purely by latent clinical state at `day`), with exact stationary OU marginals
-/// and cross-knot covariance `sd_stat^2 * exp(-theta * |t - s|)`.
-struct BioOuField {
-    seed: u64,
-    person_id: i64,
-    cal_start: i32,
-    knots: [Vec<f64>; 7],
-}
-
-const OU_KNOT_STEP_DAYS: i32 = 30;
-const OU_SLOT_PARAMS: [(f64, f64); 7] = [
-    (0.25, 2.2),  // 0: BMI
-    (0.75, 8.5),  // 1: SBP
-    (0.75, 5.2),  // 2: DBP
-    (0.55, 0.45), // 3: HbA1c
-    (0.35, 0.16), // 4: Creatinine / eGFR (shared log-Scr renal state)
-    (0.50, 16.0), // 5: LDL
-    (0.85, 0.85), // 6: Hemoglobin
-];
-
-impl BioOuField {
-    fn new(
-        seed: u64,
-        person_id: i64,
-        cal_start: i32,
-        cal_end: i32,
-        bio_lab_rng: &mut Pcg64,
-    ) -> Self {
-        let n_knots = ((cal_end - cal_start).max(0) / OU_KNOT_STEP_DAYS) as usize + 2;
-        let dt_yr = f64::from(OU_KNOT_STEP_DAYS) / DAYS_PER_YEAR;
-        let knots = std::array::from_fn(|slot| {
-            let (theta, sd_stat) = OU_SLOT_PARAMS[slot];
-            let phi = (-theta * dt_yr).exp();
-            let step_sd = sd_stat * (1.0 - phi * phi).max(0.0).sqrt();
-            let mut v = Vec::with_capacity(n_knots);
-            let mut x = sd_stat * bio_lab_rng.next_standard_normal();
-            v.push(x);
-            for _ in 1..n_knots {
-                x = x * phi + step_sd * bio_lab_rng.next_standard_normal();
-                v.push(x);
-            }
-            v
-        });
-        Self {
-            seed,
-            person_id,
-            cal_start,
-            knots,
-        }
-    }
-
-    #[inline]
-    fn slot(concept_id: i32) -> Option<usize> {
-        match concept_id {
-            3038553 => Some(0), // BMI
-            3004249 => Some(1), // SBP
-            3012888 => Some(2), // DBP
-            3004410 => Some(3), // HbA1c
-            3016723 => Some(4), // Creatinine (log-Scr OU slot)
-            1619025 => Some(4), // eGFR (CKD-EPI 2021 derived from shared log-Scr)
-            3028288 => Some(5), // LDL
-            3000963 => Some(6), // Hemoglobin
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn residual(&self, slot: usize, day: i32) -> f64 {
-        let knots = &self.knots[slot];
-        let offset = (day - self.cal_start).max(0);
-        let k = (offset / OU_KNOT_STEP_DAYS) as usize;
-        if k + 1 >= knots.len() {
-            return *knots.last().unwrap_or(&0.0);
-        }
-        let dt1 = offset - (k as i32) * OU_KNOT_STEP_DAYS;
-        if dt1 == 0 {
-            return knots[k];
-        }
-        let dt2 = OU_KNOT_STEP_DAYS - dt1;
-        let (theta, sd_stat) = OU_SLOT_PARAMS[slot];
-        let p1 = (-theta * (f64::from(dt1) / DAYS_PER_YEAR)).exp();
-        let p2 = (-theta * (f64::from(dt2) / DAYS_PER_YEAR)).exp();
-        let p12 = p1 * p2;
-        let denom = (1.0 - p12 * p12).max(1e-12);
-        let x0 = knots[k];
-        let x1 = knots[k + 1];
-        let cond_mean = (p1 * (1.0 - p2 * p2) * x0 + p2 * (1.0 - p1 * p1) * x1) / denom;
-        let cond_sd = sd_stat * ((1.0 - p1 * p1) * (1.0 - p2 * p2) / denom).max(0.0).sqrt();
-        let z = det_standard_normal(
-            self.seed,
-            self.person_id,
-            0x0001_0000_0000_0000 | (slot as u64),
-            day,
-        );
-        cond_mean + cond_sd * z
-    }
-
-    #[inline]
-    fn sbp_value(
-        &self,
-        latent: &LatentPerson,
-        day: i32,
-        age: f64,
-        has_htn: bool,
-        on_bp_drug: bool,
-    ) -> f64 {
-        let mu = 122.0
-            + 8.5 * latent.u[0]
-            + 0.35 * (age - 50.0)
-            + if has_htn { 18.0 } else { 0.0 }
-            - if on_bp_drug { 12.0 } else { 0.0 };
-        (mu + self.residual(1, day)).clamp(75.0, 230.0)
-    }
-
-    #[inline]
-    fn scr_value(
-        &self,
-        latent: &LatentPerson,
-        day: i32,
-        age: f64,
-        female: bool,
-        has_ckd: bool,
-    ) -> f64 {
-        let base_ln_scr = (if female { -0.25 } else { -0.02 })
-            + 0.0055 * (age - 40.0).max(0.0)
-            + 0.14 * latent.u[1]
-            + if has_ckd { 0.58 } else { 0.0 };
-        (base_ln_scr + self.residual(4, day)).exp().clamp(0.35, 11.0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample(
-        &self,
-        lab: LabMeta,
-        latent: &LatentPerson,
-        day: i32,
-        has_htn: bool,
-        has_t2dm: bool,
-        has_ckd: bool,
-        has_gibleed: bool,
-        has_ami: bool,
-        has_inf: bool,
-        on_bp_drug: bool,
-        on_metformin: bool,
-        on_dm2_drug: bool,
-        on_statin: bool,
-    ) -> f64 {
-        let age = ((i64::from(day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
-        let female = latent.gender_concept_id == GENDER_FEMALE;
-
-        // Acute positive-skewed inflammatory/cardiac biomarkers (site-invariant per day,
-        // driven purely by latent clinical onset state rather than encounter ordering flags)
-        if lab.concept_id == LAB_CRP.concept_id {
-            let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
-            let base = 1.5
-                + 1.2 * latent.u[3].max(0.0)
-                + if has_inf { 68.0 } else { 0.0 };
-            let raw = (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0);
-            return (raw * 100.0).round() / 100.0;
-        }
-        if lab.concept_id == LAB_TROPONIN.concept_id {
-            // High-sensitivity Troponin I in ng/L (LOINC 89579-7; normal 0-19 ng/L; AMI 180-3500 ng/L)
-            let z = det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day);
-            let raw = if has_ami {
-                450.0 + 380.0 * z.abs()
-            } else {
-                5.0 + 4.5 * z.abs()
-            }
-            .clamp(1.0, 25_000.0);
-            return (raw * 100.0).round() / 100.0;
-        }
-
-        let resid = match Self::slot(lab.concept_id) {
-            Some(slot) => self.residual(slot, day),
-            None => det_standard_normal(self.seed, self.person_id, lab.concept_id as u64, day),
-        };
-
-        let raw = match lab.concept_id {
-            3038553 => {
-                let mu = 26.2
-                    + 3.2 * latent.u[0]
-                    + if has_t2dm { 2.5 } else { 0.0 }
-                    + 0.04 * (age - 50.0);
-                mu + resid
-            }
-            3004249 => self.sbp_value(latent, day, age, has_htn, on_bp_drug),
-            3012888 => {
-                let mu = 76.0
-                    + 4.5 * latent.u[0]
-                    + if has_htn { 9.5 } else { 0.0 }
-                    - if on_bp_drug { 6.0 } else { 0.0 };
-                let sbp = self.sbp_value(latent, day, age, has_htn, on_bp_drug);
-                (mu + resid).clamp(45.0, 135.0).min((sbp - 20.0).max(40.0))
-            }
-            3004410 => {
-                let mu = 5.35
-                    + 0.32 * latent.u[0]
-                    + if has_t2dm { 2.10 } else { 0.0 }
-                    - if on_metformin { 0.90 } else { 0.0 }
-                    - if on_dm2_drug { 0.50 } else { 0.0 };
-                mu + resid
-            }
-            3016723 => self.scr_value(latent, day, age, female, has_ckd),
-            1619025 => {
-                let scr = self.scr_value(latent, day, age, female, has_ckd);
-                ckd_epi_2021(scr, age, female)
-            }
-            3028288 => {
-                let mu = 112.0 + 22.0 * latent.u[0] - if on_statin { 35.0 } else { 0.0 };
-                mu + resid
-            }
-            3000963 => {
-                let mu = (if female { 13.3 } else { 14.8 })
-                    - 0.45 * latent.u[4]
-                    - if has_gibleed { 3.8 } else { 0.0 };
-                mu + resid
-            }
-            _ => 0.5 * (lab.range_low + lab.range_high) + resid,
-        };
-
-        let clamped = match lab.concept_id {
-            3038553 => raw.clamp(14.0, 62.0),
-            3004249 => raw.clamp(75.0, 230.0),
-            3012888 => raw.clamp(40.0, 135.0),
-            3004410 => raw.clamp(3.8, 15.0),
-            1619025 => raw.clamp(5.0, 150.0),
-            3016723 => raw.clamp(0.35, 11.0),
-            3028288 => raw.clamp(30.0, 290.0),
-            3000963 => raw.clamp(5.0, 20.0),
-            _ => raw,
-        };
-        (clamped * 100.0).round() / 100.0
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn push_visit(
     visits: &mut Vec<VisitRec>,
@@ -1098,8 +743,7 @@ fn sample_lab_time_sec(is_acute: bool, rng: &mut Pcg64) -> i32 {
     }
 }
 
-/// Zero-allocation deterministic evaluation of the 30 additional `dgp_version >= 3` vital and
-/// panel analytes (CBC, BMP/CMP, Lipids, Thyroid, Coag, Renal UACR, Acute workup).
+/// Zero-allocation deterministic evaluation of the 30 additional vital and panel analytes (CBC, BMP/CMP, Lipids, Thyroid, Coag, Renal UACR, Acute workup).
 ///
 /// Uses pure stack-allocated `det_day_normal` (person-level stable intercept + day-level variation)
 /// so `AdaptedOuChain` stays strictly at 7 slots while every measurement is site-invariant on
@@ -1357,18 +1001,13 @@ pub fn project_to_omop(
     vocab: &VocabIndex,
     cal_start: i32,
     cal_end: i32,
-    bio_lab_rng: &mut Pcg64,
     rng: &mut Pcg64,
 ) -> ObservedPerson {
     let local_pid_u64 = latent.person_id as u64;
-    let v2 = spec.dgp_version >= 2;
-    let v3 = spec.dgp_version >= 3;
     let mk_site = |tag: FeatureTag| {
         Pcg64::for_person_feature(spec.seed, local_pid_u64, StreamDomain::SiteObservation, tag)
     };
-    if v2 {
-        *rng = mk_site(FeatureTag::SiteObsPeriods);
-    }
+    *rng = mk_site(FeatureTag::SiteObsPeriods);
     let mut obs_periods = sample_observation_periods(&latent, spec, cal_start, cal_end, rng);
 
     let is_claims = spec.site.observation_mode == "enrollment";
@@ -1459,9 +1098,7 @@ pub fn project_to_omop(
     let drug_type = if is_claims { TYPE_PHARMACY_CLAIM } else { TYPE_EHR_RX };
 
     // Determine observed death capture (only if true_death_day falls inside an observation period)
-    if v2 {
-        *rng = mk_site(FeatureTag::SiteDeath);
-    }
+    *rng = mk_site(FeatureTag::SiteDeath);
     let observed_death_day = if spec.site.quirks.drop_death_table {
         None
     } else if let Some(dd) = latent.true_death_day {
@@ -1530,21 +1167,14 @@ pub fn project_to_omop(
     let mut site_sccs_rng = mk_site(FeatureTag::SiteSccs);
     let mut site_custom_tco_rng = mk_site(FeatureTag::SiteCustomTco);
     let mut active_chronic_observed: Vec<(i32, i32, i32, i32, i32, Cow<'static, str>)> = Vec::new();
-    // In dgp_version >= 3, consolidate pre-existing lookback chronic intakes onto 1-2 early visits
-    // drawn unconditionally from [0, 45) / +[14, 44) (zero death lookahead, no Day-0 visit spikes).
-    let (v3_intake_1, v3_intake_2) = if v3 {
-        let d1 = obs_periods[0]
-            .start_day
-            .saturating_add((site_cond_rng.next_u64() % 45) as i32);
-        let d2 = d1.saturating_add(14 + (site_cond_rng.next_u64() % 30) as i32);
-        (d1, d2)
-    } else {
-        (0, 0)
-    };
+    // Consolidate pre-existing lookback chronic intakes onto 1-2 early visits drawn unconditionally
+    // from [0, 45) / +[14, 44) (zero death lookahead, no Day-0 visit spikes).
+    let v3_intake_1 = obs_periods[0]
+        .start_day
+        .saturating_add((site_cond_rng.next_u64() % 45) as i32);
+    let v3_intake_2 = v3_intake_1.saturating_add(14 + (site_cond_rng.next_u64() % 30) as i32);
     for c in &latent.conditions {
-        let crng: &mut Pcg64 = if !v2 {
-            rng
-        } else if c.pathway.as_ref() == "background_cloud" {
+        let crng: &mut Pcg64 = if c.pathway.as_ref() == "background_cloud" {
             &mut site_bg_rng
         } else if c.pathway.as_ref() == "negative_control" {
             &mut site_nc_rng
@@ -1561,16 +1191,11 @@ pub fn project_to_omop(
         // intake visit drawn unconditionally (NEVER peeking at future obs_end/death;
         // `containing_period` below causally drops intakes scheduled after death or LTFU).
         if c.is_chronic && obs_day < obs_periods[0].start_day {
-            if v3 {
-                obs_day = if crng.next_bernoulli(0.70) {
-                    v3_intake_1
-                } else {
-                    v3_intake_2
-                };
+            obs_day = if crng.next_bernoulli(0.70) {
+                v3_intake_1
             } else {
-                let intake_offset = (crng.next_uniform_open01() * 90.0) as i32;
-                obs_day = obs_periods[0].start_day.saturating_add(intake_offset);
-            }
+                v3_intake_2
+            };
         }
 
         // Optional ETL quirk: Day-0 outcome leakage stamps near-index acute outcomes onto tx start_day
@@ -1651,11 +1276,10 @@ pub fn project_to_omop(
             continue;
         }
 
-        // In GP registration mode (v2), a delayed hospital discharge letter arriving strictly
+        // In GP registration mode, a delayed hospital discharge letter arriving strictly
         // after `p_end` (transfer-out or death) is never received rather than clamped backward
         // onto `p_end` (eliminating future-death leakage onto delayed GP letters).
-        if v2
-            && spec.site.observation_mode == "registration"
+        if spec.site.observation_mode == "registration"
             && discharge_lag > 0
             && admit_day.saturating_add(discharge_lag) > p_end
         {
@@ -1705,11 +1329,10 @@ pub fn project_to_omop(
                 }
             }
             (visits[pv_idx].visit_concept_id, pv_idx, new_end)
-        } else if let Some(vi) = if v3
-            && matches!(
-                c.severity,
-                EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
-            ) {
+        } else if let Some(vi) = if matches!(
+            c.severity,
+            EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
+        ) {
             visits
                 .iter()
                 .position(|v| v.visit_concept_id == VISIT_OP && v.start_day == admit_day)
@@ -1722,8 +1345,7 @@ pub fn project_to_omop(
         } else {
             let (vc, v_dur) = match c.severity {
                 EventSeverity::CriticalIcu => {
-                    let vc_ip = if v3
-                        && spec.site.observation_mode != "registration"
+                    let vc_ip = if spec.site.observation_mode != "registration"
                         && crng.next_bernoulli(0.65)
                     {
                         VISIT_ER_IP
@@ -1733,8 +1355,7 @@ pub fn project_to_omop(
                     (vc_ip, 4 + (crng.next_u64() % 6) as i32)
                 }
                 EventSeverity::Inpatient => {
-                    let vc_ip = if v3
-                        && spec.site.observation_mode != "registration"
+                    let vc_ip = if spec.site.observation_mode != "registration"
                         && crng.next_bernoulli(0.65)
                     {
                         VISIT_ER_IP
@@ -1900,16 +1521,10 @@ pub fn project_to_omop(
             (true, "true_positive")
         };
 
-        let cond_status = if v3 {
-            if reused_op_visit {
-                STATUS_SECONDARY
-            } else {
-                STATUS_PRIMARY
-            }
-        } else if visits[cond_v_idx].visit_concept_id == VISIT_IP {
-            STATUS_PRIMARY
-        } else {
+        let cond_status = if reused_op_visit {
             STATUS_SECONDARY
+        } else {
+            STATUS_PRIMARY
         };
 
         conditions.push(ConditionRec {
@@ -1946,11 +1561,10 @@ pub fn project_to_omop(
             first_observed_day: if is_tp_rec { Some(cond_day) } else { None },
         });
 
-        // In dgp_version >= 3, emit realistic post-discharge OP follow-up confirmation (7..=21d
-        // after acute discharge, strictly inside the same obs_period) so 2-code-within-30d
-        // phenotypes have authentic clinical sensitivity and 0.86-0.96 PPV alongside rule_out_repeat.
-        if v3
-            && is_tp_rec
+        // Emit realistic post-discharge OP follow-up confirmation (7..=21d after acute discharge,
+        // strictly inside the same obs_period) so 2-code-within-30d phenotypes have authentic
+        // clinical sensitivity and 0.86-0.96 PPV alongside rule_out_repeat.
+        if is_tp_rec
             && !leaked_day0
             && matches!(
                 c.concept_id,
@@ -2012,147 +1626,148 @@ pub fn project_to_omop(
                 visit_detail_local_idx: vd_idx,
             });
         };
-        if v3 {
-            match c.concept_id {
-                COND_GIBLEED => {
-                    for lab in [LAB_HGB, LAB_HCT, LAB_WBC, LAB_PLATELETS, LAB_CREAT, LAB_BUN, LAB_INR, LAB_FERRITIN] {
-                        push_lab(&mut pending_labs, lab);
-                    }
+        match c.concept_id {
+            COND_GIBLEED => {
+                for lab in [
+                    LAB_HGB,
+                    LAB_HCT,
+                    LAB_WBC,
+                    LAB_PLATELETS,
+                    LAB_CREAT,
+                    LAB_BUN,
+                    LAB_INR,
+                    LAB_FERRITIN,
+                ] {
+                    push_lab(&mut pending_labs, lab);
+                }
+                push_proc(&mut procedures, PROC_ENDOSCOPY);
+                if crng.next_bernoulli(0.45) {
+                    push_proc(&mut procedures, PROC_COLONOSCOPY);
+                }
+                if crng.next_bernoulli(0.35) {
+                    push_proc(&mut procedures, PROC_RBC_TRANSFUSION);
+                }
+            }
+            COND_PEPTIC_ULCER => {
+                if crng.next_bernoulli(0.40) {
                     push_proc(&mut procedures, PROC_ENDOSCOPY);
-                    if crng.next_bernoulli(0.45) {
-                        push_proc(&mut procedures, PROC_COLONOSCOPY);
-                    }
-                    if crng.next_bernoulli(0.35) {
-                        push_proc(&mut procedures, PROC_RBC_TRANSFUSION);
-                    }
                 }
-                COND_PEPTIC_ULCER => {
-                    if crng.next_bernoulli(0.40) {
-                        push_proc(&mut procedures, PROC_ENDOSCOPY);
-                    }
+            }
+            COND_AMI => {
+                for lab in [
+                    LAB_TROPONIN,
+                    LAB_CREAT,
+                    LAB_NA,
+                    LAB_K,
+                    LAB_HGB,
+                    LAB_NTPROBNP,
+                    LAB_LACTATE,
+                ] {
+                    push_lab(&mut pending_labs, lab);
                 }
-                COND_AMI => {
-                    for lab in [LAB_TROPONIN, LAB_CREAT, LAB_NA, LAB_K, LAB_HGB, LAB_NTPROBNP, LAB_LACTATE] {
-                        push_lab(&mut pending_labs, lab);
-                    }
-                    push_proc(&mut procedures, PROC_ECG);
-                    if crng.next_bernoulli(0.75) {
-                        push_proc(&mut procedures, PROC_CORONARY_ANGIO);
-                    }
-                    if crng.next_bernoulli(0.55) {
-                        push_proc(&mut procedures, PROC_PCI);
-                    }
-                    if crng.next_bernoulli(0.60) {
-                        push_proc(&mut procedures, PROC_ECHO);
-                    }
+                push_proc(&mut procedures, PROC_ECG);
+                if crng.next_bernoulli(0.75) {
+                    push_proc(&mut procedures, PROC_CORONARY_ANGIO);
                 }
-                COND_CAD => {
-                    push_proc(&mut procedures, PROC_ECG);
-                    if crng.next_bernoulli(0.35) {
-                        push_proc(&mut procedures, PROC_CORONARY_ANGIO);
-                    }
+                if crng.next_bernoulli(0.55) {
+                    push_proc(&mut procedures, PROC_PCI);
                 }
-                COND_CHF => {
-                    for lab in [LAB_NTPROBNP, LAB_BNP, LAB_CREAT, LAB_NA, LAB_K] {
-                        push_lab(&mut pending_labs, lab);
-                    }
+                if crng.next_bernoulli(0.60) {
                     push_proc(&mut procedures, PROC_ECHO);
-                    if crng.next_bernoulli(0.70) {
-                        push_proc(&mut procedures, PROC_CHEST_XRAY);
-                    }
                 }
-                COND_AFIB => {
-                    push_proc(&mut procedures, PROC_ECG);
-                    if crng.next_bernoulli(0.45) {
-                        push_proc(&mut procedures, PROC_ECG_MONITORING);
-                    }
-                    if crng.next_bernoulli(0.40) {
-                        push_proc(&mut procedures, PROC_ECHO);
-                    }
-                }
-                COND_STROKE => {
-                    for lab in [LAB_CREAT, LAB_GLUCOSE, LAB_PLATELETS, LAB_INR, LAB_DDIMER] {
-                        push_lab(&mut pending_labs, lab);
-                    }
-                    push_proc(&mut procedures, PROC_HEAD_CT);
-                    if crng.next_bernoulli(0.65) {
-                        push_proc(&mut procedures, PROC_BRAIN_MRI);
-                    }
-                    if crng.next_bernoulli(0.50) {
-                        push_proc(&mut procedures, PROC_CAROTID_DUPLEX);
-                    }
-                }
-                COND_PNEUMONIA => {
-                    for lab in [LAB_CRP, LAB_WBC, LAB_CREAT, LAB_NA, LAB_K, LAB_LACTATE] {
-                        push_lab(&mut pending_labs, lab);
-                    }
-                    push_proc(&mut procedures, PROC_CHEST_XRAY);
-                    if crng.next_bernoulli(0.25) {
-                        push_proc(&mut procedures, PROC_CHEST_CT);
-                    }
-                }
-                COND_SEPSIS => {
-                    for lab in [LAB_CRP, LAB_WBC, LAB_PLATELETS, LAB_CREAT, LAB_LACTATE, LAB_TBILI] {
-                        push_lab(&mut pending_labs, lab);
-                    }
-                    push_proc(&mut procedures, PROC_CHEST_XRAY);
-                    if crng.next_bernoulli(0.35) {
-                        push_proc(&mut procedures, PROC_MECH_VENT);
-                    }
-                }
-                COND_COPD | COND_ASTHMA => {
-                    if crng.next_bernoulli(0.65) {
-                        push_proc(&mut procedures, PROC_SPIROMETRY);
-                    }
-                }
-                COND_CKD => {
-                    push_lab(&mut pending_labs, LAB_UACR);
-                    if crng.next_bernoulli(0.45) {
-                        push_proc(&mut procedures, PROC_RENAL_US);
-                    }
-                    if latent.u[1] > 1.2 && crng.next_bernoulli(0.12) {
-                        push_proc(&mut procedures, PROC_HEMODIALYSIS);
-                    }
-                }
-                COND_T2DM => {
-                    if crng.next_bernoulli(0.45) {
-                        push_proc(&mut procedures, PROC_OPHTHALMOSCOPY);
-                    }
-                }
-                COND_OA => {
-                    if crng.next_bernoulli(0.45) {
-                        push_proc(&mut procedures, PROC_PHYSICAL_THERAPY);
-                    }
-                    if crng.next_bernoulli(0.20) {
-                        push_proc(&mut procedures, PROC_ARTHROCENTESIS);
-                    }
-                }
-                COND_DEMENTIA if crng.next_bernoulli(0.70) => {
-                    push_proc(&mut procedures, PROC_COGNITIVE_ASSESS);
-                }
-                _ => {}
             }
-        } else {
-            match c.concept_id {
-                COND_GIBLEED => {
-                    push_lab(&mut pending_labs, LAB_HGB);
-                    push_lab(&mut pending_labs, LAB_CREAT);
-                    push_proc(&mut procedures, PROC_ENDOSCOPY);
+            COND_CAD => {
+                push_proc(&mut procedures, PROC_ECG);
+                if crng.next_bernoulli(0.35) {
+                    push_proc(&mut procedures, PROC_CORONARY_ANGIO);
                 }
-                COND_AMI => {
-                    push_lab(&mut pending_labs, LAB_TROPONIN);
-                    push_lab(&mut pending_labs, LAB_CREAT);
-                    push_proc(&mut procedures, PROC_ECG);
-                }
-                COND_AFIB => {
-                    push_proc(&mut procedures, PROC_ECG);
-                }
-                COND_PNEUMONIA | COND_SEPSIS => {
-                    push_lab(&mut pending_labs, LAB_CRP);
-                    push_lab(&mut pending_labs, LAB_CREAT);
-                }
-                _ => {}
             }
+            COND_CHF => {
+                for lab in [LAB_NTPROBNP, LAB_BNP, LAB_CREAT, LAB_NA, LAB_K] {
+                    push_lab(&mut pending_labs, lab);
+                }
+                push_proc(&mut procedures, PROC_ECHO);
+                if crng.next_bernoulli(0.70) {
+                    push_proc(&mut procedures, PROC_CHEST_XRAY);
+                }
+            }
+            COND_AFIB => {
+                push_proc(&mut procedures, PROC_ECG);
+                if crng.next_bernoulli(0.45) {
+                    push_proc(&mut procedures, PROC_ECG_MONITORING);
+                }
+                if crng.next_bernoulli(0.40) {
+                    push_proc(&mut procedures, PROC_ECHO);
+                }
+            }
+            COND_STROKE => {
+                for lab in [LAB_CREAT, LAB_GLUCOSE, LAB_PLATELETS, LAB_INR, LAB_DDIMER] {
+                    push_lab(&mut pending_labs, lab);
+                }
+                push_proc(&mut procedures, PROC_HEAD_CT);
+                if crng.next_bernoulli(0.65) {
+                    push_proc(&mut procedures, PROC_BRAIN_MRI);
+                }
+                if crng.next_bernoulli(0.50) {
+                    push_proc(&mut procedures, PROC_CAROTID_DUPLEX);
+                }
+            }
+            COND_PNEUMONIA => {
+                for lab in [LAB_CRP, LAB_WBC, LAB_CREAT, LAB_NA, LAB_K, LAB_LACTATE] {
+                    push_lab(&mut pending_labs, lab);
+                }
+                push_proc(&mut procedures, PROC_CHEST_XRAY);
+                if crng.next_bernoulli(0.25) {
+                    push_proc(&mut procedures, PROC_CHEST_CT);
+                }
+            }
+            COND_SEPSIS => {
+                for lab in [
+                    LAB_CRP,
+                    LAB_WBC,
+                    LAB_PLATELETS,
+                    LAB_CREAT,
+                    LAB_LACTATE,
+                    LAB_TBILI,
+                ] {
+                    push_lab(&mut pending_labs, lab);
+                }
+                push_proc(&mut procedures, PROC_CHEST_XRAY);
+                if crng.next_bernoulli(0.35) {
+                    push_proc(&mut procedures, PROC_MECH_VENT);
+                }
+            }
+            COND_COPD | COND_ASTHMA => {
+                if crng.next_bernoulli(0.65) {
+                    push_proc(&mut procedures, PROC_SPIROMETRY);
+                }
+            }
+            COND_CKD => {
+                push_lab(&mut pending_labs, LAB_UACR);
+                if crng.next_bernoulli(0.45) {
+                    push_proc(&mut procedures, PROC_RENAL_US);
+                }
+                if latent.u[1] > 1.2 && crng.next_bernoulli(0.12) {
+                    push_proc(&mut procedures, PROC_HEMODIALYSIS);
+                }
+            }
+            COND_T2DM => {
+                if crng.next_bernoulli(0.45) {
+                    push_proc(&mut procedures, PROC_OPHTHALMOSCOPY);
+                }
+            }
+            COND_OA => {
+                if crng.next_bernoulli(0.45) {
+                    push_proc(&mut procedures, PROC_PHYSICAL_THERAPY);
+                }
+                if crng.next_bernoulli(0.20) {
+                    push_proc(&mut procedures, PROC_ARTHROCENTESIS);
+                }
+            }
+            COND_DEMENTIA if crng.next_bernoulli(0.70) => {
+                push_proc(&mut procedures, PROC_COGNITIVE_ASSESS);
+            }
+            _ => {}
         }
     }
 
@@ -2166,17 +1781,16 @@ pub fn project_to_omop(
     let dus = &spec.clinical.drug_utilization;
     for t in &latent.treatments {
         let is_sccs_tx = t.pathway.as_ref() == "sccs";
-        let trng: &mut Pcg64 = if !v2 {
-            rng
-        } else if t.pathway.as_ref() == "background" || t.pathway.as_ref() == "background_drug" {
-            &mut site_bg_tx_rng
-        } else if is_sccs_tx {
-            &mut site_sccs_rng
-        } else if t.pathway.starts_with("custom_tco") {
-            &mut site_custom_tco_rng
-        } else {
-            &mut site_tx_rng
-        };
+        let trng: &mut Pcg64 =
+            if t.pathway.as_ref() == "background" || t.pathway.as_ref() == "background_drug" {
+                &mut site_bg_tx_rng
+            } else if is_sccs_tx {
+                &mut site_sccs_rng
+            } else if t.pathway.starts_with("custom_tco") {
+                &mut site_custom_tco_rng
+            } else {
+                &mut site_tx_rng
+            };
         oracle_treatments.push(OracleTreatmentRec {
             pathway: t.pathway.clone(),
             drug_concept_id: t.drug_concept_id,
@@ -2342,9 +1956,7 @@ pub fn project_to_omop(
     // -----------------------------------------------------------------------
     // 3. Routine outpatient wellness/monitoring visits across full observation period
     // -----------------------------------------------------------------------
-    if v2 {
-        *rng = mk_site(FeatureTag::SiteWellness);
-    }
+    *rng = mk_site(FeatureTag::SiteWellness);
     let mut recorded_baseline_obs = false;
     for p in &obs_periods {
         let mut cur = p.start_day + 15 + (rng.next_u64() % 180) as i32;
@@ -2410,7 +2022,7 @@ pub fn project_to_omop(
             let has_ckd = has_cond_by(COND_CKD, cur);
             let t_sec = sample_lab_time_sec(false, rng);
 
-            if v3 {
+            {
                 let age_now =
                     ((i64::from(cur) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR)
                         .max(1.0);
@@ -2611,57 +2223,6 @@ pub fn project_to_omop(
                         visit_local_idx: v_idx,
                     });
                 }
-            } else {
-                for lab in [LAB_BMI, LAB_SBP, LAB_DBP] {
-                    pending_labs.push(PendingLab {
-                        lab,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                }
-                if has_t2dm || rng.next_bernoulli(0.35) {
-                    pending_labs.push(PendingLab {
-                        lab: LAB_HBA1C,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                }
-                if has_ckd || has_htn || has_t2dm || rng.next_bernoulli(0.45) {
-                    pending_labs.push(PendingLab {
-                        lab: LAB_EGFR,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                    pending_labs.push(PendingLab {
-                        lab: LAB_CREAT,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                }
-                if rng.next_bernoulli(0.50) {
-                    pending_labs.push(PendingLab {
-                        lab: LAB_LDL,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                    pending_labs.push(PendingLab {
-                        lab: LAB_HGB,
-                        day: cur,
-                        time_of_day_sec: t_sec,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                    });
-                }
             }
 
             if !recorded_baseline_obs {
@@ -2674,8 +2235,8 @@ pub fn project_to_omop(
                     provider_id: latent.provider_id,
                     visit_local_idx: v_idx,
                 });
-                // Gate smoking & alcohol observations out of pure claims in dgp_version >= 3 (2% vs 100%)
-                let emit_lifestyle_obs = !v3 || !is_claims || rng.next_bernoulli(0.02);
+                // Gate smoking & alcohol observations out of pure claims (2% vs 100%)
+                let emit_lifestyle_obs = !is_claims || rng.next_bernoulli(0.02);
                 if emit_lifestyle_obs {
                     // Stochastic smoking & alcohol assessment with standard LOINC value_as_concept_id
                     let smoke_score =
@@ -2713,26 +2274,23 @@ pub fn project_to_omop(
                     });
                 }
             }
-            let visit_w_mult = if v3 {
-                spec.site
-                    .observation_weights
-                    .as_ref()
-                    .and_then(|ow| ow.visit)
-                    .map_or(1.0, |w| {
-                        let age_now = ((i64::from(cur) - i64::from(latent.birth_day)) as f64
-                            / DAYS_PER_YEAR)
-                            .max(1.0);
-                        let n_ch = active_chronic_observed
-                            .iter()
-                            .filter(|(fd, _, _, _, _, _)| *fd <= cur)
-                            .count();
-                        dot10(&w, &obs_feature_vec(&latent, age_now, n_ch))
-                            .clamp(-4.0, 4.0)
-                            .exp()
-                    })
-            } else {
-                1.0
-            };
+            let visit_w_mult = spec
+                .site
+                .observation_weights
+                .as_ref()
+                .and_then(|ow| ow.visit)
+                .map_or(1.0, |w| {
+                    let age_now = ((i64::from(cur) - i64::from(latent.birth_day)) as f64
+                        / DAYS_PER_YEAR)
+                        .max(1.0);
+                    let n_ch = active_chronic_observed
+                        .iter()
+                        .filter(|(fd, _, _, _, _, _)| *fd <= cur)
+                        .count();
+                    dot10(&w, &obs_feature_vec(&latent, age_now, n_ch))
+                        .clamp(-4.0, 4.0)
+                        .exp()
+                });
             let base_step = ((270.0
                 + rng.next_exponential() * 220.0 * (-0.20 * latent.care_seeking).exp())
                 / visit_w_mult)
@@ -2747,10 +2305,10 @@ pub fn project_to_omop(
     }
 
     // -----------------------------------------------------------------------
-    // 3b. Strictly CAUSAL Agniel (2018) MNAR lab ordering + v3 ER visits, ADHF
+    // 3b. Strictly CAUSAL Agniel (2018) MNAR lab ordering + ER visits, ADHF
     //     hospitalizations, W_i(t)-driven non-saturated workup panels & secondary IP coding
     // -----------------------------------------------------------------------
-    if v3 {
+    {
         // 3b-i. Primary ADHF hospitalizations & baseline treat-and-release ER visits (`SiteErVisits`)
         let mut er_rng = mk_site(FeatureTag::SiteErVisits);
         // Primary Acute Decompensated Heart Failure (ADHF) hospitalizations strictly after CHF
@@ -3151,76 +2709,6 @@ pub fn project_to_omop(
                 }
             }
         }
-    } else {
-        if v2 {
-            *rng = mk_site(FeatureTag::SiteAgnielMnar);
-        }
-        if is_ehr {
-            for p in &obs_periods {
-                let mut cur = p.start_day + 14;
-                let mut n_mnar = 0_usize;
-                while cur <= p.end_day && n_mnar < 16 {
-                    let age_now = ((i64::from(cur) - i64::from(latent.birth_day)) as f64
-                        / DAYS_PER_YEAR)
-                        .max(1.0);
-                    let age_std = (age_now - 50.0) / 18.0;
-                    let n_active_severe = latent
-                        .conditions
-                        .iter()
-                        .filter(|c| {
-                            c.onset_day <= cur
-                                && matches!(
-                                    c.concept_id,
-                                    COND_CHF
-                                        | COND_CKD
-                                        | COND_MALIGNANCY
-                                        | COND_DEMENTIA
-                                        | COND_CAD
-                                        | COND_AFIB
-                                        | COND_AMI
-                                        | COND_STROKE
-                                        | COND_SEPSIS
-                                        | COND_GIBLEED
-                                )
-                        })
-                        .count() as f64;
-                    let acuity = 0.55 * latent.u[4]
-                        + 0.40 * latent.u[0]
-                        + 0.35 * latent.u[1]
-                        + 0.55 * age_std
-                        + 0.35 * n_active_severe.min(5.0);
-                    let annual_panel_rate = (0.28 * (0.75 * acuity).exp()).clamp(0.02, 5.0);
-                    let wait_days = (rng.next_exponential() / annual_panel_rate * DAYS_PER_YEAR)
-                        .clamp(21.0, 900.0) as i32;
-                    cur = cur.saturating_add(wait_days);
-                    if cur > p.end_day {
-                        break;
-                    }
-                    let is_er = rng.next_bernoulli(sigmoid(-0.8 + 0.5 * acuity));
-                    let (v_idx, _) = push_visit(
-                        &mut visits,
-                        if is_er { VISIT_ER } else { VISIT_OP },
-                        cur,
-                        0,
-                        p.end_day,
-                        visit_type,
-                        latent.provider_id,
-                        latent.care_site_id,
-                    );
-                    let t_sec = sample_lab_time_sec(is_er, rng);
-                    for lab in [LAB_CREAT, LAB_HGB, LAB_CRP] {
-                        pending_labs.push(PendingLab {
-                            lab,
-                            day: cur,
-                            time_of_day_sec: t_sec,
-                            visit_local_idx: v_idx,
-                            visit_detail_local_idx: None,
-                        });
-                    }
-                    n_mnar += 1;
-                }
-            }
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -3269,165 +2757,50 @@ pub fn project_to_omop(
             }
         }
 
-        if v3 {
-            // dgp_version >= 3: Visit-count-invariant, strictly non-differential, prevalence-scaled
-            // baseline-risk-conditioned rule-out FPs + carry-forward repeat probability (`rule_out_repeat_prob`).
-            let fp_scale = (mc.rule_out_fp_per_visit_prob / 0.035).clamp(0.05, 10.0);
-            let repeat_prob = mc.rule_out_repeat_prob.unwrap_or(0.12).clamp(0.0, 1.0);
-            // Annual baseline FP rates per condition calibrated for ~0.55-0.75 1-code PPV
-            const V3_RO_BASE_RATE: [f64; 8] = [
-                0.0032, // AMI
-                0.0028, // Stroke
-                0.0018, // GI Bleed (1-code PPV ~0.55-0.75)
-                0.0068, // AFib
-                0.0058, // CHF
-                0.0115, // T2DM
-                0.0058, // Pneumonia
-                0.0052, // Dementia (age >= 55)
-            ];
-            let mut last_v_day = obs_periods[0].start_day;
-            for (v_day, v_idx) in eligible_visits {
-                let dt_days = (v_day - last_v_day).clamp(1, 365) as f64;
-                last_v_day = v_day;
-                let dt_yr = dt_days / DAYS_PER_YEAR;
-                let age_now = ((i64::from(v_day) - i64::from(latent.birth_day)) as f64
-                    / DAYS_PER_YEAR)
-                    .max(0.0);
-                let age_std = (age_now - 50.0) / 18.0;
+        // Visit-count-invariant, strictly non-differential, prevalence-scaled
+        // baseline-risk-conditioned rule-out FPs + carry-forward repeat probability (`rule_out_repeat_prob`).
+        let fp_scale = (mc.rule_out_fp_per_visit_prob / 0.035).clamp(0.05, 10.0);
+        let repeat_prob = mc.rule_out_repeat_prob.unwrap_or(0.12).clamp(0.0, 1.0);
+        // Annual baseline FP rates per condition calibrated for ~0.55-0.75 1-code PPV
+        const V3_RO_BASE_RATE: [f64; 8] = [
+            0.0032, // AMI
+            0.0028, // Stroke
+            0.0018, // GI Bleed (1-code PPV ~0.55-0.75)
+            0.0068, // AFib
+            0.0058, // CHF
+            0.0115, // T2DM
+            0.0058, // Pneumonia
+            0.0052, // Dementia (age >= 55)
+        ];
+        let mut last_v_day = obs_periods[0].start_day;
+        for (v_day, v_idx) in eligible_visits {
+            let dt_days = (v_day - last_v_day).clamp(1, 365) as f64;
+            last_v_day = v_day;
+            let dt_yr = dt_days / DAYS_PER_YEAR;
+            let age_now = ((i64::from(v_day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR)
+                .max(0.0);
+            let age_std = (age_now - 50.0) / 18.0;
 
-                for (k, &(cand_cid, min_age)) in RULE_OUT_CANDIDATES.iter().enumerate() {
-                    if age_now < min_age || ro_earliest[k] <= v_day {
-                        continue;
-                    }
-                    // Strictly baseline-risk conditioned (independent of treatment arm & visit count!)
-                    let risk_lin = match cand_cid {
-                        COND_GIBLEED => 0.35 * age_std + 0.30 * latent.u[4],
-                        COND_AMI | COND_STROKE | COND_CHF | COND_AFIB => {
-                            0.35 * age_std + 0.35 * latent.u[0]
-                        }
-                        COND_T2DM => 0.25 * age_std + 0.35 * latent.u[0],
-                        COND_PNEUMONIA => 0.30 * age_std + 0.35 * latent.u[3],
-                        _ => 0.50 * ((age_now - 65.0) / 10.0) + 0.30 * latent.u[2],
-                    };
-                    let rate_k = V3_RO_BASE_RATE[k] * fp_scale * risk_lin.clamp(-3.0, 3.0).exp();
-                    let p_fire = 1.0 - (-rate_k * dt_yr).exp();
-                    if !site_mc_rng.next_bernoulli(p_fire.clamp(0.0, 0.50)) {
-                        continue;
-                    }
-                    ro_earliest[k] = v_day;
-                    let (fp_cid, fp_src_id, fp_src_val): (i32, i32, Cow<'static, str>) =
-                        if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
-                            cand_cid,
-                            v_day,
-                            icd_switch_day,
-                            coding_gran,
-                            &mut site_mc_rng,
-                        ) {
-                            if leaf_src_id != 0 {
-                                (leaf_cid, leaf_src_id, Cow::Owned(leaf_src_code.to_string()))
-                            } else if vocab.is_external() {
-                                (leaf_cid, 0, Cow::Borrowed("UNMAPPED"))
-                            } else {
-                                let (sid, sval) =
-                                    condition_source_mapping(cand_cid, v_day, icd_switch_day);
-                                (leaf_cid, sid, Cow::Borrowed(sval))
-                            }
-                        } else if vocab.is_external() {
-                            (cand_cid, 0, Cow::Borrowed("UNMAPPED"))
-                        } else {
-                            let (sid, sval) =
-                                condition_source_mapping(cand_cid, v_day, icd_switch_day);
-                            (cand_cid, sid, Cow::Borrowed(sval))
-                        };
-                    conditions.push(ConditionRec {
-                        concept_id: fp_cid,
-                        start_day: v_day,
-                        end_day: v_day,
-                        type_concept_id: cond_type,
-                        status_concept_id: STATUS_SECONDARY,
-                        provider_id: latent.provider_id,
-                        visit_local_idx: v_idx,
-                        visit_detail_local_idx: None,
-                        source_concept_id: fp_src_id,
-                        source_value: fp_src_val.clone(),
-                        target_anchor_concept_id: cand_cid,
-                        is_tp: false,
-                        matched_onset_day: None,
-                        source_kind: "rule_out_fp",
-                    });
-                    // Carry-forward repeat rule-out FP (14..=28d later) for realistic 2code30d PPV 0.86-0.96
-                    if repeat_prob > 0.0 && site_mc_rng.next_bernoulli(repeat_prob) {
-                        let rep_lag = 14 + (site_mc_rng.next_u64() % 15) as i32;
-                        let rep_day = v_day.saturating_add(rep_lag);
-                        if let Some((_, p_end)) = containing_period(&obs_periods, rep_day) {
-                            let rep_vi = if let Some(ei) = visits
-                                .iter()
-                                .position(|v| v.visit_concept_id == VISIT_OP && v.start_day == rep_day)
-                            {
-                                ei
-                            } else {
-                                push_visit(
-                                    &mut visits,
-                                    VISIT_OP,
-                                    rep_day,
-                                    0,
-                                    p_end,
-                                    visit_type,
-                                    latent.provider_id,
-                                    latent.care_site_id,
-                                )
-                                .0
-                            };
-                            conditions.push(ConditionRec {
-                                concept_id: fp_cid,
-                                start_day: rep_day,
-                                end_day: rep_day,
-                                type_concept_id: cond_type,
-                                status_concept_id: STATUS_SECONDARY,
-                                provider_id: latent.provider_id,
-                                visit_local_idx: rep_vi,
-                                visit_detail_local_idx: None,
-                                source_concept_id: fp_src_id,
-                                source_value: fp_src_val,
-                                target_anchor_concept_id: cand_cid,
-                                is_tp: false,
-                                matched_onset_day: None,
-                                source_kind: "rule_out_fp_repeat",
-                            });
-                        }
-                    }
-                    break; // at most one rule-out workup per OP/ER encounter
-                }
-            }
-        } else {
-            for (v_day, v_idx) in eligible_visits {
-                if !site_mc_rng.next_bernoulli(mc.rule_out_fp_per_visit_prob) {
+            for (k, &(cand_cid, min_age)) in RULE_OUT_CANDIDATES.iter().enumerate() {
+                if age_now < min_age || ro_earliest[k] <= v_day {
                     continue;
                 }
-                let age_now = ((i64::from(v_day) - i64::from(latent.birth_day)) as f64
-                    / DAYS_PER_YEAR)
-                    .max(0.0);
-                let mut valid_cands: [(i32, usize); 8] = [(0, 0); 8];
-                let mut n_valid = 0_usize;
-                for (k, &(cand_cid, min_age)) in RULE_OUT_CANDIDATES.iter().enumerate() {
-                    if age_now < min_age {
-                        continue;
+                // Strictly baseline-risk conditioned (independent of treatment arm & visit count!)
+                let risk_lin = match cand_cid {
+                    COND_GIBLEED => 0.35 * age_std + 0.30 * latent.u[4],
+                    COND_AMI | COND_STROKE | COND_CHF | COND_AFIB => {
+                        0.35 * age_std + 0.35 * latent.u[0]
                     }
-                    // STRICTLY CAUSAL: exclude ONLY conditions already present at <= v_day
-                    // (NEVER inspect future onset_day > v_day!).
-                    if ro_earliest[k] > v_day {
-                        valid_cands[n_valid] = (cand_cid, k);
-                        n_valid += 1;
-                    }
-                }
-                if n_valid == 0 {
+                    COND_T2DM => 0.25 * age_std + 0.35 * latent.u[0],
+                    COND_PNEUMONIA => 0.30 * age_std + 0.35 * latent.u[3],
+                    _ => 0.50 * ((age_now - 65.0) / 10.0) + 0.30 * latent.u[2],
+                };
+                let rate_k = V3_RO_BASE_RATE[k] * fp_scale * risk_lin.clamp(-3.0, 3.0).exp();
+                let p_fire = 1.0 - (-rate_k * dt_yr).exp();
+                if !site_mc_rng.next_bernoulli(p_fire.clamp(0.0, 0.50)) {
                     continue;
                 }
-                let pick = (site_mc_rng.next_u64() as usize) % n_valid;
-                let (cand_cid, cand_slot) = valid_cands[pick];
-                if v_day < ro_earliest[cand_slot] {
-                    ro_earliest[cand_slot] = v_day;
-                }
+                ro_earliest[k] = v_day;
                 let (fp_cid, fp_src_id, fp_src_val): (i32, i32, Cow<'static, str>) =
                     if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
                         cand_cid,
@@ -3461,12 +2834,54 @@ pub fn project_to_omop(
                     visit_local_idx: v_idx,
                     visit_detail_local_idx: None,
                     source_concept_id: fp_src_id,
-                    source_value: fp_src_val,
+                    source_value: fp_src_val.clone(),
                     target_anchor_concept_id: cand_cid,
                     is_tp: false,
                     matched_onset_day: None,
                     source_kind: "rule_out_fp",
                 });
+                // Carry-forward repeat rule-out FP (14..=28d later) for realistic 2code30d PPV 0.86-0.96
+                if repeat_prob > 0.0 && site_mc_rng.next_bernoulli(repeat_prob) {
+                    let rep_lag = 14 + (site_mc_rng.next_u64() % 15) as i32;
+                    let rep_day = v_day.saturating_add(rep_lag);
+                    if let Some((_, p_end)) = containing_period(&obs_periods, rep_day) {
+                        let rep_vi = if let Some(ei) = visits
+                            .iter()
+                            .position(|v| v.visit_concept_id == VISIT_OP && v.start_day == rep_day)
+                        {
+                            ei
+                        } else {
+                            push_visit(
+                                &mut visits,
+                                VISIT_OP,
+                                rep_day,
+                                0,
+                                p_end,
+                                visit_type,
+                                latent.provider_id,
+                                latent.care_site_id,
+                            )
+                            .0
+                        };
+                        conditions.push(ConditionRec {
+                            concept_id: fp_cid,
+                            start_day: rep_day,
+                            end_day: rep_day,
+                            type_concept_id: cond_type,
+                            status_concept_id: STATUS_SECONDARY,
+                            provider_id: latent.provider_id,
+                            visit_local_idx: rep_vi,
+                            visit_detail_local_idx: None,
+                            source_concept_id: fp_src_id,
+                            source_value: fp_src_val,
+                            target_anchor_concept_id: cand_cid,
+                            is_tp: false,
+                            matched_onset_day: None,
+                            source_kind: "rule_out_fp_repeat",
+                        });
+                    }
+                }
+                break; // at most one rule-out workup per OP/ER encounter
             }
         }
     }
@@ -3957,21 +3372,16 @@ pub fn project_to_omop(
         (pl.day, pl.time_of_day_sec, pl.visit_local_idx, priority, pl.lab.concept_id)
     });
 
-    if v3 {
-        // Deduplicate same-visit, same-day, same-LOINC orders in v3
-        pending_labs.dedup_by(|a, b| {
-            a.visit_local_idx == b.visit_local_idx
-                && a.day == b.day
-                && a.lab.concept_id == b.lab.concept_id
-        });
-    }
+    // Deduplicate same-visit, same-day, same-LOINC orders
+    pending_labs.dedup_by(|a, b| {
+        a.visit_local_idx == b.visit_local_idx
+            && a.day == b.day
+            && a.lab.concept_id == b.lab.concept_id
+    });
 
-    if v2 {
-        *rng = mk_site(FeatureTag::SiteLabs);
-    }
-    // Deprecate `BioOuField` Brownian-bridge lookahead in dgp_version >= 3: ALWAYS use
-    // strictly forward-adapted left-knot `AdaptedOuChain` (zero future-knot peeking!).
-    let v3_owned_ou: Option<AdaptedOuChain> = if v3 && latent.ou_chain.is_none() {
+    *rng = mk_site(FeatureTag::SiteLabs);
+    // Always use strictly forward-adapted left-knot `AdaptedOuChain` (zero future-knot peeking!).
+    let owned_ou: Option<AdaptedOuChain> = if latent.ou_chain.is_none() {
         Some(AdaptedOuChain::new_full(
             spec.seed,
             latent.person_id,
@@ -3981,34 +3391,17 @@ pub fn project_to_omop(
     } else {
         None
     };
-    enum ActiveOu<'a> {
-        Adapted(&'a AdaptedOuChain),
-        Legacy(BioOuField),
-    }
-    let active_ou = match latent.ou_chain.as_ref().or(v3_owned_ou.as_ref()) {
-        Some(chain) => ActiveOu::Adapted(chain),
-        None => ActiveOu::Legacy(BioOuField::new(
-            spec.seed,
-            latent.person_id,
-            cal_start,
-            cal_end,
-            bio_lab_rng,
-        )),
-    };
+    let ou_chain = latent
+        .ou_chain
+        .as_ref()
+        .or(owned_ou.as_ref())
+        .expect("AdaptedOuChain is always initialized");
     let earliest_cond = |cid: i32| -> Option<i32> {
         latent
             .conditions
             .iter()
             .filter(|c| c.concept_id == cid)
             .map(|c| c.onset_day)
-            .min()
-    };
-    let earliest_tx_any = |ings: &[i32]| -> Option<i32> {
-        latent
-            .treatments
-            .iter()
-            .filter(|t| ings.contains(&t.ingredient_concept_id))
-            .map(|t| t.start_day)
             .min()
     };
     let htn_onset_opt = earliest_cond(COND_HTN);
@@ -4019,56 +3412,47 @@ pub fn project_to_omop(
     let copd_onset_opt = earliest_cond(COND_COPD);
     let liver_onset_opt = earliest_cond(COND_LIVER);
     let malig_onset_opt = earliest_cond(COND_MALIGNANCY);
-    let bp_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
-        // Match `biology.rs` & `oracle_prep.rs` strictly: only `cardiometabolic_renal` HTN drugs
-        // (including Losartan/HCTZ in v3, never v1/v2 background Losartan/HCTZ) drive SBP relaxation!
-        latent
-            .treatments
-            .iter()
-            .filter(|t| {
-                t.pathway.as_ref() == "cardiometabolic_renal"
-                    && (t.ingredient_concept_id == DRUG_LISINOPRIL.1
-                        || t.ingredient_concept_id == DRUG_AMLODIPINE.1
-                        || (v3
-                            && (t.ingredient_concept_id == DRUG_LOSARTAN.1
-                                || t.ingredient_concept_id == DRUG_HCTZ.1)))
-            })
-            .map(|t| t.start_day)
-            .min()
-    } else {
-        earliest_tx_any(&[DRUG_LISINOPRIL.1, DRUG_AMLODIPINE.1, ING_HCTZ, ING_LOSARTAN])
-    };
-    let met_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
-        latent
-            .treatments
-            .iter()
-            .filter(|t| {
-                t.pathway.as_ref() == "cardiometabolic_renal"
-                    && t.ingredient_concept_id == DRUG_METFORMIN.1
-            })
-            .map(|t| t.start_day)
-            .min()
-    } else {
-        earliest_tx_any(&[DRUG_METFORMIN.1])
-    };
-    let dm2_start_opt = if matches!(active_ou, ActiveOu::Adapted(_)) {
-        latent
-            .treatments
-            .iter()
-            .filter(|t| {
-                t.pathway.as_ref() == "cardiometabolic_renal"
-                    && (t.ingredient_concept_id == DRUG_EMPAGLIFLOZIN.1
-                        || t.ingredient_concept_id == DRUG_GLIPIZIDE.1
-                        || (v3
-                            && (t.ingredient_concept_id == DRUG_SITAGLIPTIN.1
-                                || t.ingredient_concept_id == DRUG_SEMAGLUTIDE.1)))
-            })
-            .map(|t| t.start_day)
-            .min()
-    } else {
-        earliest_tx_any(&[DRUG_EMPAGLIFLOZIN.1, DRUG_GLIPIZIDE.1])
-    };
-    let statin_start_opt = earliest_tx_any(&[DRUG_ATORVASTATIN.1]);
+    // Match `biology.rs` & `oracle_prep.rs` strictly: only `cardiometabolic_renal` HTN drugs
+    // drive SBP relaxation.
+    let bp_start_opt = latent
+        .treatments
+        .iter()
+        .filter(|t| {
+            t.pathway.as_ref() == "cardiometabolic_renal"
+                && (t.ingredient_concept_id == DRUG_LISINOPRIL.1
+                    || t.ingredient_concept_id == DRUG_AMLODIPINE.1
+                    || t.ingredient_concept_id == DRUG_LOSARTAN.1
+                    || t.ingredient_concept_id == DRUG_HCTZ.1)
+        })
+        .map(|t| t.start_day)
+        .min();
+    let met_start_opt = latent
+        .treatments
+        .iter()
+        .filter(|t| {
+            t.pathway.as_ref() == "cardiometabolic_renal"
+                && t.ingredient_concept_id == DRUG_METFORMIN.1
+        })
+        .map(|t| t.start_day)
+        .min();
+    let dm2_start_opt = latent
+        .treatments
+        .iter()
+        .filter(|t| {
+            t.pathway.as_ref() == "cardiometabolic_renal"
+                && (t.ingredient_concept_id == DRUG_EMPAGLIFLOZIN.1
+                    || t.ingredient_concept_id == DRUG_GLIPIZIDE.1
+                    || t.ingredient_concept_id == DRUG_SITAGLIPTIN.1
+                    || t.ingredient_concept_id == DRUG_SEMAGLUTIDE.1)
+        })
+        .map(|t| t.start_day)
+        .min();
+    let statin_start_opt = latent
+        .treatments
+        .iter()
+        .filter(|t| t.ingredient_concept_id == DRUG_ATORVASTATIN.1)
+        .map(|t| t.start_day)
+        .min();
 
     let mut measurements: Vec<MeasurementRec> = Vec::with_capacity(pending_labs.len());
     let is_female = latent.gender_concept_id == GENDER_FEMALE;
@@ -4091,7 +3475,6 @@ pub fn project_to_omop(
             _ => {}
         }
     }
-    let mut bp_wins: Vec<(i32, i32)> = Vec::new();
     let mut met_wins: Vec<(i32, i32)> = Vec::new();
     let mut dm2_wins: Vec<(i32, i32)> = Vec::new();
     let mut statin_wins: Vec<(i32, i32)> = Vec::new();
@@ -4102,17 +3485,10 @@ pub fn project_to_omop(
     for t in &latent.treatments {
         let win = (t.start_day, t.stop_day);
         let ing = t.ingredient_concept_id;
-        if ing == DRUG_LISINOPRIL.1
-            || ing == DRUG_AMLODIPINE.1
-            || ing == ING_HCTZ
-            || ing == ING_LOSARTAN
-        {
-            bp_wins.push(win);
-            if ing == DRUG_LISINOPRIL.1 || ing == ING_LOSARTAN {
-                raas_wins.push(win);
-            } else if ing == ING_HCTZ {
-                hctz_wins.push(win);
-            }
+        if ing == DRUG_LISINOPRIL.1 || ing == ING_LOSARTAN {
+            raas_wins.push(win);
+        } else if ing == ING_HCTZ {
+            hctz_wins.push(win);
         } else if ing == DRUG_METFORMIN.1 {
             met_wins.push(win);
         } else if ing == DRUG_EMPAGLIFLOZIN.1
@@ -4140,7 +3516,6 @@ pub fn project_to_omop(
         let has_htn = htn_onset_opt.is_some_and(|d| d <= pl.day);
         let has_t2dm = t2dm_onset_opt.is_some_and(|d| d <= pl.day);
         let has_ckd = ckd_onset_opt.is_some_and(|d| d <= pl.day);
-        let on_bp = in_any_win(&bp_wins, pl.day);
         let on_met = in_any_win(&met_wins, pl.day);
         let on_dm2 = in_any_win(&dm2_wins, pl.day);
         let on_statin = in_any_win(&statin_wins, pl.day);
@@ -4150,56 +3525,66 @@ pub fn project_to_omop(
         let acute_ami = in_acute_win(&ami_days, pl.day, 3);
         let acute_inf = in_acute_win(&inf_days, pl.day, 7);
         let acute_sepsis = in_acute_win(&sepsis_days_l, pl.day, 5);
-        let in_acuity = v3 && is_in_acuity_window(&latent.acuity_starts, pl.day);
-        let bio_val = match &active_ou {
-            ActiveOu::Adapted(ou_chain) => {
-            // Strictly forward-adapted left-knot OU evaluation + smooth exponential-filtered m(t)
-            // (ZERO future-knot peeking!).
-            let age =
-                ((i64::from(pl.day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
-            let eval_bmi = || -> f64 {
-                let r = ou_chain.forward_adapted_residual(0, pl.day, spec.seed, latent.person_id);
-                let mu = 26.2
-                    + 3.2 * latent.u[0]
-                    + 2.5 * exp_relax(pl.day, t2dm_onset_opt, 180.0)
-                    + 0.04 * (age - 50.0);
-                (mu + r).clamp(14.0, 62.0)
-            };
-            let eval_ldl = || -> f64 {
-                let r = ou_chain.forward_adapted_residual(5, pl.day, spec.seed, latent.person_id);
-                let mu = 112.0
-                    + 22.0 * latent.u[0]
-                    - 35.0 * exp_relax(pl.day, statin_start_opt, TAU_LDL_DAYS);
-                (mu + r).clamp(30.0, 290.0)
-            };
-            let eval_hgb = || -> f64 {
-                let r = ou_chain.forward_adapted_residual(6, pl.day, spec.seed, latent.person_id);
-                let mu = (if is_female { 13.3 } else { 14.8 })
-                    - 0.45 * latent.u[4]
-                    - if acute_gibleed { 3.8 } else { 0.0 };
-                (mu + r).clamp(5.0, 20.0)
-            };
-            let raw = match pl.lab.concept_id {
-                c if c == LAB_CRP.concept_id => {
-                    let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
-                    let base = 1.5
-                        + 1.2 * latent.u[3].max(0.0)
-                        + if acute_inf { 68.0 } else { 0.0 }
-                        + if in_acuity { 18.0 } else { 0.0 };
-                    (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0)
+        let in_acuity = is_in_acuity_window(&latent.acuity_starts, pl.day);
+        // Strictly forward-adapted left-knot OU evaluation + smooth exponential-filtered m(t)
+        // (ZERO future-knot peeking!).
+        let age =
+            ((i64::from(pl.day) - i64::from(latent.birth_day)) as f64 / DAYS_PER_YEAR).max(1.0);
+        let eval_bmi = || -> f64 {
+            let r = ou_chain.forward_adapted_residual(0, pl.day, spec.seed, latent.person_id);
+            let mu = 26.2
+                + 3.2 * latent.u[0]
+                + 2.5 * exp_relax(pl.day, t2dm_onset_opt, 180.0)
+                + 0.04 * (age - 50.0);
+            (mu + r).clamp(14.0, 62.0)
+        };
+        let eval_ldl = || -> f64 {
+            let r = ou_chain.forward_adapted_residual(5, pl.day, spec.seed, latent.person_id);
+            let mu = 112.0
+                + 22.0 * latent.u[0]
+                - 35.0 * exp_relax(pl.day, statin_start_opt, TAU_LDL_DAYS);
+            (mu + r).clamp(30.0, 290.0)
+        };
+        let eval_hgb = || -> f64 {
+            let r = ou_chain.forward_adapted_residual(6, pl.day, spec.seed, latent.person_id);
+            let mu = (if is_female { 13.3 } else { 14.8 })
+                - 0.45 * latent.u[4]
+                - if acute_gibleed { 3.8 } else { 0.0 };
+            (mu + r).clamp(5.0, 20.0)
+        };
+        let raw = match pl.lab.concept_id {
+            c if c == LAB_CRP.concept_id => {
+                let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
+                let base = 1.5
+                    + 1.2 * latent.u[3].max(0.0)
+                    + if acute_inf { 68.0 } else { 0.0 }
+                    + if in_acuity { 18.0 } else { 0.0 };
+                (base + (base * 0.25 + 1.0) * z.abs()).clamp(0.1, 350.0)
+            }
+            c if c == LAB_TROPONIN.concept_id => {
+                let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
+                if acute_ami {
+                    (450.0 + 380.0 * z.abs()).clamp(1.0, 25_000.0)
+                } else if in_acuity {
+                    (18.0 + 16.0 * z.abs()).clamp(1.0, 25_000.0)
+                } else {
+                    (5.0 + 4.5 * z.abs()).clamp(1.0, 25_000.0)
                 }
-                c if c == LAB_TROPONIN.concept_id => {
-                    let z = det_day_normal(spec.seed, latent.person_id, c as u64, pl.day);
-                    if acute_ami {
-                        (450.0 + 380.0 * z.abs()).clamp(1.0, 25_000.0)
-                    } else if in_acuity {
-                        (18.0 + 16.0 * z.abs()).clamp(1.0, 25_000.0)
-                    } else {
-                        (5.0 + 4.5 * z.abs()).clamp(1.0, 25_000.0)
-                    }
-                }
-                3038553 => eval_bmi(),
-                3004249 => ou_chain.sbp_at(
+            }
+            3038553 => eval_bmi(),
+            3004249 => ou_chain.sbp_at(
+                pl.day,
+                latent.birth_day,
+                latent.u,
+                htn_onset_opt,
+                bp_start_opt,
+                false,
+                spec.seed,
+                latent.person_id,
+            ),
+            3012888 => {
+                let r = ou_chain.forward_adapted_residual(2, pl.day, spec.seed, latent.person_id);
+                let sbp = ou_chain.sbp_at(
                     pl.day,
                     latent.birth_day,
                     latent.u,
@@ -4208,115 +3593,98 @@ pub fn project_to_omop(
                     false,
                     spec.seed,
                     latent.person_id,
-                ),
-                3012888 => {
-                    let r = ou_chain.forward_adapted_residual(2, pl.day, spec.seed, latent.person_id);
-                    let sbp = ou_chain.sbp_at(
+                );
+                let mu = 76.0
+                    + 4.5 * latent.u[0]
+                    + 9.5 * exp_relax(pl.day, htn_onset_opt, TAU_SBP_DAYS)
+                    - 6.0 * exp_relax(pl.day, bp_start_opt, TAU_SBP_DAYS);
+                (mu + r).clamp(40.0, 135.0).min((sbp - 20.0).max(40.0))
+            }
+            3004410 => ou_chain.hba1c_at(
+                pl.day,
+                latent.u,
+                t2dm_onset_opt,
+                met_start_opt,
+                dm2_start_opt,
+                false,
+                spec.seed,
+                latent.person_id,
+            ),
+            3016723 => {
+                ou_chain
+                    .scr_and_egfr_at(
                         pl.day,
                         latent.birth_day,
+                        is_female,
                         latent.u,
-                        htn_onset_opt,
-                        bp_start_opt,
+                        ckd_onset_opt,
                         false,
                         spec.seed,
                         latent.person_id,
-                    );
-                    let mu = 76.0
-                        + 4.5 * latent.u[0]
-                        + 9.5 * exp_relax(pl.day, htn_onset_opt, TAU_SBP_DAYS)
-                        - 6.0 * exp_relax(pl.day, bp_start_opt, TAU_SBP_DAYS);
-                    (mu + r).clamp(40.0, 135.0).min((sbp - 20.0).max(40.0))
-                }
-                3004410 => ou_chain.hba1c_at(
-                    pl.day,
-                    latent.u,
-                    t2dm_onset_opt,
-                    met_start_opt,
-                    dm2_start_opt,
-                    false,
-                    spec.seed,
-                    latent.person_id,
-                ),
-                3016723 => {
-                    ou_chain
-                        .scr_and_egfr_at(
-                            pl.day,
-                            latent.birth_day,
-                            is_female,
-                            latent.u,
-                            ckd_onset_opt,
-                            false,
-                            spec.seed,
-                            latent.person_id,
-                        )
-                        .0
-                }
-                1619025 => {
-                    ou_chain
-                        .scr_and_egfr_at(
-                            pl.day,
-                            latent.birth_day,
-                            is_female,
-                            latent.u,
-                            ckd_onset_opt,
-                            false,
-                            spec.seed,
-                            latent.person_id,
-                        )
-                        .1
-                }
-                3028288 => eval_ldl(),
-                3000963 => eval_hgb(),
-                other_cid => eval_panel_lab_v3(
-                    other_cid,
-                    spec.seed,
-                    &latent,
-                    pl.day,
-                    age,
-                    is_female,
-                    if other_cid == LAB_WEIGHT.concept_id { eval_bmi() } else { 26.0 },
-                    if other_cid == LAB_HCT.concept_id { eval_hgb() } else { 14.0 },
-                    if other_cid == LAB_TCHOL.concept_id { eval_ldl() } else { 110.0 },
-                    has_htn,
-                    has_t2dm,
-                    has_ckd,
-                    chf_onset_opt.is_some_and(|d| d <= pl.day),
-                    afib_onset_opt.is_some_and(|d| d <= pl.day),
-                    copd_onset_opt.is_some_and(|d| d <= pl.day),
-                    liver_onset_opt.is_some_and(|d| d <= pl.day),
-                    malig_onset_opt.is_some_and(|d| d <= pl.day),
-                    acute_gibleed,
-                    acute_ami,
-                    acute_inf,
-                    acute_sepsis,
-                    in_acuity,
-                    on_met,
-                    on_dm2,
-                    on_statin,
-                    in_any_win(&warfarin_wins, pl.day),
-                    in_any_win(&raas_wins, pl.day),
-                    in_any_win(&hctz_wins, pl.day),
-                    in_any_win(&furosemide_wins, pl.day),
-                ),
-            };
-            (raw * 100.0).round() / 100.0
+                    )
+                    .0
             }
-            ActiveOu::Legacy(legacy_field) => legacy_field.sample(
-                pl.lab,
+            1619025 => {
+                ou_chain
+                    .scr_and_egfr_at(
+                        pl.day,
+                        latent.birth_day,
+                        is_female,
+                        latent.u,
+                        ckd_onset_opt,
+                        false,
+                        spec.seed,
+                        latent.person_id,
+                    )
+                    .1
+            }
+            3028288 => eval_ldl(),
+            3000963 => eval_hgb(),
+            other_cid => eval_panel_lab_v3(
+                other_cid,
+                spec.seed,
                 &latent,
                 pl.day,
+                age,
+                is_female,
+                if other_cid == LAB_WEIGHT.concept_id {
+                    eval_bmi()
+                } else {
+                    26.0
+                },
+                if other_cid == LAB_HCT.concept_id {
+                    eval_hgb()
+                } else {
+                    14.0
+                },
+                if other_cid == LAB_TCHOL.concept_id {
+                    eval_ldl()
+                } else {
+                    110.0
+                },
                 has_htn,
                 has_t2dm,
                 has_ckd,
+                chf_onset_opt.is_some_and(|d| d <= pl.day),
+                afib_onset_opt.is_some_and(|d| d <= pl.day),
+                copd_onset_opt.is_some_and(|d| d <= pl.day),
+                liver_onset_opt.is_some_and(|d| d <= pl.day),
+                malig_onset_opt.is_some_and(|d| d <= pl.day),
                 acute_gibleed,
                 acute_ami,
                 acute_inf,
-                on_bp,
+                acute_sepsis,
+                in_acuity,
                 on_met,
                 on_dm2,
                 on_statin,
+                in_any_win(&warfarin_wins, pl.day),
+                in_any_win(&raas_wins, pl.day),
+                in_any_win(&hctz_wins, pl.day),
+                in_any_win(&furosemide_wins, pl.day),
             ),
         };
+        let bio_val = (raw * 100.0).round() / 100.0;
         let observed_val = if rng.next_bernoulli(spec.site.lab_value_completeness) {
             Some(bio_val)
         } else {

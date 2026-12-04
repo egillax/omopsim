@@ -28,7 +28,6 @@ VENDOR_PLATFORMS = (
     "aarch64-apple-darwin",
     "x86_64-pc-windows-gnu",
     "x86_64-pc-windows-msvc",
-    "wasm32-unknown-emscripten",
 )
 
 TOP_LEVEL_DROP_DIRS = frozenset(
@@ -146,6 +145,8 @@ def _write_inst_authors(pkg_root: Path, vendor_dir: Path) -> int:
     replacement = f"Authors@R: c(\n{author_line},\n{crate_cph}\n    )"
     if target in desc_txt:
         desc_path.write_text(desc_txt.replace(target, replacement, 1), encoding="utf-8")
+    else:
+        raise RuntimeError("Failed to inject Rust crate cph entry into staged DESCRIPTION")
     return count
 
 

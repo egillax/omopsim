@@ -21,7 +21,7 @@ Website, guides, and benchmarks: **[egillax.github.io/omopsim](https://egillax.g
 - **Isolated analytical oracle (`oracle.*`):** Evaluates competing-risk cumulative incidence via Rao-Blackwellized Monte Carlo integration of the generative hazard kernels (`predict_risk` + `true_risk_se`), closed-form structural hazard ratios (`true_hr`), individual counterfactuals (`counterfactuals`, `marginal_effect`), phenotype sensitivity and PPV (`evaluate_phenotype`), incidence/prevalence, drug utilization, and self-controlled case series (SCCS) incidence rate ratios strictly from `<= cohort_start_date`.
 - **Multi-site federated networks:** `NetworkSimulation` (Python) and `omopsimNetwork()` (R) simulate multi-database studies across five healthcare archetypes (`eu_gp`, `us_commercial_claims`, `us_medicare_claims`, `hospital_ehr`, `nordic_linked`) in `independent` or `coupled` population modes.
 - **2-tier clean-room vocabulary:** Bundles an 80 KB offline `Vocab.core()` (513 verified Athena non-custom concepts from OMOP structural vocabularies, NLM RxNorm, LOINC, UCUM, and ICD-10-CM/ICD-9-CM; zero SNOMED CT, WHO ATC, CPT-4, or MedDRA redistribution), plus `omopsim vocab compile athena.zip` (`Vocab.athena()`) for full Athena leaf scattering.
-- **CPU performance & determinism:** Thread-invariant, prefix-stable `SplitMix64 -> PCG64` Rust engine streaming directly to Zstd Parquet, DuckDB, SQLite, and PostgreSQL.
+- **CPU performance & determinism:** Thread-invariant, prefix-stable `SplitMix64 -> PCG64` Rust engine streaming directly to Zstd Parquet, DuckDB, and PostgreSQL.
 
 ---
 
@@ -72,7 +72,7 @@ with sim.generate("./out_ehr", oracle=True) as run:
 
 ### R (`omopsimR` — zero Python, embedded native Rust via `extendr`)
 
-`omopsimR` compiles the native Rust engine directly into the R package via `extendr` (no Python, no `reticulate`, and no external CLI binary needed) and connects to DARWIN EU (`CDMConnector`) and OHDSI HADES (`DatabaseConnector`). Requires Rust >= 1.85 when installing from source.
+`omopsimR` compiles the native Rust engine directly into the R package via `extendr` (no Python, no `reticulate`, and no external CLI binary needed) and connects to DuckDB (`DBI`/`duckdb`) and OHDSI HADES (`DatabaseConnector`). Requires Rust >= 1.85 when installing from source.
 
 ```r
 # Install self-contained offline vendored source tarball from GitHub Releases:
@@ -93,7 +93,6 @@ ds <- omopsimGenerate(
   format = "duckdb"
 )
 
-cdm  <- omopsimCdm(ds)                     # DARWIN EU CDMConnector
 conn <- omopsimConnectionDetails(ds)       # OHDSI HADES DatabaseConnector
 hr   <- omopsimTrueHr(ds, "gi_bleed", "celecoxib", "non_selective_nsaid")
 

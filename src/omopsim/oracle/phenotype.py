@@ -33,6 +33,12 @@ from numpy.typing import NDArray
 from scipy.stats import norm
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import (
+    parse_strict_iso_date as _parse_strict_iso_date,
+)
+from omopsim._spec import (
+    sql_path as _sql_path,
+)
 from omopsim.oracle.epi import (
     CONDITION_ALIASES,
     NEGATIVE_CONTROL_IDS,
@@ -40,8 +46,6 @@ from omopsim.oracle.epi import (
     Stratum,
     _age_years_sql,
     _parse_spec_calendar,
-    _parse_strict_iso_date,
-    _sql_path,
     _validate_stratify_by,
     resolve_condition,
 )
@@ -247,8 +251,8 @@ def _validate_calendar(calendar: tuple[str, str] | None, spec_json: str) -> tupl
         return _parse_spec_calendar(spec_json)
     if isinstance(calendar, (str, bytes)) or len(calendar) != 2:
         raise SpecificationError("calendar must be a (start_date, end_date) 2-tuple")
-    w_start = _parse_strict_iso_date(calendar[0], field_name="calendar[0]")
-    w_end = _parse_strict_iso_date(calendar[1], field_name="calendar[1]")
+    w_start = _parse_strict_iso_date(calendar[0], "calendar[0]")
+    w_end = _parse_strict_iso_date(calendar[1], "calendar[1]")
     if w_start > w_end:
         raise SpecificationError(
             f"calendar start ({w_start}) must not follow calendar end ({w_end})"

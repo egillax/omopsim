@@ -31,7 +31,7 @@ def _sql_path(path: Path) -> str:
 
 
 def test_sccs_dgp_v2_substream_invariance(tmp_path: Path) -> None:
-    """In dgp_version=2, enabling clean SCCS (mortality_log_hr=0) leaves all non-SCCS data exact."""
+    """Enabling clean SCCS (mortality_log_hr=0) leaves all non-SCCS data exact."""
     pop = Population(n=1_000, calendar=("2016-01-01", "2024-12-31"))
     clin_base = ClinicalModel.general_population(background_cloud_size=50)
     clin_sccs = clin_base.with_sccs(SccsScenarioConfig.clean(true_irr=3.0))
@@ -40,12 +40,12 @@ def test_sccs_dgp_v2_substream_invariance(tmp_path: Path) -> None:
 
     d_base = tmp_path / "base"
     d_sccs = tmp_path / "sccs"
-    osim.Simulation(
-        population=pop, clinical=clin_base, site=site, dgp_version=2, seed=2026
-    ).generate(d_base, oracle=True).close()
-    osim.Simulation(
-        population=pop, clinical=clin_sccs, site=site, dgp_version=2, seed=2026
-    ).generate(d_sccs, oracle=True).close()
+    osim.Simulation(population=pop, clinical=clin_base, site=site, seed=2026).generate(
+        d_base, oracle=True
+    ).close()
+    osim.Simulation(population=pop, clinical=clin_sccs, site=site, seed=2026).generate(
+        d_sccs, oracle=True
+    ).close()
 
     # 1. Exact bit-for-bit oracle_person invariance
     assert pq.read_table(d_base / "oracle" / "oracle_person.parquet").equals(
@@ -115,7 +115,8 @@ def test_sccs_dgp_v2_substream_invariance(tmp_path: Path) -> None:
         assert len(de1) > 0
         assert de1 == de2, "Non-SCCS cdm/drug_exposure rows differed under SCCS!"
 
-        # 5. Exact invariance of all non-SCCS cdm/condition_occurrence rows
+        # 5. Exact invariance of all non-SCCS primary cdm/condition_occurrence rows
+        #    (excluding secondary IP comorbidity carry-forward codes 32908 on new SCCS IP stays)
         co_cols = (
             "person_id, condition_concept_id, condition_start_date, condition_start_datetime, "
             "condition_end_date, condition_end_datetime, condition_type_concept_id, "
@@ -125,11 +126,13 @@ def test_sccs_dgp_v2_substream_invariance(tmp_path: Path) -> None:
         p_base_co = _sql_path(d_base / "cdm" / "condition_occurrence.parquet")
         co1 = con.execute(
             f"SELECT {co_cols} FROM read_parquet('{p_base_co}') "
-            f"WHERE condition_concept_id <> {DEFAULT_SCCS_OUTCOME_CONCEPT} ORDER BY ALL"
+            f"WHERE condition_concept_id <> {DEFAULT_SCCS_OUTCOME_CONCEPT} "
+            "  AND COALESCE(condition_status_concept_id, 0) <> 32908 ORDER BY ALL"
         ).fetchall()
         co2 = con.execute(
             f"SELECT {co_cols} FROM read_parquet('{p_sccs_co}') "
-            f"WHERE condition_concept_id <> {DEFAULT_SCCS_OUTCOME_CONCEPT} ORDER BY ALL"
+            f"WHERE condition_concept_id <> {DEFAULT_SCCS_OUTCOME_CONCEPT} "
+            "  AND COALESCE(condition_status_concept_id, 0) <> 32908 ORDER BY ALL"
         ).fetchall()
         assert len(co1) > 0
         assert co1 == co2, "Non-SCCS cdm/condition_occurrence rows differed under SCCS!"
@@ -165,7 +168,7 @@ def test_dus_dgp_v2_substream_invariance_and_dqd_days_supply_cap(tmp_path: Path)
             clinical=clin_none,
             site=site,
             cdm_version=cdm_v,
-            dgp_version=2,
+            dgp_version=3,
             seed=42,
         ).generate(d_none, oracle=True).close()
         osim.Simulation(
@@ -173,7 +176,7 @@ def test_dus_dgp_v2_substream_invariance_and_dqd_days_supply_cap(tmp_path: Path)
             clinical=clin_real,
             site=site,
             cdm_version=cdm_v,
-            dgp_version=2,
+            dgp_version=3,
             seed=42,
         ).generate(d_real, oracle=True).close()
 
@@ -209,11 +212,19 @@ def test_dus_dgp_v2_substream_invariance_and_dqd_days_supply_cap(tmp_path: Path)
                 f"Expected 14/30/60-day fills in {site_name} v{cdm_v}, got {sorted(distinct_ds)}"
             )
 
-            # Baseline none() emits zero 14-day fills and zero titrated 2x fills
-            none_14 = con_none.execute(
-                "SELECT COUNT(*) FROM main.drug_exposure WHERE days_supply = 14"
-            ).fetchone()
+            # Baseline none() emits zero 14-day starter fills on chronic DUS ingredients
+            chronic_14_sql = """
+                SELECT COUNT(*)
+                FROM main.drug_exposure de
+                JOIN main.concept_ancestor ca
+                  ON de.drug_concept_id = ca.descendant_concept_id
+                WHERE ca.ancestor_concept_id IN (1503297, 1308216, 1545958)
+                  AND de.days_supply = 14
+            """
+            none_14 = con_none.execute(chronic_14_sql).fetchone()
+            real_14 = con_real.execute(chronic_14_sql).fetchone()
             assert none_14 is not None and int(none_14[0]) == 0
+            assert real_14 is not None and int(real_14[0]) > 0
 
             # Dose titration (quantity == 2 * days_supply) for Metformin & Atorvastatin
             for ing_id, label in ((1_503_297, "Metformin"), (1_545_958, "Atorvastatin")):
@@ -334,7 +345,7 @@ def test_sccs_all_modes_pass_dqd_v54_and_v55(tmp_path: Path) -> None:
                 clinical=clinical,
                 site=SiteProfile.preset(site_name),
                 cdm_version=cdm_v,
-                dgp_version=2,
+                dgp_version=3,
                 seed=303,
             ).generate(out_dir, oracle=True).close()
 
@@ -373,7 +384,7 @@ def test_sccs_forward_deferral_and_event_dependent_mortality_end_to_end(tmp_path
             ).with_event_deferral(days=14, rr=0.05),
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=401,
     ).generate(d_def, oracle=True).close()
 
@@ -458,7 +469,7 @@ def test_sccs_forward_deferral_and_event_dependent_mortality_end_to_end(tmp_path
             ).with_contraindication(rr=0.0),
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=402,
     ).generate(d_con, oracle=True).close()
 
@@ -524,7 +535,7 @@ def test_sccs_forward_deferral_and_event_dependent_mortality_end_to_end(tmp_path
                 ).with_event_dependent_observation(mortality_log_hr=log_hr, days=30),
             ),
             site=site,
-            dgp_version=2,
+            dgp_version=3,
             seed=403,
         ).generate(d_m, oracle=True).close()
 
@@ -605,7 +616,7 @@ def test_sccs_forward_deferral_and_event_dependent_mortality_end_to_end(tmp_path
             ),
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=404,
     ).generate(d_seas, oracle=True).close()
 
@@ -655,7 +666,7 @@ def test_data_driven_negative_controls_50_tier0_and_custom_concepts(tmp_path: Pa
             background_cloud_size=1_200,
         ),
         site=SiteProfile.preset("gp"),
-        dgp_version=2,
+        dgp_version=3,
         seed=505,
     ).generate(d_nc50, oracle=True).close()
 
@@ -717,7 +728,7 @@ def test_data_driven_negative_controls_50_tier0_and_custom_concepts(tmp_path: Pa
             background_cloud_size=200,
         ),
         site=SiteProfile.preset("gp"),
-        dgp_version=2,
+        dgp_version=3,
         seed=506,
     ).generate(d_custom, oracle=True).close()
 
@@ -846,7 +857,7 @@ def test_m4a_config_validation_and_json_toml_roundtrip(tmp_path: Path) -> None:
         ),
         site=SiteProfile.preset("claims"),
         cdm_version="5.5",
-        dgp_version=2,
+        dgp_version=3,
         seed=909,
     )
 
@@ -875,7 +886,7 @@ def test_m4a_config_validation_and_json_toml_roundtrip(tmp_path: Path) -> None:
             sccs=SccsScenarioConfig.clean(true_irr=1.8),
         ),
         site=SiteProfile.preset("gp"),
-        dgp_version=2,
+        dgp_version=3,
         seed=910,
     )
     c_json = osim.Simulation.from_config(sim_custom.to_config(tmp_path / "m4a_custom.json"))

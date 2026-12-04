@@ -20,7 +20,6 @@ from omopsim.vocab import (
     core_vocab_dir,
     export_athena_compile_sql,
 )
-from omopsim.vocab._core_data import _DRUGS
 
 # Synthetic concept IDs for mock Athena drug/condition/ICD tests (below 2B custom threshold)
 _METFORMIN_ING = 1503297
@@ -728,7 +727,17 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> None:
 def test_pathway_drug_ingredients_matches_core_vocab() -> None:
     assert len(PATHWAY_DRUG_INGREDIENTS) == 65
     assert len(set(PATHWAY_DRUG_INGREDIENTS)) == 65
-    assert set(PATHWAY_DRUG_INGREDIENTS) == {d.ingredient_id for d in _DRUGS}
+    c_path = str((core_vocab_dir() / "concept.parquet").resolve()).replace("'", "''")
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"SELECT concept_id FROM read_parquet('{c_path}') "
+            "WHERE domain_id = 'Drug' AND concept_class_id = 'Ingredient' "
+            "AND standard_concept = 'S'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert set(PATHWAY_DRUG_INGREDIENTS) == {int(r[0]) for r in rows}
     assert DRUG_LEAF_INDEX_FILENAME == "_omopsim_drug_leaf_index.parquet"
     # Backwards compatibility: CompiledAthenaSummary can still be constructed without the new field
     compat = CompiledAthenaSummary(

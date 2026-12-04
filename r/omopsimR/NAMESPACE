@@ -2,13 +2,11 @@
 
 S3method(print,omopsim_dataset)
 S3method(print,omopsim_network)
-export(omopsimCdm)
 export(omopsimConnectionDetails)
 export(omopsimEvaluateOracleRisk)
 export(omopsimGenerate)
 export(omopsimInfo)
 export(omopsimLoadParquetToDuckdb)
-export(omopsimLoadParquetToSqlite)
 export(omopsimMarginalEffect)
 export(omopsimNetwork)
 export(omopsimOracleTables)

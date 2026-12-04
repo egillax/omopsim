@@ -200,7 +200,7 @@ jobs:
       - name: Install R dependencies
         shell: Rscript {0}
         run: |
-          install.packages(c("DBI", "duckdb", "jsonlite", "testthat", "RSQLite", "bit64", "dplyr"))
+          install.packages(c("DBI", "duckdb", "testthat"))
       - name: Install omopsimR (in-process extendr)
         env:
           NOT_CRAN: "true"
@@ -229,7 +229,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq devscripts pandoc
           cargo install --locked cargo-vendor-filterer
-          Rscript -e 'install.packages(c("DBI", "duckdb", "jsonlite", "testthat", "RSQLite", "bit64", "dplyr"))'
+          Rscript -e 'install.packages(c("DBI", "duckdb", "testthat"))'
       - name: Stage vendored CRAN tarball and run offline R CMD check --as-cran
         shell: bash
         run: |

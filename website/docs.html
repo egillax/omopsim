@@ -99,7 +99,7 @@ pip install "omopsim[postgresql,cohorts] @ git+https://github.com/egillax/omopsi
         </div>
 
         <h3>R (<code>omopsimR</code> — zero Python, embedded native Rust via <code>extendr</code>)</h3>
-        <p>Requires a Rust toolchain (<code>rustc &gt;= 1.85</code> and <code>cargo</code>) when building from source; all Rust dependencies are vendored inside the release source tarball for offline compilation. Optional OHDSI packages (<code>CDMConnector</code>, <code>DatabaseConnector</code>) are only needed if you call <code>omopsimCdm()</code> or <code>omopsimConnectionDetails()</code>.</p>
+        <p>Requires a Rust toolchain (<code>rustc &gt;= 1.85</code> and <code>cargo</code>) when building from source; all Rust dependencies are vendored inside the release source tarball for offline compilation. Optional OHDSI package (<code>DatabaseConnector</code>) is only needed if you call <code>omopsimConnectionDetails()</code>.</p>
         <div class="code-box">
           <div class="code-bar">
             <span class="code-label">R</span>
@@ -125,7 +125,6 @@ omopsimR::<span class="tok-fn">omopsimInfo</span>()</code></pre>
         <p><code>sim.generate(out_dir, oracle=True)</code> streams Zstd-compressed Parquet tables to <code>out_dir/cdm/</code> and latent ground truth to <code>out_dir/oracle/</code>. When <code>out_dir</code> is omitted (<code>None</code>), a temporary directory is created and automatically deleted when the <code>with</code> block exits; when an explicit <code>out_dir</code> is given, Parquet files persist on disk after exit.</p>
         <ul>
           <li><strong>DuckDB (<code>run.to_duckdb(path, materialize=True)</code>):</strong> Copies Parquet into native DuckDB tables (<code>main.*</code> for OMOP CDM, <code>results.cohort</code> for cohorts, <code>oracle.*</code> for isolated latent truth). Pass <code>materialize=False</code> for instant zero-copy views over Parquet.</li>
-          <li><strong>SQLite (<code>run.to_sqlite(path, oracle_path=...)</code>):</strong> Writes CDM tables to SQLite and optionally writes oracle tables into a separate SQLite file.</li>
           <li><strong>PostgreSQL (<code>run.to_postgresql(url)</code>):</strong> Bulk-ingests via Arrow Database Connectivity (<code>adbc-driver-postgresql</code>) into configurable <code>cdm_schema</code>, <code>results</code>, and <code>oracle_schema</code>.</li>
         </ul>
 
@@ -328,7 +327,7 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
       <!-- 7. R Package -->
       <section id="r-package" class="doc-section">
         <h2>R package (<code>omopsimR</code>) <a class="anchor-link" href="#r-package" aria-label="Link to R package">#</a></h2>
-        <p><code>omopsimR</code> embeds the native Rust engine directly in-process via <code>extendr</code> (zero Python, zero <code>reticulate</code>, zero subprocess or temporary CSV overhead) and loads Parquet tables into DuckDB or SQLite via native <code>DBI</code>.</p>
+        <p><code>omopsimR</code> embeds the native Rust engine directly in-process via <code>extendr</code> (zero Python, zero <code>reticulate</code>, zero subprocess or temporary CSV overhead) and loads Parquet tables into DuckDB via native <code>DBI</code>.</p>
 
         <div class="table-wrap">
           <table>
@@ -342,15 +341,11 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
               </tr>
               <tr>
                 <td><code>omopsimGenerate</code></td>
-                <td><code>(outDir = NULL, n = 10000L, site = "gp", cdmVersion = "5.4", seed = 42L, format = "duckdb", ...)</code><br/>Generates a single-site OMOP CDM database (DuckDB, SQLite, or Parquet) plus optional <code>oracle.*</code> schema.</td>
+                <td><code>(outDir = NULL, n = 10000L, site = "gp", cdmVersion = "5.4", seed = 42L, format = "duckdb", ...)</code><br/>Generates a single-site OMOP CDM database (DuckDB or Parquet) plus optional <code>oracle.*</code> schema.</td>
               </tr>
               <tr>
                 <td><code>omopsimNetwork</code></td>
                 <td><code>(outDir = NULL, sites = c("eu_gp", "us_commercial_claims", ...), nPerSite = 1000L, mode = "independent", format = "duckdb", ...)</code><br/>Generates a multi-site federated network of databases.</td>
-              </tr>
-              <tr>
-                <td><code>omopsimCdm</code></td>
-                <td><code>(x, writeSchema = NULL, cdmName = NULL, ...)</code><br/>Returns a DARWIN EU <code>CDMConnector::cdmFromCon()</code> object.</td>
               </tr>
               <tr>
                 <td><code>omopsimConnectionDetails</code></td>
@@ -378,7 +373,7 @@ sim = osim.<span class="tok-fn">Simulation</span>(population=osim.<span class="t
 
         <div class="code-box">
           <div class="code-bar">
-            <span class="code-label">R · end-to-end CDMConnector / DatabaseConnector + Oracle risk + multi-site network</span>
+            <span class="code-label">R · end-to-end DuckDB / DatabaseConnector + Oracle risk + multi-site network</span>
             <button class="copy-btn" type="button" data-copy-target="#c-r-recipe">Copy</button>
           </div>
           <div class="code-body">
@@ -389,9 +384,10 @@ ds &lt;- <span class="tok-fn">omopsimGenerate</span>(
   cdmVersion = <span class="tok-str">"5.4"</span>, seed = <span class="tok-num">42L</span>, format = <span class="tok-str">"duckdb"</span>
 )
 
-<span class="tok-cm"># Connect via DARWIN EU (CDMConnector) or OHDSI HADES (DatabaseConnector)</span>
-<span class="tok-cm"># cdm  &lt;- omopsimCdm(ds)</span>
+<span class="tok-cm"># Connect via OHDSI HADES (DatabaseConnector) or DARWIN EU (CDMConnector)</span>
 <span class="tok-cm"># conn &lt;- omopsimConnectionDetails(ds)</span>
+<span class="tok-cm"># con  &lt;- DBI::dbConnect(duckdb::duckdb(), ds$db_path)</span>
+<span class="tok-cm"># cdm  &lt;- CDMConnector::cdmFromCon(con, cdmSchema = "main", writeSchema = "results")</span>
 
 cohort &lt;- <span class="tok-fn">data.frame</span>(
   person_id = <span class="tok-fn">c</span>(<span class="tok-num">1L</span>, <span class="tok-num">2L</span>, <span class="tok-num">3L</span>),
@@ -417,7 +413,7 @@ net &lt;- <span class="tok-fn">omopsimNetwork</span>(
         <h2>CLI reference <a class="anchor-link" href="#cli" aria-label="Link to CLI">#</a></h2>
         <p>There are two command-line entry points with distinct scopes:</p>
         <ul>
-          <li><strong><code>omopsim</code> (installed by the Python package):</strong> Full orchestration including DuckDB materialization (<code>--duckdb</code>), contract validation (<code>validate</code>), Athena compilation (<code>vocab compile</code>), federated networks (<code>network generate</code>), and Eunomia-style fixture bundles (<code>fixture build</code>).</li>
+          <li><strong><code>omopsim</code> (installed by the Python package):</strong> Full orchestration including DuckDB materialization (<code>--duckdb</code>), contract validation (<code>validate</code>), Athena compilation (<code>vocab compile</code>), and federated networks (<code>network generate</code>).</li>
           <li><strong><code>omopsim-cli</code> (standalone Rust binary from GitHub Releases):</strong> Zero-Python engine exposing <code>info</code>, <code>generate</code> (Parquet output, uses <code>--site</code>), and <code>oracle</code>.</li>
         </ul>
 
@@ -431,8 +427,7 @@ net &lt;- <span class="tok-fn">omopsimNetwork</span>(
             <pre id="c-cli-py"><code>omopsim generate --profile linked --n 100000 --cdm-version 5.5 --seed 1 \
   --out ./linked_100k --duckdb ./linked_100k.duckdb
 omopsim validate ./linked_100k
-omopsim network generate --n-per-site 10000 --out ./net_out --duckdb
-omopsim fixture build --preset gp-10k --out ./fixture_out</code></pre>
+omopsim network generate --n-per-site 10000 --out ./net_out --duckdb</code></pre>
           </div>
         </div>
 

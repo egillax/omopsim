@@ -9,7 +9,6 @@ omopsimLoadParquetToDuckdb(
   dbPath,
   materialize = TRUE,
   includeOracle = TRUE,
-  initAchillesTables = TRUE,
   overwrite = TRUE,
   cdmSchema = "main",
   resultsSchema = "results",
@@ -25,8 +24,6 @@ omopsimLoadParquetToDuckdb(
 
 \item{includeOracle}{If \code{TRUE} and \verb{oracle/} exists, load into isolated \code{oracleSchema}.}
 
-\item{initAchillesTables}{If \code{TRUE}, pre-create lowercase \verb{achilles_*} tables in \code{resultsSchema}.}
-
 \item{overwrite}{If \code{TRUE}, replace an existing file at \code{dbPath}.}
 
 \item{cdmSchema}{Target DuckDB schema name for OMOP CDM tables (default \code{"main"}).}
@@ -39,11 +36,10 @@ omopsimLoadParquetToDuckdb(
 Normalized path to \code{dbPath}.
 }
 \description{
-Loads allowed OMOP CDM v5.4/v5.5 Parquet tables into \code{cdmSchema} (default \code{"main"}),
-creates a writable \code{resultsSchema} (\code{cohort}, \code{cohort_definition}, and optional
-lowercase Achilles tables), and loads allowed \verb{oracle/*.parquet} tables into an
-isolated \code{oracleSchema} (default \code{"oracle"}). Stages into a temporary sibling file
-and atomically promotes it so pre-existing databases remain intact on failure.
+Loads OMOP CDM v5.4/v5.5 Parquet tables from \verb{cdm/} into \code{cdmSchema} (default
+\code{"main"}), initializes a writable \code{resultsSchema} (\code{cohort} and
+\code{cohort_definition}), and loads \verb{oracle/*.parquet} tables into an isolated
+\code{oracleSchema} (default \code{"oracle"}).
 }
 \examples{
 out <- tempfile("omopsim_ddb_")

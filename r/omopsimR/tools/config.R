@@ -1,114 +1,61 @@
-# Note: Any variables prefixed with `.` are used for text
-# replacement in the Makevars.in and Makevars.win.in
+msrv <- "1.85.0"
 
-# check the packages MSRV first
-source("tools/msrv.R")
-
-# check DEBUG and NOT_CRAN environment variables
-env_debug <- Sys.getenv("DEBUG")
-env_not_cran <- Sys.getenv("NOT_CRAN")
-
-# check if vendored crates exist (compressed archive or unpacked directory)
-vendor_exists <- file.exists("src/rust/vendor.tar.xz") || dir.exists("src/vendor")
-
-is_not_cran <- env_not_cran != ""
-is_debug <- env_debug != ""
-
-if (is_debug) {
-  # if we have DEBUG then we set not cran to true
-  # CRAN is always release build
-  is_not_cran <- TRUE
-  message("Creating DEBUG build.")
+user_home <- if (.Platform[["OS.type"]] == "windows") {
+  hp <- Sys.getenv("USERPROFILE", unset = "")
+  if (nzchar(hp)) hp else Sys.getenv("HOME", unset = "")
+} else {
+  Sys.getenv("HOME", unset = "")
+}
+if (nzchar(user_home)) {
+  Sys.setenv(PATH = paste(Sys.getenv("PATH"), file.path(user_home, ".cargo", "bin"), sep = .Platform[["path.sep"]]))
 }
 
-if (!is_not_cran) {
-  message("Building for CRAN.")
+run_ver <- function(cmd) {
+  out <- tryCatch(system2(cmd, "--version", stdout = TRUE, stderr = TRUE), error = function(e) NULL)
+  status <- attr(out, "status")
+  if (is.null(out) || (!is.null(status) && status != 0L) || length(out) == 0L) {
+    stop(sprintf("'%s' not found on PATH.\nInstall Rust >= %s from https://www.rust-lang.org/tools/install", cmd, msrv), call. = FALSE)
+  }
+  out[[1L]]
 }
 
-# Always cap build jobs to 2 on CRAN; use --offline --locked when vendored crates are present.
-cran_flag_parts <- character(0)
-if (!is_not_cran) {
-  cran_flag_parts <- c(cran_flag_parts, "-j 2")
+rustc_ver <- run_ver("rustc")
+cargo_ver <- run_ver("cargo")
+ver_match <- regmatches(rustc_ver, regexpr("[0-9]+\\.[0-9]+(\\.[0-9]+)?", rustc_ver))
+if (length(ver_match) != 1L || utils::compareVersion(msrv, ver_match) > 0L) {
+  stop(sprintf("rustc >= %s is required (found: %s).\nUpdate Rust from https://www.rust-lang.org/tools/install", msrv, rustc_ver), call. = FALSE)
 }
-if (vendor_exists) {
-  cran_flag_parts <- c(cran_flag_parts, "--offline", "--locked")
+message("Using ", cargo_ver, " / ", rustc_ver)
+
+if (file.exists("src/rust/vendor.tar.xz") && !dir.exists("src/vendor")) {
+  message("Unpacking vendored Rust crates from `src/rust/vendor.tar.xz`.")
+  if (!identical(utils::untar("src/rust/vendor.tar.xz", exdir = "src", tar = "internal"), 0L)) {
+    stop("Failed to unpack `src/rust/vendor.tar.xz`.", call. = FALSE)
+  }
 }
-.cran_flags <- paste(cran_flag_parts, collapse = " ")
-
-# when DEBUG env var is present we use `--debug` build
-.profile <- ifelse(is_debug, "", "--release")
-.clean_targets <- ifelse(is_debug, "", "$(TARGET_DIR)")
-
-# We specify this target when building for webR
-webr_target <- "wasm32-unknown-emscripten"
-
-# here we check if the platform we are building for is webr
-is_wasm <- identical(R.version$platform, webr_target)
-
-# print to terminal to inform we are building for webr
-if (is_wasm) {
-  message("Building for WebR")
+vendor_exists <- dir.exists("src/vendor") || file.exists("src/rust/vendor.tar.xz")
+if (dir.exists("src/vendor") && file.exists("src/rust/vendor-config.toml")) {
+  dir.create("src/.cargo", recursive = TRUE, showWarnings = FALSE)
+  file.copy("src/rust/vendor-config.toml", "src/.cargo/config.toml", overwrite = TRUE)
 }
 
-# we check if we are making a debug build or not
-# if so, the LIBDIR environment variable becomes:
-# LIBDIR = $(TARGET_DIR)/{wasm32-unknown-emscripten}/debug
-# this will be used to fill out the LIBDIR env var for Makevars.in
-target_libpath <- if (is_wasm) "wasm32-unknown-emscripten" else NULL
-cfg <- if (is_debug) "debug" else "release"
+is_debug <- nzchar(Sys.getenv("DEBUG"))
+is_not_cran <- is_debug || nzchar(Sys.getenv("NOT_CRAN"))
+cran_flags <- paste(c(if (!is_not_cran) "-j 2", if (vendor_exists) c("--offline", "--locked")), collapse = " ")
+profile <- if (is_debug) "" else "--release"
+clean_target <- if (is_debug) "" else "$(TARGET_DIR)"
+libdir <- if (is_debug) "debug" else "release"
 
-# used to replace @LIBDIR@
-.libdir <- paste(c(target_libpath, cfg), collapse = "/")
-
-# use this to replace @TARGET@
-# we specify the target _only_ on webR
-# there may be use cases later where this can be adapted or expanded
-.target <- ifelse(is_wasm, paste0("--target=", webr_target), "")
-
-# add panic exports only for WASM builds
-.panic_exports <- ifelse(
-  is_wasm,
-  "CARGO_PROFILE_DEV_PANIC=\"abort\" CARGO_PROFILE_RELEASE_PANIC=\"abort\" ",
-  ""
-)
-
-# read in the Makevars.in file checking
 is_windows <- .Platform[["OS.type"]] == "windows"
+mv_in <- if (is_windows) "src/Makevars.win.in" else "src/Makevars.in"
+mv_out <- if (is_windows) "src/Makevars.win" else "src/Makevars"
 
-# if windows we replace in the Makevars.win.in
-mv_fp <- ifelse(
-  is_windows,
-  "src/Makevars.win.in",
-  "src/Makevars.in"
-)
+txt <- readLines(mv_in) |>
+  gsub("@CRAN_FLAGS@", cran_flags, x = _, fixed = TRUE) |>
+  gsub("@PROFILE@", profile, x = _, fixed = TRUE) |>
+  gsub("@CLEAN_TARGET@", clean_target, x = _, fixed = TRUE) |>
+  gsub("@LIBDIR@", libdir, x = _, fixed = TRUE)
 
-# set the output file
-mv_ofp <- ifelse(
-  is_windows,
-  "src/Makevars.win",
-  "src/Makevars"
-)
-
-# delete the existing Makevars{.win/.wasm}
-if (file.exists(mv_ofp)) {
-  message("Cleaning previous `", mv_ofp, "`.")
-  invisible(file.remove(mv_ofp))
-}
-
-# read as a single string
-mv_txt <- readLines(mv_fp)
-
-# replace placeholder values
-new_txt <- gsub("@CRAN_FLAGS@", .cran_flags, mv_txt) |>
-  gsub("@PROFILE@", .profile, x = _) |>
-  gsub("@CLEAN_TARGET@", .clean_targets, x = _) |>
-  gsub("@LIBDIR@", .libdir, x = _) |>
-  gsub("@TARGET@", .target, x = _) |>
-  gsub("@PANIC_EXPORTS@", .panic_exports, x = _)
-
-message("Writing `", mv_ofp, "`.")
-con <- file(mv_ofp, open = "wb")
-writeLines(new_txt, con, sep = "\n")
+con <- file(mv_out, open = "wb")
+writeLines(txt, con, sep = "\n")
 close(con)
-
-message("`tools/config.R` has finished.")

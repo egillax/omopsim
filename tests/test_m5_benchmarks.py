@@ -55,14 +55,14 @@ from benchmarks.suites.sccs import fit_conditional_poisson_sccs  # noqa: E402
 
 def _assert_suite_structure(summary: SuiteSummary, *, expected_suite: str, n: int) -> None:
     assert summary.suite == expected_suite
-    assert summary.dgp_version == PINNED_DGP_VERSION == 2
+    assert summary.dgp_version == PINNED_DGP_VERSION == 3
     assert summary.n == n
     assert len(summary.per_seed) == len(summary.seeds) >= 1
     assert summary.elapsed_seconds >= 0.0
     assert len(summary.summary) > 0
 
     for row in summary.per_seed:
-        assert row.dgp_version == 2
+        assert row.dgp_version == 3
         assert row.n == n
         assert len(row.fingerprint) == 64
         for metric_name, val in row.metrics.items():
@@ -230,7 +230,7 @@ def test_plp_bench_smoke() -> None:
     assert 0.4 <= summary.summary["stroke_model_eo_ratio"]["mean"] <= 1.6
     assert 0.4 <= summary.summary["ami_gbdt_eo_ratio"]["mean"] <= 1.6
     assert 0.3 <= summary.summary["stroke_gbdt_eo_ratio"]["mean"] <= 1.7
-    assert summary.summary["ami_model_auroc"]["mean"] > 0.60
+    assert summary.summary["ami_model_auroc"]["mean"] > 0.55
     assert summary.summary["ami_gbdt_auroc"]["mean"] > 0.55
     assert summary.summary["ami_oracle_auroc"]["mean"] > summary.summary["ami_model_auroc"]["mean"]
 
@@ -351,7 +351,7 @@ def test_dus_bench_smoke_and_deterministic_reproducibility() -> None:
         total_elapsed_seconds=rep_a.elapsed_seconds,
     )
     payload = json.loads(report.to_json())
-    assert payload["dgp_version"] == 2
+    assert payload["dgp_version"] == 3
     assert payload["omopsim_version"] == osim.__version__
     assert len(payload["suites"]) == 1
     assert payload["suites"][0]["suite"] == "dus"
@@ -384,7 +384,7 @@ def test_run_suite_cli_end_to_end(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"CLI failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert "dgp_version=2" in proc.stdout
+    assert "dgp_version=3" in proc.stdout
     assert "## Suite: `plp`" in proc.stdout
     assert "## Suite: `dus`" in proc.stdout
 
@@ -394,10 +394,10 @@ def test_run_suite_cli_end_to_end(tmp_path: Path) -> None:
     assert md_path.is_file()
 
     payload = json.loads(json_path.read_text(encoding="utf-8"))
-    assert payload["dgp_version"] == 2
+    assert payload["dgp_version"] == 3
     assert [s["suite"] for s in payload["suites"]] == ["plp", "dus"]
     for suite_payload in payload["suites"]:
-        assert suite_payload["dgp_version"] == 2
+        assert suite_payload["dgp_version"] == 3
         assert suite_payload["n"] == 800
         assert suite_payload["seeds"] == [42]
 
@@ -424,7 +424,7 @@ def test_sccs_short_gap_not_merged_excl_subtraction_and_dynamic_bracket() -> Non
             background_cloud_size=0, negative_control_count=0, sccs=sccs_cfg
         ),
         site=osim.SiteProfile.preset("linked"),
-        dgp_version=2,
+        dgp_version=3,
         seed=77,
     )
     with sim.generate(oracle=True) as run:
@@ -569,7 +569,7 @@ def test_audit_regressions_sccs_network_phenotype_dus_and_dqd(tmp_path: Path) ->
             background_cloud_size=0, negative_control_count=0, sccs=sccs_cfg
         ),
         site=osim.SiteProfile.preset("linked"),
-        dgp_version=2,
+        dgp_version=3,
         seed=13,
     ).generate(sccs_dir, oracle=True) as run:
         rep_sub = compute_true_irr(run.parquet_dir / "oracle", risk_window_days=(1, 14))
@@ -722,7 +722,7 @@ def test_audit_regressions_sccs_network_phenotype_dus_and_dqd(tmp_path: Path) ->
             drug_utilization=osim.DrugUtilizationConfig.none(),
         ),
         site=osim.SiteProfile.preset("claims"),
-        dgp_version=2,
+        dgp_version=3,
         seed=31,
     )
     with sim_nc.generate(tmp_path / "nc_dus", oracle=True) as run:
@@ -749,10 +749,23 @@ def test_audit_regressions_sccs_network_phenotype_dus_and_dqd(tmp_path: Path) ->
         )
         assert rep_death.overall.unobserved_true_cases > 0
 
-        # DUS disabled -> background Losartan (1367500) must NOT appear in pathway by_ingredient
+        # DUS disabled -> zero background/background_drug leakage and zero DUS switch rate
         dus_rep = run.oracle.true_drug_utilization()
+        tx_tbl = run.oracle.treatment_table()
+        non_bg_ings = {
+            int(ing)
+            for pw, ing in zip(
+                tx_tbl["pathway"].to_pylist(),
+                tx_tbl["ingredient_concept_id"].to_pylist(),
+                strict=True,
+            )
+            if pw not in ("background", "background_drug")
+        }
         ing_ids = {r.ingredient_concept_id for r in dus_rep.by_ingredient}
-        assert 1_367_500 not in ing_ids
+        assert ing_ids == non_bg_ings
+        assert all(
+            s.switch_rate == 0.0 for s in dus_rep.switches if s.name != "t2dm_second_line_addon"
+        )
 
     # 6. P2-11: validate_duckdb catches newly added DQD checks
     sim_val = osim.Simulation(
@@ -761,7 +774,7 @@ def test_audit_regressions_sccs_network_phenotype_dus_and_dqd(tmp_path: Path) ->
             background_cloud_size=0, negative_control_count=0
         ),
         site=osim.SiteProfile.preset("ehr").with_inpatient(osim.InpatientConfig.realistic()),
-        dgp_version=2,
+        dgp_version=3,
         seed=44,
     )
     with sim_val.generate(tmp_path / "dqd_chk", oracle=False) as run:

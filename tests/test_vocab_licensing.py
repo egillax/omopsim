@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pyarrow.parquet as pq
 
 from omopsim.io import V55_EXTRA_VOCABULARY_TABLES, VOCABULARY_TABLES
 from omopsim.vocab import core_vocab_dir
-from omopsim.vocab._core_data import build_core_vocab_tables
+
+
+def _load_build_core_vocab() -> Any:  # noqa: ANN401
+    script = Path(__file__).resolve().parent.parent / "tools" / "build_core_vocab.py"
+    spec = importlib.util.spec_from_file_location("_build_core_vocab", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 
 _FORBIDDEN_VOCABS = frozenset(
     {
@@ -37,7 +50,7 @@ def _open_core_vocab_duckdb() -> duckdb.DuckDBPyConnection:
 
 def test_core_vocab_files_notice_and_bundle_freshness() -> None:
     vdir = core_vocab_dir()
-    expected_tables = build_core_vocab_tables()
+    expected_tables = _load_build_core_vocab().build_core_vocab_tables()
     for tbl, expected in expected_tables.items():
         pq_path = vdir / f"{tbl}.parquet"
         assert pq_path.is_file(), f"Missing bundled core vocab Parquet: {pq_path}"

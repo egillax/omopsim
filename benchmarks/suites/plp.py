@@ -506,7 +506,7 @@ def run_plp_bench(
         l2: L2 ridge penalty for the logistic regression model (default ``2.0``).
 
     Returns:
-        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
+        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 3``.
     """
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()

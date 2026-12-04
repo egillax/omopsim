@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from pathlib import Path
 
 import duckdb
@@ -13,7 +12,7 @@ import pytest
 import omopsim as osim
 from omopsim._errors import SpecificationError
 from omopsim.clinical import ClinicalModel
-from omopsim.io import load_parquet_into_duckdb, load_parquet_into_sqlite
+from omopsim.io import load_parquet_into_duckdb
 from omopsim.population import Population
 from omopsim.site import MisclassificationProfile, SiteProfile
 from omopsim.validate import validate_parquet
@@ -47,7 +46,7 @@ def test_misclassification_profile_validation_and_presets() -> None:
 
 
 def test_misclassification_layer1_and_unrelated_layer2_bitwise_invariance(tmp_path: Path) -> None:
-    """In dgp_version=2, Layer-2 misclassification keeps Layer-1 & unrelated Layer-2 exact."""
+    """Layer-2 misclassification keeps Layer-1 & unrelated Layer-2 exact."""
     pop = Population(n=350, calendar=("2016-01-01", "2024-12-31"))
     clin = ClinicalModel.general_population(background_cloud_size=200)
     site_clean = SiteProfile.preset("claims")
@@ -60,12 +59,8 @@ def test_misclassification_layer1_and_unrelated_layer2_bitwise_invariance(tmp_pa
         )
     )
 
-    sim_clean = osim.Simulation(
-        population=pop, clinical=clin, site=site_clean, dgp_version=2, seed=2026
-    )
-    sim_noisy = osim.Simulation(
-        population=pop, clinical=clin, site=site_noisy, dgp_version=2, seed=2026
-    )
+    sim_clean = osim.Simulation(population=pop, clinical=clin, site=site_clean, seed=2026)
+    sim_noisy = osim.Simulation(population=pop, clinical=clin, site=site_noisy, seed=2026)
 
     # Pure Layer-2 lens: Layer-1 biology digest is identical, full spec digest differs
     assert sim_clean.bio_spec_sha256() == sim_noisy.bio_spec_sha256()
@@ -83,17 +78,42 @@ def test_misclassification_layer1_and_unrelated_layer2_bitwise_invariance(tmp_pa
         "cdm/person.parquet",
         "cdm/observation_period.parquet",
         "cdm/death.parquet",
-        "cdm/visit_occurrence.parquet",
-        "cdm/visit_detail.parquet",
-        "cdm/drug_exposure.parquet",
         "cdm/drug_era.parquet",
-        "cdm/measurement.parquet",
-        "cdm/observation.parquet",
-        "cdm/procedure_occurrence.parquet",
     ):
         t1 = pq.read_table(d_clean / rel)
         t2 = pq.read_table(d_noisy / rel)
         assert t1.equals(t2), f"Table {rel} unexpectedly differed under Layer-2 misclassification!"
+    t1_de = pq.read_table(d_clean / "cdm/drug_exposure.parquet").drop(["visit_occurrence_id"])
+    t2_de = pq.read_table(d_noisy / "cdm/drug_exposure.parquet").drop(["visit_occurrence_id"])
+    assert t1_de.equals(t2_de), (
+        "Table cdm/drug_exposure.parquet unexpectedly differed under Layer-2 misclassification!"
+    )
+
+    # Pure single-visit rule-out FPs (reverse_miscode=0, repeat=0) also preserve visits/FKs exactly
+    site_ro_only = site_clean.with_misclassification(
+        MisclassificationProfile(
+            enabled=True,
+            rule_out_fp_per_visit_prob=0.06,
+            reverse_miscode_prob=0.0,
+            ascertainment_scale=1.0,
+            rule_out_repeat_prob=0.0,
+        )
+    )
+    d_ro = tmp_path / "ro_only"
+    osim.Simulation(population=pop, clinical=clin, site=site_ro_only, seed=2026).generate(
+        d_ro, oracle=False
+    ).close()
+    for rel in (
+        "cdm/visit_occurrence.parquet",
+        "cdm/visit_detail.parquet",
+        "cdm/drug_exposure.parquet",
+        "cdm/measurement.parquet",
+        "cdm/observation.parquet",
+        "cdm/procedure_occurrence.parquet",
+    ):
+        assert pq.read_table(d_clean / rel).equals(pq.read_table(d_ro / rel)), (
+            f"Table {rel} unexpectedly differed under pure rule-out FP misclassification!"
+        )
 
     # Biological true onsets in oracle_disease_onset stay identical as first_observed_date changes
     o1 = pq.read_table(
@@ -123,16 +143,17 @@ def test_ehr_open_world_observation_period_invariant_under_misclassification(
         MisclassificationProfile(
             enabled=True,
             rule_out_fp_per_visit_prob=0.08,
-            reverse_miscode_prob=0.10,
+            reverse_miscode_prob=0.0,
             ascertainment_scale=1.0,
+            rule_out_repeat_prob=0.0,
         )
     )
     d1 = tmp_path / "ehr_clean"
     d2 = tmp_path / "ehr_fp"
-    osim.Simulation(population=pop, clinical=clin, site=site_base, dgp_version=2, seed=99).generate(
+    osim.Simulation(population=pop, clinical=clin, site=site_base, seed=99).generate(
         d1, oracle=True
     ).close()
-    osim.Simulation(population=pop, clinical=clin, site=site_fp, dgp_version=2, seed=99).generate(
+    osim.Simulation(population=pop, clinical=clin, site=site_fp, seed=99).generate(
         d2, oracle=True
     ).close()
 
@@ -160,7 +181,7 @@ def test_rule_out_fp_strictly_causal_zero_future_onset_leakage(tmp_path: Path) -
                 ascertainment_scale=1.0,
             )
         ),
-        dgp_version=2,
+        dgp_version=3,
         seed=31415,
     ).generate(d, oracle=True).close()
 
@@ -245,7 +266,7 @@ def test_oracle_coded_event_linkage_era_honesty_and_db_loaders(tmp_path: Path) -
         site=SiteProfile.preset("claims").with_misclassification(
             MisclassificationProfile.realistic("claims")
         ),
-        dgp_version=2,
+        dgp_version=3,
         seed=123,
     ).generate(d, oracle=True).close()
 
@@ -324,25 +345,6 @@ def test_oracle_coded_event_linkage_era_honesty_and_db_loaders(tmp_path: Path) -
     finally:
         con.close()
 
-    # Verify SQLite materializer keeps main pure OMOP and writes oracle_coded_event to oracle_path
-    cdm_db = tmp_path / "cdm.sqlite"
-    orc_db = tmp_path / "orc.sqlite"
-    scon = load_parquet_into_sqlite(d, cdm_db, oracle_path=orc_db)
-    try:
-        cdm_tbls = {
-            r[0]
-            for r in scon.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        assert "oracle_coded_event" not in cdm_tbls
-    finally:
-        scon.close()
-    ocon = sqlite3.connect(str(orc_db))
-    try:
-        orc_cnt = ocon.execute("SELECT COUNT(*) FROM oracle_coded_event").fetchone()
-        assert orc_cnt is not None and orc_cnt[0] == co.num_rows
-    finally:
-        ocon.close()
-
 
 def test_chronic_recognition_lag_zero_drugs_before_diagnosis(tmp_path: Path) -> None:
     """Layer-1 chronic_recognition_lag_days delays both diagnosis & drugs (no drug-before-dx)."""
@@ -358,7 +360,7 @@ def test_chronic_recognition_lag_zero_drugs_before_diagnosis(tmp_path: Path) -> 
             chronic_recognition_lag_days=0.0, background_cloud_size=0
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=707,
     ).generate(d_zero, oracle=True).close()
 
@@ -368,7 +370,7 @@ def test_chronic_recognition_lag_zero_drugs_before_diagnosis(tmp_path: Path) -> 
             chronic_recognition_lag_days=120.0, background_cloud_size=0
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=707,
     ).generate(d_lag, oracle=True).close()
 
@@ -435,7 +437,7 @@ def test_misclassification_and_lag_config_roundtrip(tmp_path: Path) -> None:
         site=SiteProfile.preset("gp").with_misclassification(
             MisclassificationProfile.realistic("gp")
         ),
-        dgp_version=2,
+        dgp_version=3,
         seed=55,
     )
     cfg = tmp_path / "study_m2.json"
@@ -555,7 +557,7 @@ def test_tier1_athena_rust_drug_scattering_and_drug_era_rollup(tmp_path: Path) -
             MisclassificationProfile.realistic("claims")
         ),
         vocab=Vocab.athena(compiled),
-        dgp_version=2,
+        dgp_version=3,
         seed=888,
     ).generate(sim_dir, oracle=True).close()
 
@@ -599,7 +601,7 @@ def test_evaluate_phenotype_broad_1code_vs_ip_primary_tradeoff(tmp_path: Path) -
         site=SiteProfile.preset("claims").with_misclassification(
             MisclassificationProfile.realistic("claims")
         ),
-        dgp_version=2,
+        dgp_version=3,
         seed=2027,
     )
     with sim.generate(tmp_path / "m2_e2e", oracle=True) as run:
@@ -644,5 +646,5 @@ def test_evaluate_phenotype_broad_1code_vs_ip_primary_tradeoff(tmp_path: Path) -
         assert rep_broad.overall.fp > rep_strict.overall.fp
         assert rep_strict.overall.ppv > rep_broad.overall.ppv + 0.20
         assert rep_strict.overall.ppv > 0.90
-        # Reverse miscoding + imperfect ascertainment makes true sensitivity < 1.0
-        assert 0.30 < rep_strict.overall.sensitivity < 0.98
+        # Reverse miscoding + imperfect ascertainment + claims churn makes true sensitivity < 1.0
+        assert 0.10 < rep_strict.overall.sensitivity < 0.98

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass
-from datetime import date
 from typing import Any, Literal
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import parse_strict_iso_date as _parse_strict_iso_date
 
 AgeDistribution = Literal[
     "general_adult", "us_adult", "us_commercial", "eu_gp", "elderly_medicare", "all_ages"
@@ -16,23 +15,8 @@ AgeDistribution = Literal[
 _VALID_AGE_DISTS: frozenset[str] = frozenset(
     {"general_adult", "us_adult", "us_commercial", "eu_gp", "elderly_medicare", "all_ages"}
 )
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_POPULATION_N = 100_000_000
 _MAX_INT64 = (1 << 63) - 1
-
-
-def _parse_strict_iso_date(raw: str) -> date:
-    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
-        raise SpecificationError(f"Expected strict YYYY-MM-DD date string, got {raw!r}")
-    try:
-        parsed = date.fromisoformat(raw)
-    except ValueError as exc:
-        raise SpecificationError(f"Invalid calendar date {raw!r}: {exc}") from exc
-    if not (1900 <= parsed.year <= 2100):
-        raise SpecificationError(
-            f"Calendar date year must be in 1900..=2100, got {parsed.isoformat()}"
-        )
-    return parsed
 
 
 @dataclass(frozen=True, slots=True)

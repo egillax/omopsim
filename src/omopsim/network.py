@@ -6,7 +6,6 @@ import json
 import math
 import re
 import tempfile
-import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -16,7 +15,16 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 import numpy as np
 
 from omopsim._errors import SpecificationError
-from omopsim._spec import DEFAULT_DGP_VERSION, DgpVersion, dump_toml
+from omopsim._spec import (
+    DEFAULT_DGP_VERSION,
+    DgpVersion,
+    read_config_file,
+    require_bool,
+    validate_dgp_version,
+    validate_u64_seed,
+    write_config_file,
+)
+from omopsim._spec import native as _native
 from omopsim.clinical import ClinicalModel
 from omopsim.io import CdmVersion
 from omopsim.population import AgeDistribution, Population
@@ -50,7 +58,6 @@ _VALID_SITE_ARCHETYPES: frozenset[str] = frozenset(SITE_ARCHETYPES)
 _VALID_POPULATION_MODES: frozenset[str] = frozenset({"independent", "coupled"})
 _VALID_CAUSAL_PATHWAYS: frozenset[str] = frozenset({"oa_nsaid_gibleed", "afib_stroke"})
 _SITE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_U64_MASK = (1 << 64) - 1
 _MAX_CHUNK_SIZE = 10_000_000
 _DEFAULT_VOCAB = Vocab.core()
 
@@ -58,6 +65,8 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
     "eu_gp": {
         "age_dist": "eu_gp",
         "latent_shift": (0.0, 0.0, 0.0, 0.0, 0.0),
+        "prescribing_shift": (-0.25, -0.35, -0.20, -0.45),
+        "unmeasured_confounding": 0.45,
         "preset": "gp",
         "site_overrides": {
             "median_obs_years": 7.5,
@@ -65,12 +74,15 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
             "discharge_coding_lag_days": 14.0,
             "staggered_entry_fraction": 0.25,
             "coding_granularity": 0.55,
+            "capture_race_ethnicity": False,
         },
         "default_icd_transition_date": None,
     },
     "us_commercial_claims": {
-        "age_dist": "us_adult",
+        "age_dist": "us_commercial",
         "latent_shift": (-0.20, -0.15, 0.0, 0.0, -0.25),
+        "prescribing_shift": (0.35, 0.45, 0.15, 0.50),
+        "unmeasured_confounding": 0.65,
         "preset": "claims",
         "site_overrides": {
             "median_obs_years": 2.8,
@@ -79,12 +91,15 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
             "outpatient_death_capture": 0.12,
             "staggered_entry_fraction": 0.40,
             "coding_granularity": 0.85,
+            "capture_race_ethnicity": True,
         },
         "default_icd_transition_date": "2015-10-01",
     },
     "us_medicare_claims": {
         "age_dist": "elderly_medicare",
         "latent_shift": (0.20, 0.25, 0.05, 0.10, 0.30),
+        "prescribing_shift": (0.20, 0.25, 0.25, 0.10),
+        "unmeasured_confounding": 0.55,
         "preset": "claims",
         "site_overrides": {
             "median_obs_years": 4.5,
@@ -93,12 +108,15 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
             "outpatient_death_capture": 0.88,
             "staggered_entry_fraction": 0.20,
             "coding_granularity": 0.90,
+            "capture_race_ethnicity": True,
         },
         "default_icd_transition_date": "2015-10-01",
     },
     "hospital_ehr": {
         "age_dist": "general_adult",
         "latent_shift": (0.30, 0.35, 0.15, 0.20, 0.40),
+        "prescribing_shift": (0.10, 0.30, 0.35, 0.25),
+        "unmeasured_confounding": 0.70,
         "preset": "ehr",
         "site_overrides": {
             "median_obs_years": 4.0,
@@ -107,12 +125,15 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
             "outpatient_death_capture": 0.22,
             "staggered_entry_fraction": 0.30,
             "coding_granularity": 1.40,
+            "capture_race_ethnicity": True,
         },
         "default_icd_transition_date": None,
     },
     "nordic_linked": {
         "age_dist": "eu_gp",
         "latent_shift": (-0.05, -0.05, -0.05, -0.05, -0.05),
+        "prescribing_shift": (-0.15, -0.10, -0.30, -0.20),
+        "unmeasured_confounding": 0.35,
         "preset": "linked",
         "site_overrides": {
             "median_obs_years": 8.5,
@@ -121,41 +142,9 @@ _ARCHETYPE_SPECS: dict[SiteArchetypeName, dict[str, Any]] = {
             "outpatient_death_capture": 0.99,
             "staggered_entry_fraction": 0.15,
             "coding_granularity": 1.10,
+            "capture_race_ethnicity": False,
         },
         "default_icd_transition_date": None,
-    },
-}
-
-_ARCHETYPE_V3_OVERRIDES: dict[SiteArchetypeName, dict[str, Any]] = {
-    "eu_gp": {
-        "age_dist": "eu_gp",
-        "prescribing_shift": (-0.25, -0.35, -0.20, -0.45),
-        "unmeasured_confounding": 0.45,
-        "capture_race_ethnicity": False,
-    },
-    "us_commercial_claims": {
-        "age_dist": "us_commercial",
-        "prescribing_shift": (0.35, 0.45, 0.15, 0.50),
-        "unmeasured_confounding": 0.65,
-        "capture_race_ethnicity": True,
-    },
-    "us_medicare_claims": {
-        "age_dist": "elderly_medicare",
-        "prescribing_shift": (0.20, 0.25, 0.25, 0.10),
-        "unmeasured_confounding": 0.55,
-        "capture_race_ethnicity": True,
-    },
-    "hospital_ehr": {
-        "age_dist": "general_adult",
-        "prescribing_shift": (0.10, 0.30, 0.35, 0.25),
-        "unmeasured_confounding": 0.70,
-        "capture_race_ethnicity": True,
-    },
-    "nordic_linked": {
-        "age_dist": "eu_gp",
-        "prescribing_shift": (-0.15, -0.10, -0.30, -0.20),
-        "unmeasured_confounding": 0.35,
-        "capture_race_ethnicity": False,
     },
 }
 
@@ -175,47 +164,6 @@ _SEQUENTIAL_CORNERS: tuple[tuple[int, int, int], ...] = (
     (1, 1, 0),
     (1, 1, 1),
 )
-
-
-def _fnv1a_64(data: bytes) -> int:
-    """Compute the deterministic 64-bit FNV-1a hash of ``data``."""
-    h = 0xCBF29CE484222325
-    for b in data:
-        h ^= b
-        h = (h * 0x100000001B3) & _U64_MASK
-    return h
-
-
-def _splitmix64(value: int) -> int:
-    """Apply one SplitMix64 mixing step on an unsigned 64-bit integer."""
-    z = (value + 0x9E3779B97F4A7C15) & _U64_MASK
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _U64_MASK
-    return (z ^ (z >> 31)) & _U64_MASK
-
-
-def _derive_site_seed(network_seed: int, site_id: str) -> int:
-    """Derive a deterministic 64-bit per-site seed from ``network_seed`` and ``site_id``.
-
-    Uses deterministic FNV-1a 64-bit hashing over UTF-8 ``site_id`` bytes mixed with
-    ``network_seed`` through SplitMix64 so reordering sites in a network never changes
-    any site's RNG stream.
-    """
-    site_hash = _fnv1a_64(site_id.encode("utf-8"))
-    mixed = (_splitmix64(network_seed & _U64_MASK) ^ site_hash) & _U64_MASK
-    return _splitmix64(mixed)
-
-
-def _validate_u64_seed(seed: Any, label: str) -> int:  # noqa: ANN401
-    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0 or seed >= (1 << 64):
-        raise SpecificationError(f"{label} must be a u64 integer in 0..2^64-1, got {seed!r}")
-    return seed
-
-
-def _require_bool(value: Any, label: str) -> bool:  # noqa: ANN401
-    if not isinstance(value, bool):
-        raise SpecificationError(f"{label} must be a bool, got {value!r}")
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,12 +244,11 @@ class NetworkSite:
             raise SpecificationError(
                 f"Unknown site archetype {archetype!r}; expected one of {list(SITE_ARCHETYPES)}"
             )
-        if not isinstance(misclassification, bool):
-            raise SpecificationError(f"misclassification must be a bool, got {misclassification!r}")
+        require_bool(misclassification, "misclassification")
+        validate_dgp_version(dgp_version, "NetworkSite.dgp_version")
 
         spec = _ARCHETYPE_SPECS[archetype]
-        v3_ov = _ARCHETYPE_V3_OVERRIDES[archetype] if dgp_version >= 3 else None
-        age_dist: AgeDistribution = v3_ov["age_dist"] if v3_ov is not None else spec["age_dist"]
+        age_dist: AgeDistribution = spec["age_dist"]
         latent_shift: tuple[float, float, float, float, float] = spec["latent_shift"]
         preset: SitePresetName = spec["preset"]
         default_icd: str | None = spec["default_icd_transition_date"]
@@ -310,8 +257,6 @@ class NetworkSite:
         base_site = SiteProfile.preset(preset, cdm_source_name=f"omopsim_{archetype}")
         site_kwargs: dict[str, Any] = dict(spec["site_overrides"])
         site_kwargs["icd_transition_date"] = resolved_icd
-        if v3_ov is not None:
-            site_kwargs["capture_race_ethnicity"] = v3_ov["capture_race_ethnicity"]
         if misclassification:
             site_kwargs["misclassification"] = MisclassificationProfile.realistic(preset)
         resolved_site = replace(base_site, **site_kwargs)
@@ -322,18 +267,12 @@ class NetworkSite:
             age_dist=age_dist,
             latent_shift=latent_shift,
         )
-        if v3_ov is not None:
-            clinical = ClinicalModel.general_population(
-                unmeasured_confounding=v3_ov["unmeasured_confounding"],
-                background_cloud_size=background_cloud_size,
-                negative_control_count=negative_control_count,
-                prescribing_shift=v3_ov["prescribing_shift"],
-            )
-        else:
-            clinical = ClinicalModel.general_population(
-                background_cloud_size=background_cloud_size,
-                negative_control_count=negative_control_count,
-            )
+        clinical = ClinicalModel.general_population(
+            unmeasured_confounding=spec["unmeasured_confounding"],
+            background_cloud_size=background_cloud_size,
+            negative_control_count=negative_control_count,
+            prescribing_shift=spec["prescribing_shift"],
+        )
         return cls(
             site_id=archetype if site_id is None else site_id,
             population=population,
@@ -383,7 +322,7 @@ class NetworkSite:
                 site_id=None if data.get("site_id") is None else str(data["site_id"]),
                 n=data.get("n", 10_000),
                 calendar=cal,
-                misclassification=_require_bool(
+                misclassification=require_bool(
                     data.get("misclassification", False),
                     "NetworkSite.misclassification",
                 ),
@@ -517,8 +456,6 @@ class NetworkRun:
     runs: dict[str, SimulationRun]
     manifest: dict[str, Any]
     duckdb_paths: dict[str, Path] = field(default_factory=dict)
-    sqlite_paths: dict[str, Path] = field(default_factory=dict)
-    oracle_sqlite_paths: dict[str, Path] = field(default_factory=dict)
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(default=None, repr=False)
 
     def __enter__(self) -> Self:
@@ -585,7 +522,7 @@ class NetworkSimulation:
             through distinct Layer-2 ``SiteProfile`` lenses).
         vocab: Shared vocabulary descriptor across all sites (defaults to ``Vocab.core()``).
         cdm_version: Target OMOP CDM version (``"5.4"`` or ``"5.5"``).
-        dgp_version: DGP reproducibility version (``1``, ``2``, or ``3``).
+        dgp_version: DGP reproducibility version (only ``3`` is supported).
         seed: Master deterministic 64-bit network seed.
         chunk_size: Persons per deterministic Rayon worker chunk.
         allow_int64_keys: Whether to opt into 64-bit primary keys / ``person_id``s.
@@ -640,15 +577,8 @@ class NetworkSimulation:
             raise SpecificationError(
                 f"NetworkSimulation.cdm_version must be '5.4' or '5.5', got {self.cdm_version!r}"
             )
-        if (
-            isinstance(self.dgp_version, bool)
-            or not isinstance(self.dgp_version, int)
-            or self.dgp_version not in (1, 2, 3)
-        ):
-            raise SpecificationError(
-                f"NetworkSimulation.dgp_version must be 1, 2, or 3, got {self.dgp_version!r}"
-            )
-        _validate_u64_seed(self.seed, "NetworkSimulation.seed")
+        validate_dgp_version(self.dgp_version, "NetworkSimulation.dgp_version")
+        validate_u64_seed(self.seed, "NetworkSimulation.seed")
         if (
             isinstance(self.chunk_size, bool)
             or not isinstance(self.chunk_size, int)
@@ -659,10 +589,7 @@ class NetworkSimulation:
                 f"NetworkSimulation.chunk_size must be in 1..={_MAX_CHUNK_SIZE}, "
                 f"got {self.chunk_size!r}"
             )
-        if not isinstance(self.allow_int64_keys, bool):
-            raise SpecificationError(
-                f"NetworkSimulation.allow_int64_keys must be a bool, got {self.allow_int64_keys!r}"
-            )
+        require_bool(self.allow_int64_keys, "NetworkSimulation.allow_int64_keys")
         if self.superpopulation_params is not None and not isinstance(
             self.superpopulation_params, dict
         ):
@@ -712,7 +639,7 @@ class NetworkSimulation:
                     vocab=self.vocab,
                     cdm_version=self.cdm_version,
                     dgp_version=self.dgp_version,
-                    seed=_derive_site_seed(self.seed, site.site_id),
+                    seed=_native.derive_site_seed(self.seed, site.site_id),
                     chunk_size=self.chunk_size,
                     allow_int64_keys=self.allow_int64_keys,
                 )
@@ -863,7 +790,7 @@ class NetworkSimulation:
             )
         if isinstance(tau2, bool) or not math.isfinite(tau2) or tau2 < 0.0:
             raise SpecificationError(f"random_effects tau2 must be finite and >= 0, got {tau2!r}")
-        _validate_u64_seed(seed, "random_effects seed")
+        validate_u64_seed(seed, "random_effects seed")
 
         arch_pool = tuple(SITE_ARCHETYPES) if site_archetypes is None else tuple(site_archetypes)
         if not arch_pool:
@@ -988,7 +915,7 @@ class NetworkSimulation:
                 f"hybrid lens must be a site_id or SiteProfile, got {type(lens).__name__}"
             )
 
-        resolved_seed = self.seed if seed is None else _validate_u64_seed(seed, "hybrid seed")
+        resolved_seed = self.seed if seed is None else validate_u64_seed(seed, "hybrid seed")
         return Simulation(
             population=replace(resolved_pop, person_id_offset=person_id_offset),
             clinical=resolved_clin,
@@ -1032,7 +959,7 @@ class NetworkSimulation:
         resolved_seed = (
             self.seed
             if seed is None
-            else _validate_u64_seed(seed, "decompose_transportability seed")
+            else validate_u64_seed(seed, "decompose_transportability seed")
         )
         base_out = None if out_dir is None else Path(out_dir)
 
@@ -1148,7 +1075,6 @@ class NetworkSimulation:
         *,
         oracle: bool = True,
         duckdb: bool = False,
-        sqlite: bool = False,
         init_achilles_tables: bool = False,
         overwrite: bool = True,
         num_threads: int | None = None,
@@ -1160,10 +1086,8 @@ class NetworkSimulation:
                 When ``None``, creates a managed temporary root directory.
             oracle: Whether to generate isolated ``oracle/`` sidecar tables for every site.
             duckdb: Whether to materialize ``<root>/<site_id>/<site_id>.duckdb`` per site.
-            sqlite: Whether to materialize ``<root>/<site_id>/<site_id>.sqlite`` (and
-                ``<site_id>_oracle.sqlite`` when ``oracle=True``) per site.
             init_achilles_tables: Whether to create empty Achilles 1.7.2 tables inside
-                materialized DuckDB/SQLite databases.
+                materialized DuckDB databases.
             overwrite: If ``False`` and target outputs already exist, raise ``FileExistsError``.
             num_threads: Optional explicit Rayon thread count per site generation.
 
@@ -1202,8 +1126,6 @@ class NetworkSimulation:
 
         runs: dict[str, SimulationRun] = {}
         duckdb_paths: dict[str, Path] = {}
-        sqlite_paths: dict[str, Path] = {}
-        oracle_sqlite_paths: dict[str, Path] = {}
         site_manifests: dict[str, dict[str, Any]] = {}
 
         try:
@@ -1229,22 +1151,6 @@ class NetworkSimulation:
                     con_ddb.close()
                     duckdb_paths[site_id] = ddb_path
 
-                sq_path: Path | None = None
-                orc_sq_path: Path | None = None
-                if sqlite:
-                    sq_path = site_dir / f"{site_id}.sqlite"
-                    orc_sq_path = site_dir / f"{site_id}_oracle.sqlite" if oracle else None
-                    con_sq = run.to_sqlite(
-                        sq_path,
-                        oracle_path=orc_sq_path,
-                        init_achilles_tables=init_achilles_tables,
-                        overwrite=True,
-                    )
-                    con_sq.close()
-                    sqlite_paths[site_id] = sq_path
-                    if orc_sq_path is not None:
-                        oracle_sqlite_paths[site_id] = orc_sq_path
-
                 site_manifests[site_id] = {
                     "site_id": site_id,
                     "spec_sha256": run.fingerprint,
@@ -1255,10 +1161,6 @@ class NetworkSimulation:
                     "row_counts": dict(sorted(run.row_counts.items())),
                     "parquet_dir": str(run.parquet_dir.resolve()),
                     "duckdb_path": None if ddb_path is None else str(ddb_path.resolve()),
-                    "sqlite_path": None if sq_path is None else str(sq_path.resolve()),
-                    "oracle_sqlite_path": (
-                        None if orc_sq_path is None else str(orc_sq_path.resolve())
-                    ),
                 }
 
             manifest: dict[str, Any] = {
@@ -1288,8 +1190,6 @@ class NetworkSimulation:
             runs=runs,
             manifest=manifest,
             duckdb_paths=duckdb_paths,
-            sqlite_paths=sqlite_paths,
-            oracle_sqlite_paths=oracle_sqlite_paths,
             _temp_dir=temp_dir,
         )
 
@@ -1312,53 +1212,12 @@ class NetworkSimulation:
 
     def to_config(self, path: str | Path) -> Path:
         """Write this ``NetworkSimulation`` configuration to a ``.json`` or ``.toml`` file."""
-        dst = Path(path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.to_config_dict()
-        suffix = dst.suffix.lower()
-        if suffix == ".json":
-            dst.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        elif suffix == ".toml":
-            dst.write_text(dump_toml(payload), encoding="utf-8")
-        else:
-            raise SpecificationError(
-                f"Unsupported config file extension {dst.suffix!r}; expected '.json' or '.toml'"
-            )
-        return dst
+        return write_config_file(path, self.to_config_dict())
 
     @classmethod
     def from_config(cls, source: str | Path | dict[str, Any]) -> NetworkSimulation:
         """Load and validate a ``NetworkSimulation`` from a ``.json``/``.toml`` file or dict."""
-        if isinstance(source, dict):
-            data = source
-        else:
-            src_path = Path(source)
-            if not src_path.is_file():
-                raise FileNotFoundError(f"Network config file not found: {src_path}")
-            suffix = src_path.suffix.lower()
-            raw_bytes = src_path.read_bytes()
-            if suffix == ".json":
-                try:
-                    loaded = json.loads(raw_bytes.decode("utf-8"))
-                except Exception as exc:
-                    raise SpecificationError(
-                        f"Invalid JSON network config {src_path}: {exc}"
-                    ) from exc
-            elif suffix == ".toml":
-                try:
-                    loaded = tomllib.loads(raw_bytes.decode("utf-8"))
-                except Exception as exc:
-                    raise SpecificationError(
-                        f"Invalid TOML network config {src_path}: {exc}"
-                    ) from exc
-            else:
-                raise SpecificationError(
-                    f"Unsupported config file extension {src_path.suffix!r}; "
-                    "expected '.json' or '.toml'"
-                )
-            if not isinstance(loaded, dict):
-                raise SpecificationError(f"Network config in {src_path} must be a mapping")
-            data = loaded
+        data = read_config_file(source, kind="Network")
 
         if "schema_version" in data:
             sv = data["schema_version"]
@@ -1375,12 +1234,9 @@ class NetworkSimulation:
         raw_sites = data.get("sites")
         if not isinstance(raw_sites, (list, tuple)) or not raw_sites:
             raise SpecificationError("Network config requires a non-empty 'sites' list")
-        raw_dgp = data.get("dgp_version", DEFAULT_DGP_VERSION)
-        if isinstance(raw_dgp, bool) or not isinstance(raw_dgp, int) or raw_dgp not in (1, 2, 3):
-            raise SpecificationError(
-                f"NetworkSimulation.dgp_version must be 1, 2, or 3, got {raw_dgp!r}"
-            )
-        dgp_ver: DgpVersion = cast(DgpVersion, raw_dgp)
+        dgp_ver = validate_dgp_version(
+            data.get("dgp_version", DEFAULT_DGP_VERSION), "NetworkSimulation.dgp_version"
+        )
         sites = tuple(
             NetworkSite.from_config_dict(entry, dgp_version=dgp_ver) for entry in raw_sites
         )
@@ -1402,10 +1258,10 @@ class NetworkSimulation:
             population_mode=data.get("population_mode", "independent"),
             vocab=vocab,
             cdm_version=data.get("cdm_version", "5.4"),
-            dgp_version=data.get("dgp_version", DEFAULT_DGP_VERSION),
+            dgp_version=dgp_ver,
             seed=data.get("seed", 42),
             chunk_size=data.get("chunk_size", 8_192),
-            allow_int64_keys=_require_bool(
+            allow_int64_keys=require_bool(
                 data.get("allow_int64_keys", False),
                 "NetworkSimulation.allow_int64_keys",
             ),

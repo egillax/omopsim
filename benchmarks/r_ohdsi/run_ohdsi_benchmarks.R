@@ -1,5 +1,5 @@
 #!/usr/bin/env Rscript
-# Real OHDSI HADES & DARWIN EU End-to-End Validation Benchmark against omopsimR (dgp_version=2)
+# Real OHDSI HADES & DARWIN EU End-to-End Validation Benchmark against omopsimR (dgp_version=3)
 #
 # Exercises:
 #   1. CohortMethod (+ FeatureExtraction, Cyclops, EmpiricalCalibration)
@@ -930,7 +930,8 @@ run_darwin_bench <- function(cfg_path, work_dir, cli_path, threads) {
   ")
   DBI::dbDisconnect(con_ro, shutdown = TRUE)
 
-  cdm <- omopsimCdm(ds)
+  con_cdm <- DBI::dbConnect(duckdb::duckdb(), ds$db_path)
+  cdm <- CDMConnector::cdmFromCon(con_cdm, cdmSchema = "main", writeSchema = "results")
   on.exit(CDMConnector::cdmDisconnect(cdm), add = TRUE)
 
   # 4A. IncidencePrevalence: Denominator + AMI / T2DM / Stroke overall incidence

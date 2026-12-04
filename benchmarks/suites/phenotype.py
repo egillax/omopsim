@@ -264,7 +264,7 @@ def run_phenotype_bench(
         incident_calendar: Evaluation calendar window for ``person_incident`` mode.
 
     Returns:
-        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
+        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 3``.
     """
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()

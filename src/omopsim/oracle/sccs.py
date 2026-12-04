@@ -20,8 +20,9 @@ import duckdb
 import pyarrow.parquet as pq
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import sql_path as _sql_path
 from omopsim.clinical import SccsScenarioConfig
-from omopsim.oracle.epi import _parse_spec_calendar, _sql_path
+from omopsim.oracle.epi import _parse_spec_calendar
 
 _EPOCH = date(1970, 1, 1)
 

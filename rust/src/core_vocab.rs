@@ -59,16 +59,6 @@ pub const V55_EXTRA_CORE_VOCAB_FILES: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// Previously shipped Tier-0 core vocabulary SHA-256 digests accepted when loading legacy configs.
-pub const LEGACY_CORE_VOCAB_SHA256S: &[&str] = &[
-    "5c730930c584c55bbabc1b6e27e8df60734fe346e1c91544e6aad029fb9cbc94",
-];
-
-/// Return `true` when `digest` matches a previously shipped Tier-0 core vocabulary digest.
-pub fn is_legacy_core_vocab_sha256(digest: &str) -> bool {
-    LEGACY_CORE_VOCAB_SHA256S.contains(&digest)
-}
-
 /// Compute deterministic SHA-256 content digest across all 12 bundled Tier-0 Parquet files.
 pub fn core_vocab_content_sha256() -> String {
     let mut all: Vec<(&str, &[u8])> = V54_CORE_VOCAB_FILES

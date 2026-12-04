@@ -1,6 +1,6 @@
-# `omopsim` Reproducible `dgp_version=2` Benchmark Suites
+# `omopsim` Reproducible `dgp_version=3` Benchmark Suites
 
-This package provides five self-contained, zero-extra-dependency (pure `numpy` + `scipy` + `duckdb`) OHDSI methodology benchmark suites pinned to `PINNED_DGP_VERSION = 2` (keyed per-feature RNG substreams).
+This package provides five self-contained, zero-extra-dependency (pure `numpy` + `scipy` + `duckdb`) OHDSI methodology benchmark suites pinned to `PINNED_DGP_VERSION = 3`.
 
 Every suite evaluates CDM-only estimators against exact Layer-1 analytical ground truth from `OracleHandle` and publishes repeated-seed point estimates, sample SDs, 95% Student-t confidence intervals, calibration diagnostics, and Oracle regret—never circular pass/fail gates asserting one model must beat another by an arbitrary margin.
 
@@ -48,9 +48,9 @@ assert summary.dgp_version == PINNED_DGP_VERSION
 print(summary.summary["mean_brier_regret"])
 ```
 
-## `dgp_version=2` Pinning & Output Format
+## `dgp_version=3` Pinning & Output Format
 
-- Every suite instantiates `Simulation(..., dgp_version=PINNED_DGP_VERSION)` (`2`) and records the verified `oracle.dgp_version()` and deterministic SHA-256 `fingerprint` on every `SeedMetric`.
+- Every suite instantiates `Simulation(..., dgp_version=PINNED_DGP_VERSION)` (`3`) and records the verified `oracle.dgp_version()` and deterministic SHA-256 `fingerprint` on every `SeedMetric`.
 - Repeating any suite with identical `(seeds, n)` produces bit-for-bit identical fingerprints and metrics.
 - When `--out-dir <DIR>` is supplied, the runner writes:
   - `<DIR>/benchmark_report.json`: Strict RFC-8259 JSON containing `dgp_version`, `omopsim_version`, `total_elapsed_seconds`, and per-suite `summary`, `config`, and `per_seed` records.

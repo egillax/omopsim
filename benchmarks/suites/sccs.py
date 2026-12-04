@@ -1,6 +1,6 @@
 """Self-Controlled Case Series (SCCS) benchmark suite with exact conditional Poisson MLE.
 
-Evaluates two forward-causal SCCS scenarios pinned to ``dgp_version = 2``:
+Evaluates two forward-causal SCCS scenarios pinned to ``dgp_version = 3``:
 
 1. ``clean``: Satisfies all standard SCCS assumptions (``true_irr = 2.5``).
 2. ``event_deferral``: Adds forward-in-time event->exposure deferral
@@ -484,7 +484,7 @@ def run_sccs_bench(
         deferral_rr: Exposure rate multiplier during deferral window (default ``0.10``).
 
     Returns:
-        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 2``.
+        Aggregated :class:`SuiteSummary` pinned to ``dgp_version = 3``.
     """
     norm_seeds = normalize_seeds(seeds)
     t0 = time.perf_counter()

@@ -1,11 +1,9 @@
-"""OMOP CDM v5.4 / v5.5 schema metadata and Parquet / DuckDB / SQLite / PostgreSQL sinks."""
+"""OMOP CDM v5.4 / v5.5 schema metadata and Parquet / DuckDB / PostgreSQL sinks."""
 
 from __future__ import annotations
 
 import os
-import re
 import shutil
-import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +13,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import (
+    quote_sql_ident as _quote_identifier,
+)
+from omopsim._spec import (
+    sql_path as _sql_path_literal,
+)
+from omopsim._spec import (
+    validate_sql_ident as _validate_identifier,
+)
 from omopsim.io._postgres import load_parquet_into_postgresql as _load_pg
-from omopsim.io._sqlite import SqliteDateFormat
-from omopsim.io._sqlite import load_parquet_into_sqlite as _load_sqlite
 
 CdmVersion = Literal["5.4", "5.5"]
 
@@ -204,24 +209,6 @@ def detect_cdm_version_from_parquet(parquet_root: Path) -> CdmVersion:
         if vals and isinstance(vals[0], str) and vals[0].lstrip("v") == "5.5":
             return "5.5"
     return "5.4"
-
-
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
-
-
-def _validate_identifier(name: str, label: str) -> str:
-    if not _IDENT_RE.match(name):
-        raise SpecificationError(f"Invalid SQL identifier for {label}: {name!r}")
-    return name
-
-
-def _quote_identifier(name: str, label: str) -> str:
-    return f'"{_validate_identifier(name, label)}"'
-
-
-def _sql_path_literal(path: Path) -> str:
-    escaped = str(path.resolve()).replace("'", "''")
-    return f"'{escaped}'"
 
 
 def copy_vocab_to_cdm(
@@ -432,62 +419,6 @@ def load_parquet_into_duckdb(
     if stale_wal.exists():
         stale_wal.unlink()
     return duckdb.connect(str(resolved))
-
-
-def load_parquet_into_sqlite(
-    parquet_root: Path,
-    sqlite_path: str | Path = ":memory:",
-    *,
-    oracle_path: str | Path | None = None,
-    include_vocab: bool = True,
-    init_achilles_tables: bool = False,
-    create_indexes: bool = True,
-    date_format: SqliteDateFormat = "unix_epoch",
-    overwrite: bool = True,
-    batch_size: int = 65_536,
-) -> sqlite3.Connection:
-    """Materialize an ``omopsim`` Parquet directory into an Eunomia-compatible SQLite database.
-
-    Args:
-        parquet_root: Directory containing ``cdm/`` (and optionally ``oracle/``).
-        sqlite_path: Target ``.sqlite`` file path or ``":memory:"``. Contains pure OMOP
-            tables only (zero ``oracle_*`` tables).
-        oracle_path: Optional distinct ``.sqlite`` file path where isolated ``oracle_*``
-            ground-truth tables are written alongside the CDM SQLite file.
-        include_vocab: Whether to materialize OMOP vocabulary tables (default ``True``).
-        init_achilles_tables: If ``True``, pre-create lowercase Achilles 1.7.2 results tables
-            (``achilles_analysis``, ``achilles_results``, ``achilles_results_dist``).
-        create_indexes: Whether to create core OHDSI analytical indexes (default ``True``).
-        date_format: SQLite date/timestamp storage format: ``"unix_epoch"`` (default, integer
-            epoch seconds for ``DATE`` and float epoch seconds for ``*_datetime``, matching
-            OHDSI ``Eunomia``, ``DatabaseConnector``, and ``SqlRender``) or ``"iso"``
-            (ISO-8601 ``TEXT`` strings).
-        overwrite: When target file(s) already exist, replace them atomically; if ``False``,
-            raise ``FileExistsError``.
-        batch_size: Arrow record-batch size for streaming SQLite inserts.
-
-    Returns:
-        Open ``sqlite3.Connection`` pointing at the loaded OMOP CDM SQLite database.
-    """
-    cdm_ver = detect_cdm_version_from_parquet(parquet_root)
-    oracle_dir = parquet_root / "oracle"
-    present_optional = tuple(
-        t for t in OPTIONAL_ORACLE_TABLES if (oracle_dir / f"{t}.parquet").is_file()
-    )
-    return _load_sqlite(
-        parquet_root,
-        sqlite_path,
-        all_cdm_tables=cdm_tables_for_version(cdm_ver),
-        vocab_tables=vocab_tables_for_version(cdm_ver),
-        oracle_tables=ORACLE_TABLES + present_optional,
-        oracle_path=oracle_path,
-        include_vocab=include_vocab,
-        init_achilles_tables=init_achilles_tables,
-        create_indexes=create_indexes,
-        date_format=date_format,
-        overwrite=overwrite,
-        batch_size=batch_size,
-    )
 
 
 def load_parquet_into_postgresql(

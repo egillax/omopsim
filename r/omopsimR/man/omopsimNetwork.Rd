@@ -10,17 +10,15 @@ omopsimNetwork(
     "nordic_linked"),
   nPerSite = 1000L,
   mode = c("independent", "coupled"),
-  format = c("duckdb", "parquet", "sqlite"),
+  format = c("duckdb", "parquet"),
   cdmVersion = c("5.4", "5.5"),
-  dgpVersion = 3L,
   seed = 42L,
   calendarStart = "2016-01-01",
   calendarEnd = "2024-12-31",
   backgroundCloud = 1500L,
   athenaDir = NULL,
   oracle = TRUE,
-  threads = NULL,
-  initAchillesTables = TRUE
+  threads = NULL
 )
 }
 \arguments{
@@ -33,13 +31,11 @@ matching \code{length(sites)} in \code{"independent"} mode).}
 
 \item{mode}{Network coupling mode: \code{"independent"} (default) or \code{"coupled"}.}
 
-\item{format}{Output format per site: \code{"duckdb"} (default), \code{"parquet"}, or \code{"sqlite"}.}
+\item{format}{Output format per site: \code{"duckdb"} (default) or \code{"parquet"}.}
 
 \item{cdmVersion}{Target OMOP CDM version: \code{"5.4"} or \code{"5.5"}.}
 
-\item{dgpVersion}{Data generating process reproducibility version (\code{1}, \code{2}, or \code{3}).}
-
-\item{seed}{Deterministic 64-bit master seed (numeric up to \code{2^53 - 1}, \code{bit64::integer64},
+\item{seed}{Deterministic 64-bit master seed (numeric up to \code{2^53 - 1}, \code{integer64},
 or non-negative base-10 digit string up to \code{2^64 - 1}).}
 
 \item{calendarStart}{Study start date (\code{YYYY-MM-DD}).}
@@ -53,12 +49,10 @@ or non-negative base-10 digit string up to \code{2^64 - 1}).}
 \item{oracle}{Whether to generate each site's isolated \verb{oracle/} sidecar.}
 
 \item{threads}{Optional Rayon worker thread count per site.}
-
-\item{initAchillesTables}{Pre-create lowercase \verb{achilles_*} tables per site.}
 }
 \value{
-An S3 \code{omopsim_network} object containing \verb{$root_dir}, \verb{$mode}, \verb{$sites}
-(named list of \code{omopsim_dataset}), and \verb{$manifest}.
+An S3 \code{omopsim_network} object containing \verb{$root_dir}, \verb{$mode}, \verb{$format},
+\verb{$sites} (named list of \code{omopsim_dataset}), \verb{$manifest}, and \verb{$manifest_path}.
 }
 \description{
 Generates a heterogeneous multi-site synthetic OMOP CDM database network across
@@ -67,17 +61,11 @@ canonical site archetypes (\code{"eu_gp"}, \code{"us_commercial_claims"},
 via the embedded native Rust engine.
 }
 \details{
-In \code{"independent"} mode, each site receives its own archetype case-mix
-(\code{age_dist}, \code{latent_shift}), observation lens (\code{staggered_entry_fraction},
-\code{icd_transition_date}, \code{coding_granularity}, completeness, death capture),
-order-independent deterministic 64-bit site seed (matching Python
-\code{NetworkSimulation}'s FNV-1a 64-bit + SplitMix64 derivation bit-for-bit), and
-strictly non-overlapping, order-independent \code{person_id_offset}.
-
-In \code{"coupled"} mode, all sites share the exact same Layer-1 biological
-population (\code{oracle_person}, \code{oracle_disease_onset}, \code{oracle_treatment},
-\code{bio_spec_sha256}) while projecting through distinct Layer-2 site observation
-lenses.
+In \code{"independent"} mode, each site receives its own archetype case-mix,
+observation lens, order-independent deterministic 64-bit site seed, and
+non-overlapping \code{person_id_offset}. In \code{"coupled"} mode, all sites share the
+exact same Layer-1 biological population while projecting through distinct
+Layer-2 site observation lenses.
 }
 \examples{
 out <- tempfile("omopsim_net_")

@@ -28,7 +28,7 @@ use crate::calendar::{days_to_timestamp_us, days_to_ymd, parse_iso_date};
 use crate::core_vocab::{athena_dir_content_sha256, core_vocab_content_sha256};
 use crate::lens::{project_to_omop, ObservedPerson, TYPE_DEATH_CERT};
 use crate::presets::bio_spec_sha256;
-use crate::rng::{FeatureTag, Pcg64, StreamDomain};
+use crate::rng::{Pcg64, StreamDomain};
 use crate::spec::SimulationSpec;
 use crate::vocab_index::VocabIndex;
 
@@ -399,8 +399,8 @@ fn schema_payer_plan_period() -> SchemaRef {
     ]))
 }
 
-fn schema_oracle_person(is_v3: bool) -> SchemaRef {
-    let mut fields = vec![
+fn schema_oracle_person() -> SchemaRef {
+    Arc::new(Schema::new(vec![
         f("person_id", DataType::Int64, false),
         f("gender_concept_id", DataType::Int32, false),
         f("true_birth_date", DataType::Date32, false),
@@ -418,13 +418,10 @@ fn schema_oracle_person(is_v3: bool) -> SchemaRef {
         f("provider_iv", DataType::Float64, false),
         f("provider_iv_anticoag", DataType::Float64, false),
         f("provider_iv_dm", DataType::Float64, false),
-    ];
-    if is_v3 {
-        fields.push(f("u_unobs_2", DataType::Float64, false));
-        fields.push(f("u_unobs_3", DataType::Float64, false));
-        fields.push(f("u_unobs_4", DataType::Float64, false));
-    }
-    Arc::new(Schema::new(fields))
+        f("u_unobs_2", DataType::Float64, false),
+        f("u_unobs_3", DataType::Float64, false),
+        f("u_unobs_4", DataType::Float64, false),
+    ]))
 }
 
 fn schema_oracle_disease_onset() -> SchemaRef {
@@ -467,6 +464,14 @@ fn schema_oracle_coded_event() -> SchemaRef {
 // ---------------------------------------------------------------------------
 // Dimension tables (location, care_site, provider, cdm_source) & v5.4/v5.5 stubs
 // ---------------------------------------------------------------------------
+
+fn write_single_batch(path: &Path, schema: SchemaRef, cols: Vec<ArrayRef>) -> Result<(), String> {
+    let batch = RecordBatch::try_new(schema.clone(), cols).map_err(|e| e.to_string())?;
+    let mut w = open_writer(path, schema)?;
+    w.write(&batch).map_err(|e| e.to_string())?;
+    w.close().map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 fn write_dimension_tables(
     cdm_dir: &Path,
@@ -517,8 +522,9 @@ fn write_dimension_tables(
         lat.append_value(40.0 + (i as f64) * 0.25);
         lon.append_value(-74.0 + (i as f64) * 0.30);
     }
-    let loc_batch = RecordBatch::try_new(
-        loc_schema.clone(),
+    write_single_batch(
+        &cdm_dir.join("location.parquet"),
+        loc_schema,
         vec![
             Arc::new(loc_id.finish()),
             Arc::new(addr1.finish()),
@@ -533,11 +539,7 @@ fn write_dimension_tables(
             Arc::new(lat.finish()),
             Arc::new(lon.finish()),
         ],
-    )
-    .map_err(|e| e.to_string())?;
-    let mut w = open_writer(&cdm_dir.join("location.parquet"), loc_schema)?;
-    w.write(&loc_batch).map_err(|e| e.to_string())?;
-    w.close().map_err(|e| e.to_string())?;
+    )?;
 
     // care_site (20 deterministic care sites)
     let cs_schema = Arc::new(Schema::new(vec![
@@ -562,8 +564,9 @@ fn write_dimension_tables(
         cs_src.append_value(format!("SITE_{i:02}"));
         pos_src.append_value(if i % 4 == 0 { "IP" } else { "OP" });
     }
-    let cs_batch = RecordBatch::try_new(
-        cs_schema.clone(),
+    write_single_batch(
+        &cdm_dir.join("care_site.parquet"),
+        cs_schema,
         vec![
             Arc::new(cs_id.finish()),
             Arc::new(cs_name.finish()),
@@ -572,11 +575,7 @@ fn write_dimension_tables(
             Arc::new(cs_src.finish()),
             Arc::new(pos_src.finish()),
         ],
-    )
-    .map_err(|e| e.to_string())?;
-    let mut w = open_writer(&cdm_dir.join("care_site.parquet"), cs_schema)?;
-    w.write(&cs_batch).map_err(|e| e.to_string())?;
-    w.close().map_err(|e| e.to_string())?;
+    )?;
 
     // provider (200 deterministic providers, 10 per care_site)
     let prov_schema = Arc::new(Schema::new(vec![
@@ -625,8 +624,9 @@ fn write_dimension_tables(
         g_src.append_value(if g == 8532 { "F" } else { "M" });
         g_src_id.append_null();
     }
-    let prov_batch = RecordBatch::try_new(
-        prov_schema.clone(),
+    write_single_batch(
+        &cdm_dir.join("provider.parquet"),
+        prov_schema,
         vec![
             Arc::new(p_id.finish()),
             Arc::new(p_name.finish()),
@@ -642,11 +642,7 @@ fn write_dimension_tables(
             Arc::new(g_src.finish()),
             Arc::new(g_src_id.finish()),
         ],
-    )
-    .map_err(|e| e.to_string())?;
-    let mut w = open_writer(&cdm_dir.join("provider.parquet"), prov_schema)?;
-    w.write(&prov_batch).map_err(|e| e.to_string())?;
-    w.close().map_err(|e| e.to_string())?;
+    )?;
 
     // cdm_source (1 row per site with distinct cdm_source_name & v5.4/v5.5 cdm_version_concept_id)
     let is_v55 = spec.is_cdm_v55();
@@ -733,10 +729,7 @@ fn write_dimension_tables(
         Arc::new(b_cvid.finish()),
         Arc::new(b_vver.finish()),
     ]);
-    let src_batch = RecordBatch::try_new(src_schema.clone(), src_cols).map_err(|e| e.to_string())?;
-    let mut w = open_writer(&cdm_dir.join("cdm_source.parquet"), src_schema)?;
-    w.write(&src_batch).map_err(|e| e.to_string())?;
-    w.close().map_err(|e| e.to_string())?;
+    write_single_batch(&cdm_dir.join("cdm_source.parquet"), src_schema, src_cols)?;
 
     // Empty v5.4 stub tables for strict DQD/Achilles schema completeness
     write_empty_parquet(
@@ -992,8 +985,9 @@ fn write_oracle_metadata(
     b_tier.append_value(&spec.vocab.tier);
     b_nc.append_value(&nc_json);
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
+    write_single_batch(
+        &oracle_dir.join("oracle_metadata.parquet"),
+        schema,
         vec![
             Arc::new(b_json.finish()),
             Arc::new(b_sha.finish()),
@@ -1006,11 +1000,6 @@ fn write_oracle_metadata(
             Arc::new(b_nc.finish()),
         ],
     )
-    .map_err(|e| e.to_string())?;
-    let mut w = open_writer(&oracle_dir.join("oracle_metadata.parquet"), schema)?;
-    w.write(&batch).map_err(|e| e.to_string())?;
-    w.close().map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Running sequential 1-based primary-key counters across chunks.
@@ -1177,13 +1166,8 @@ pub fn generate_to_parquet(
     let mut w_proc = open_writer(&cdm_dir.join("procedure_occurrence.parquet"), s_proc.clone())?;
     let mut w_payer = open_writer(&cdm_dir.join("payer_plan_period.parquet"), s_payer.clone())?;
 
-    let is_v3 = spec.dgp_version >= 3;
-    let capture_race_eth = if is_v3 {
-        spec.site.capture_race_ethnicity.unwrap_or(true)
-    } else {
-        true
-    };
-    let s_operson = schema_oracle_person(is_v3);
+    let capture_race_eth = spec.site.capture_race_ethnicity.unwrap_or(true);
+    let s_operson = schema_oracle_person();
     let s_oonset = schema_oracle_disease_onset();
     let s_otreat = schema_oracle_treatment();
     let s_ocoded = schema_oracle_coded_event();
@@ -1226,20 +1210,6 @@ pub fn generate_to_parquet(
                 .into_par_iter()
                 .map(|pid| {
                     let mut bio_rng = Pcg64::for_person(spec.seed, pid as u64, StreamDomain::Biology);
-                    let mut bio_lab_rng = if spec.dgp_version >= 2 {
-                        Pcg64::for_person_feature(
-                            spec.seed,
-                            pid as u64,
-                            StreamDomain::Biology,
-                            FeatureTag::BioLabs,
-                        )
-                    } else {
-                        Pcg64::for_person(
-                            spec.seed ^ 0x4C41_4253_5F30_3031,
-                            pid as u64,
-                            StreamDomain::Biology,
-                        )
-                    };
                     let mut site_rng =
                         Pcg64::for_person(spec.seed, pid as u64, StreamDomain::SiteObservation);
                     let latent = simulate_latent_person(
@@ -1253,15 +1223,7 @@ pub fn generate_to_parquet(
                         &vocab,
                         &mut bio_rng,
                     );
-                    project_to_omop(
-                        latent,
-                        spec,
-                        &vocab,
-                        cal_start,
-                        cal_end,
-                        &mut bio_lab_rng,
-                        &mut site_rng,
-                    )
+                    project_to_omop(latent, spec, &vocab, cal_start, cal_end, &mut site_rng)
                 })
                 .collect()
         };
@@ -1277,7 +1239,6 @@ pub fn generate_to_parquet(
         let mut do_flush = || {
             flush_chunk(
                 is_v55,
-                is_v3,
                 capture_race_eth,
                 pid_offset,
                 allow_i64,
@@ -1348,7 +1309,6 @@ pub fn generate_to_parquet(
 #[allow(clippy::too_many_arguments)]
 fn flush_chunk(
     is_v55: bool,
-    is_v3: bool,
     capture_race_eth: bool,
     pid_offset: i64,
     allow_int64_keys: bool,
@@ -2052,11 +2012,9 @@ fn flush_chunk(
             orp_iv.append_value(lp.provider_iv);
             orp_iv_ac.append_value(lp.provider_iv_anticoag);
             orp_iv_dm.append_value(lp.provider_iv_dm);
-            if is_v3 {
-                orp_uu2.append_value(lp.u_unobs_extra[0]);
-                orp_uu3.append_value(lp.u_unobs_extra[1]);
-                orp_uu4.append_value(lp.u_unobs_extra[2]);
-            }
+            orp_uu2.append_value(lp.u_unobs_extra[0]);
+            orp_uu3.append_value(lp.u_unobs_extra[1]);
+            orp_uu4.append_value(lp.u_unobs_extra[2]);
 
             for oo in &obs.oracle_onsets {
                 oro_pid.append_value(pid);
@@ -2405,7 +2363,7 @@ fn flush_chunk(
     )?;
 
     if let Some(w) = operson_out.1 {
-        let mut orp_cols: Vec<ArrayRef> = vec![
+        let orp_cols: Vec<ArrayRef> = vec![
             Arc::new(orp_pid.finish()),
             Arc::new(orp_gen.finish()),
             Arc::new(orp_bd.finish()),
@@ -2423,12 +2381,10 @@ fn flush_chunk(
             Arc::new(orp_iv.finish()),
             Arc::new(orp_iv_ac.finish()),
             Arc::new(orp_iv_dm.finish()),
+            Arc::new(orp_uu2.finish()),
+            Arc::new(orp_uu3.finish()),
+            Arc::new(orp_uu4.finish()),
         ];
-        if is_v3 {
-            orp_cols.push(Arc::new(orp_uu2.finish()));
-            orp_cols.push(Arc::new(orp_uu3.finish()));
-            orp_cols.push(Arc::new(orp_uu4.finish()));
-        }
         push_job(&mut jobs, operson_out.0, w, orp_cols)?;
     }
     if let Some(w) = oonset_out.1 {

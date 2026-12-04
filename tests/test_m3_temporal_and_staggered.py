@@ -49,7 +49,7 @@ def test_latent_shift_shifts_comorbidity_burden_and_bio_sha(tmp_path: Path) -> N
             background_cloud_size=0, negative_control_count=0
         ),
         site=SiteProfile.preset("linked"),
-        dgp_version=2,
+        dgp_version=3,
         seed=101,
     )
     s1 = osim.Simulation(
@@ -62,7 +62,7 @@ def test_latent_shift_shifts_comorbidity_burden_and_bio_sha(tmp_path: Path) -> N
             background_cloud_size=0, negative_control_count=0
         ),
         site=SiteProfile.preset("linked"),
-        dgp_version=2,
+        dgp_version=3,
         seed=101,
     )
     assert s0.bio_spec_sha256() != s1.bio_spec_sha256()
@@ -107,7 +107,7 @@ def test_icd_transition_date_chronic_repeats_switch_cleanly(tmp_path: Path) -> N
             background_cloud_size=50, negative_control_count=0
         ),
         site=site,
-        dgp_version=2,
+        dgp_version=3,
         seed=2015,
     ).generate(d, oracle=True).close()
 
@@ -244,7 +244,7 @@ def test_coding_granularity_modulates_tier1_leaf_depth(tmp_path: Path) -> None:
         clinical=clin,
         site=replace(SiteProfile.preset("gp"), coding_granularity=0.0),
         vocab=Vocab.athena(compiled),
-        dgp_version=2,
+        dgp_version=3,
         seed=777,
     ).generate(d_coarse, oracle=True).close()
     osim.Simulation(
@@ -252,7 +252,7 @@ def test_coding_granularity_modulates_tier1_leaf_depth(tmp_path: Path) -> None:
         clinical=clin,
         site=replace(SiteProfile.preset("ehr"), coding_granularity=1.8),
         vocab=Vocab.athena(compiled),
-        dgp_version=2,
+        dgp_version=3,
         seed=777,
     ).generate(d_fine, oracle=True).close()
 
@@ -298,14 +298,14 @@ def test_staggered_entry_dqd_and_zero_future_death_leakage(tmp_path: Path) -> No
         population=pop,
         clinical=clin,
         site=SiteProfile.preset("claims"),
-        dgp_version=2,
+        dgp_version=3,
         seed=4242,
     )
     s_stag = osim.Simulation(
         population=pop,
         clinical=clin,
         site=replace(SiteProfile.preset("claims"), staggered_entry_fraction=0.40),
-        dgp_version=2,
+        dgp_version=3,
         seed=4242,
     )
     assert s_base.bio_spec_sha256() == s_stag.bio_spec_sha256()
@@ -399,12 +399,8 @@ def test_calendar_shocks_layer2_visit_drop_and_layer1_hazard_surge(tmp_path: Pat
         )
     )
 
-    sim_base = osim.Simulation(
-        population=pop, clinical=clin_base, site=site_base, dgp_version=2, seed=2020
-    )
-    sim_lock = osim.Simulation(
-        population=pop, clinical=clin_base, site=site_lockdown, dgp_version=2, seed=2020
-    )
+    sim_base = osim.Simulation(population=pop, clinical=clin_base, site=site_base, seed=2020)
+    sim_lock = osim.Simulation(population=pop, clinical=clin_base, site=site_lockdown, seed=2020)
     assert sim_base.bio_spec_sha256() == sim_lock.bio_spec_sha256()
 
     d_base = tmp_path / "base"
@@ -443,9 +439,7 @@ def test_calendar_shocks_layer2_visit_drop_and_layer1_hazard_surge(tmp_path: Pat
             ClinicalCalendarShock("2020-01-01", "2021-12-31", "cardiometabolic_renal", 3.5),
         ),
     )
-    sim_surge = osim.Simulation(
-        population=pop, clinical=clin_surge, site=site_base, dgp_version=2, seed=2020
-    )
+    sim_surge = osim.Simulation(population=pop, clinical=clin_surge, site=site_base, seed=2020)
     assert sim_surge.bio_spec_sha256() != sim_base.bio_spec_sha256()
     d_surge = tmp_path / "surge"
     with (
@@ -505,7 +499,7 @@ def test_m3a_config_roundtrip(tmp_path: Path) -> None:
             coding_granularity=0.75,
             calendar_shocks=(SiteCalendarShock("2020-03-15", "2020-06-30", 0.4, 0.8),),
         ),
-        dgp_version=2,
+        dgp_version=3,
         seed=808,
     )
     cfg = tmp_path / "m3a.json"

@@ -2892,6 +2892,6 @@ def write_core_vocab_bundle(out_dir: Path) -> Path:
 
 
 if __name__ == "__main__":
-    target = Path(__file__).resolve().parent / "_core"
+    target = Path(__file__).resolve().parent.parent / "src" / "omopsim" / "vocab" / "_core"
     write_core_vocab_bundle(target)
     print(f"Wrote Tier-0 core vocabulary bundle to {target}")

@@ -1,6 +1,6 @@
 # omopsimR
 
-Zero-Python R interface powered directly by the embedded native Rust `omopsim` engine (via `extendr`) for generating deterministic synthetic Observational Medical Outcomes Partnership (OMOP) Common Data Model (CDM) v5.4 and v5.5 databases in DuckDB, SQLite, and Parquet with an isolated biological and counterfactual oracle schema.
+Zero-Python R interface powered directly by the embedded native Rust `omopsim` engine (via `extendr`) for generating deterministic synthetic Observational Medical Outcomes Partnership (OMOP) Common Data Model (CDM) v5.4 and v5.5 databases in DuckDB and Parquet with an isolated biological and counterfactual oracle schema.
 
 ## Installation
 
@@ -36,9 +36,12 @@ omopsimInfo()
 ds <- omopsimGenerate(n = 1000L, site = "gp", seed = 42L, format = "duckdb")
 print(ds)
 
-# Connect with OHDSI HADES (DatabaseConnector) or DARWIN EU (CDMConnector)
+# Connect with OHDSI HADES (DatabaseConnector)
 hades <- omopsimConnectionDetails(ds)
-cdm <- omopsimCdm(ds)
+
+# Or wrap directly with DARWIN EU (CDMConnector)
+con <- DBI::dbConnect(duckdb::duckdb(dbdir = ds$db_path))
+cdm <- CDMConnector::cdmFromCon(con, cdmSchema = "main", writeSchema = "results")
 
 # Evaluate analytical ground-truth hazard ratio, individual risks, and marginal causal effects
 omopsimTrueHr(ds, outcome = "gi_bleed", treat1 = "celecoxib", treat0 = "non_selective_nsaid")

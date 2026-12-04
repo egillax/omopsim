@@ -19,6 +19,7 @@ from omopsim import (
     Simulation,
     SiteProfile,
     Vocab,
+    VocabularyError,
 )
 from omopsim.validate import validate_parquet
 
@@ -79,28 +80,27 @@ def _ridge_logistic_cv_auc(X: np.ndarray, y: np.ndarray, l2: float = 1.0) -> flo
     return _roc_auc(y_te, Z_te @ w)
 
 
-def test_legacy_core_vocab_sha_backwards_compatibility(tmp_path: Path) -> None:
-    """Legacy study.json with prior Tier-0 content_sha256 loads in Python and omopsim-cli."""
+def test_stale_core_vocab_sha_rejected_in_python_and_cli(tmp_path: Path) -> None:
+    """Stale Tier-0 content_sha256 is rejected in both Python and standalone omopsim-cli."""
     sim = Simulation(
         population=Population(n=32, calendar=("2016-01-01", "2024-12-31")),
         clinical=ClinicalModel.general_population(),
         site=SiteProfile.preset("gp"),
-        dgp_version=2,
         seed=42,
     )
     spec = sim.to_spec_dict()
     assert spec["vocab"]["content_sha256"] != _LEGACY_CORE_SHA
     spec["vocab"]["content_sha256"] = _LEGACY_CORE_SHA
 
-    # Python Vocab.from_spec_dict + Simulation.from_config accept legacy core digest
-    v = Vocab.from_spec_dict(spec["vocab"])
-    assert v.tier == "core"
-    spec_path = tmp_path / "legacy_study.json"
+    # Python Vocab.from_spec_dict + Simulation.from_config reject stale core digest
+    with pytest.raises(VocabularyError, match=r"vocab\.content_sha256 mismatch"):
+        Vocab.from_spec_dict(spec["vocab"])
+    spec_path = tmp_path / "stale_study.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
-    reloaded = Simulation.from_config(spec_path)
-    assert reloaded.dgp_version == 2
+    with pytest.raises(VocabularyError, match=r"vocab\.content_sha256 mismatch"):
+        Simulation.from_config(spec_path)
 
-    # Standalone omopsim-cli accepts legacy core digest too
+    # Standalone omopsim-cli rejects stale core digest identically
     out_dir = tmp_path / "cli_out"
     res = subprocess.run(
         [
@@ -115,8 +115,8 @@ def test_legacy_core_vocab_sha_backwards_compatibility(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
-    assert res.returncode == 0, f"omopsim-cli failed on legacy core sha:\n{res.stderr}"
-    assert (out_dir / "cdm" / "person.parquet").is_file()
+    assert res.returncode != 0
+    assert "vocab.content_sha256 mismatch" in res.stderr
 
 
 def test_v3_disjointness_4class_htn_dm2_and_companion_sex_gating(tmp_path: Path) -> None:

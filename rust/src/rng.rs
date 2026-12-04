@@ -35,7 +35,7 @@ impl StreamDomain {
     }
 }
 
-/// Feature-level substream tags for `dgp_version >= 2`.
+/// Feature-level substream tags.
 ///
 /// Keying each Layer-1 and Layer-2 subsystem onto its own independent `SplitMix64 -> PCG64`
 /// substream ensures that enabling or modifying one feature (e.g. negative controls, background
@@ -127,7 +127,7 @@ impl Pcg64 {
         Self::from_seed_and_seq(init_state, init_seq)
     }
 
-    /// Derive a deterministic per-person, per-domain, per-feature substream (`dgp_version >= 2`).
+    /// Derive a deterministic per-person, per-domain, per-feature substream.
     #[inline]
     pub fn for_person_feature(
         seed: u64,

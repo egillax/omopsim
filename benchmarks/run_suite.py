@@ -1,4 +1,4 @@
-"""CLI entry point for reproducible ``dgp_version=2`` omopsim benchmark suites.
+"""CLI entry point for reproducible ``dgp_version=3`` omopsim benchmark suites.
 
 Usage::
 
@@ -104,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m benchmarks.run_suite",
         description=(
-            "Run reproducible dgp_version=2 pinned omopsim methodology benchmark suites "
+            "Run reproducible dgp_version=3 pinned omopsim methodology benchmark suites "
             "(PLP, Causal, Phenotype, SCCS, DUS)."
         ),
     )

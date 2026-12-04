@@ -111,15 +111,15 @@ def _realized_first_event_mask(
 
 
 def test_schema_v3_optional_fields_omitted_when_none_and_validated() -> None:
-    """New v3 Option fields must be omitted when None (zero v1/v2 spec hash drift) and validated."""
-    sim_v2 = Simulation(population=Population(n=50), dgp_version=2, seed=42)
-    spec_v2 = json.loads(sim_v2.to_spec_json())
-    assert "background_cluster_strength" not in spec_v2["clinical"]
-    assert "prescribing_shift" not in spec_v2["clinical"]
-    assert "rule_out_repeat_prob" not in spec_v2["site"]["misclassification"]
-    assert "observation_weights" not in spec_v2["site"]
-    assert "er_visit_rate_scale" not in spec_v2["site"]
-    assert "capture_race_ethnicity" not in spec_v2["site"]
+    """Optional v3 Option fields must be omitted when None and validated when set."""
+    sim_default = Simulation(population=Population(n=50), seed=42)
+    spec_default = json.loads(sim_default.to_spec_json())
+    assert "background_cluster_strength" not in spec_default["clinical"]
+    assert "prescribing_shift" not in spec_default["clinical"]
+    assert "rule_out_repeat_prob" not in spec_default["site"]["misclassification"]
+    assert "observation_weights" not in spec_default["site"]
+    assert "er_visit_rate_scale" not in spec_default["site"]
+    assert "capture_race_ethnicity" not in spec_default["site"]
 
     ow = ObservationWeights(
         ltfu=(0.2, 0.1, 0.0, 0.0, 0.0, 0.0, 0.15, -0.1, 0.05, 0.0),
@@ -224,7 +224,6 @@ def test_oracle_five_new_endpoints_partition_and_mc_calibration(tmp_path: Path) 
                 ),
             ),
         ),
-        dgp_version=2,
         seed=202601,
     )
     with sim.generate(tmp_path / "cal") as run:

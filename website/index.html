@@ -122,8 +122,7 @@ ds &lt;- <span class="tok-fn">omopsimGenerate</span>(
   cdmVersion = <span class="tok-str">"5.4"</span>, seed = <span class="tok-num">42L</span>, format = <span class="tok-str">"duckdb"</span>
 )
 
-<span class="tok-cm"># Connect to DARWIN EU or OHDSI HADES, and query the analytical oracle</span>
-cdm  &lt;- <span class="tok-fn">omopsimCdm</span>(ds)                  <span class="tok-cm"># CDMConnector</span>
+<span class="tok-cm"># Connect to OHDSI HADES and query the analytical oracle</span>
 conn &lt;- <span class="tok-fn">omopsimConnectionDetails</span>(ds)    <span class="tok-cm"># DatabaseConnector</span>
 hr   &lt;- <span class="tok-fn">omopsimTrueHr</span>(ds, <span class="tok-str">"gi_bleed"</span>, <span class="tok-str">"celecoxib"</span>, <span class="tok-str">"non_selective_nsaid"</span>)</code></pre>
 
@@ -340,7 +339,7 @@ omopsim validate ./gp_100k</code></pre>
           </div>
           <div class="ruled-item">
             <h3>Deterministic &amp; prefix-stable Rust engine</h3>
-            <p>Per-person <code>SplitMix64 &rarr; PCG64</code> streams guarantee bit-identical output across 1&ndash;64 threads, exact prefix stability (<code>N=10,000</code> is an exact prefix of <code>N=1,000,000</code> on every table and ID), and streaming Zstd Parquet, DuckDB, SQLite, and PostgreSQL output.</p>
+            <p>Per-person <code>SplitMix64 &rarr; PCG64</code> streams guarantee bit-identical output across 1&ndash;64 threads, exact prefix stability (<code>N=10,000</code> is an exact prefix of <code>N=1,000,000</code> on every table and ID), and streaming Zstd Parquet, DuckDB, and PostgreSQL output.</p>
           </div>
         </div>
       </div>
@@ -359,7 +358,6 @@ omopsim validate ./gp_100k</code></pre>
             <li>CohortMethod</li>
             <li>EmpiricalCalibration</li>
             <li>SelfControlledCaseSeries</li>
-            <li>CDMConnector</li>
             <li>DrugUtilisation</li>
             <li><a href="https://github.com/egillax/prognos" target="_blank" rel="noopener">prognos</a></li>
           </ul>

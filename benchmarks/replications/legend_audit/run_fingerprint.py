@@ -774,7 +774,7 @@ def run_network_fingerprint(
 
     payload: dict[str, Any] = {
         "pillar": "pillar3_structural_fingerprint",
-        "dgp_version": manifest.get("dgp_version", 2),
+        "dgp_version": manifest.get("dgp_version", 3),
         "elapsed_seconds": round(time.perf_counter() - t_all, 2),
         "n_per_site": manifest["n_per_site"],
         "vocab_tier": manifest["vocab_tier"],

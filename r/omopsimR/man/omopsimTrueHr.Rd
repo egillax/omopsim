@@ -20,10 +20,8 @@ omopsimTrueHr(x, outcome, treat1, treat0)
 Numeric scalar structural hazard ratio.
 }
 \description{
-Calls the embedded native Rust oracle engine directly to return the exact
-constant structural hazard ratio comparing sustained intervention \code{treat1}
-versus \code{treat0} for \code{outcome}. Errors loudly if non-proportional hazards or
-heterogeneous treatment effects are enabled for that pathway.
+Returns the exact constant structural hazard ratio comparing sustained
+intervention \code{treat1} versus \code{treat0} for \code{outcome}.
 }
 \examples{
 out <- tempfile("omopsim_hr_")

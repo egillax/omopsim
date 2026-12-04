@@ -4,68 +4,35 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import warnings
 from dataclasses import dataclass, replace
-from datetime import date
 from typing import Any, Literal, cast
 
-from omopsim import _rust
 from omopsim._errors import SpecificationError
-
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _validate_iso_date(raw: str, label: str) -> date:
-    if not isinstance(raw, str) or not _ISO_DATE_RE.match(raw):
-        raise SpecificationError(f"{label} must be YYYY-MM-DD, got {raw!r}")
-    try:
-        parsed = date.fromisoformat(raw)
-    except ValueError as exc:
-        raise SpecificationError(f"Invalid date for {label}: {raw!r}") from exc
-    if not (1900 <= parsed.year <= 2100):
-        raise SpecificationError(f"{label} year must be in 1900..=2100, got {raw!r}")
-    return parsed
-
-
-def _require_bool(val: Any, label: str) -> bool:  # noqa: ANN401
-    if not isinstance(val, bool):
-        raise SpecificationError(f"{label} must be a boolean, got {val!r}")
-    return val
-
-
-def _require_float(val: Any, label: str) -> float:  # noqa: ANN401
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise SpecificationError(f"{label} must be a number, got {val!r}")
-    return float(val)
-
-
-def _require_str(val: Any, label: str) -> str:  # noqa: ANN401
-    if not isinstance(val, str):
-        raise SpecificationError(f"{label} must be a string, got {val!r}")
-    return val
-
-
-def _require_mapping(val: Any, label: str) -> dict[str, Any]:  # noqa: ANN401
-    if not isinstance(val, dict):
-        raise SpecificationError(f"{label} must be a mapping, got {type(val).__name__}")
-    return val
-
-
-def _require_optional_mapping(data: dict[str, Any], key: str, label: str) -> dict[str, Any]:
-    raw = data.get(key)
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise SpecificationError(f"{label} must be a mapping, got {type(raw).__name__}")
-    return raw
-
-
-def _require_key(data: dict[str, Any], key: str, ctx: str) -> Any:  # noqa: ANN401
-    if key not in data:
-        raise SpecificationError(f"{ctx} requires {key!r}")
-    return data[key]
-
+from omopsim._spec import (
+    native as _native,
+)
+from omopsim._spec import (
+    parse_strict_iso_date as _validate_iso_date,
+)
+from omopsim._spec import (
+    require_bool as _require_bool,
+)
+from omopsim._spec import (
+    require_float as _require_float,
+)
+from omopsim._spec import (
+    require_key as _require_key,
+)
+from omopsim._spec import (
+    require_mapping as _require_mapping,
+)
+from omopsim._spec import (
+    require_optional_mapping as _require_optional_mapping,
+)
+from omopsim._spec import (
+    require_str as _require_str,
+)
 
 SitePresetName = Literal["gp", "claims", "ehr", "linked"]
 ObservationMode = Literal["registration", "enrollment", "open_world_encounter", "linked_registry"]
@@ -629,7 +596,7 @@ class SiteProfile:
     ) -> SiteProfile:
         """Instantiate one of the built-in healthcare-system observation profiles from Rust."""
         try:
-            raw = _rust.site_preset_json(name, cdm_source_name)
+            raw = _native.site_preset_json(name, cdm_source_name)
         except ValueError as exc:
             raise SpecificationError(str(exc)) from exc
         return cls.from_spec_dict(json.loads(raw))

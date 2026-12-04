@@ -19,8 +19,9 @@ import duckdb
 import pyarrow.parquet as pq
 
 from omopsim._errors import SpecificationError
+from omopsim._spec import sql_path as _sql_path
 from omopsim.clinical import DrugUtilizationConfig
-from omopsim.oracle.epi import _parse_spec_calendar, _sql_path
+from omopsim.oracle.epi import _parse_spec_calendar
 
 _MAX_INT32: int = 2_147_483_647
 
@@ -244,7 +245,7 @@ def compute_true_drug_utilization(
     try:
         by_ingredient: list[IngredientPersistenceTruth] = []
         if filtered_ids is None or len(filtered_ids) > 0:
-            where_filters = ["t.pathway <> 'background'"]
+            where_filters = ["t.pathway NOT IN ('background', 'background_drug')"]
             if filtered_ids is not None:
                 where_filters.append(
                     "t.ingredient_concept_id IN ("

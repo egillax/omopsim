@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from omopsim import _rust, cohorts
+from omopsim import _native, cohorts
 from omopsim._errors import OmopsimError, SpecificationError, ValidationError, VocabularyError
 from omopsim.clinical import (
     KNOWN_PATHWAYS,
@@ -29,7 +29,6 @@ from omopsim.cohorts import (
 from omopsim.io import (
     load_parquet_into_duckdb,
     load_parquet_into_postgresql,
-    load_parquet_into_sqlite,
 )
 from omopsim.oracle import (
     DrugUtilizationTruthReport,
@@ -65,7 +64,7 @@ if TYPE_CHECKING:
         TransportabilityReport,
     )
 
-__version__: str = _rust.native_version()
+__version__: str = _native.native_version()
 
 _NETWORK_EXPORTS: frozenset[str] = frozenset(
     {
@@ -146,7 +145,6 @@ __all__ = [
     "load_cohort_json",
     "load_parquet_into_duckdb",
     "load_parquet_into_postgresql",
-    "load_parquet_into_sqlite",
     "validate_duckdb",
     "validate_parquet",
 ]

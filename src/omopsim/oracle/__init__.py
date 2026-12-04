@@ -4,19 +4,19 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
-import duckdb
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from numpy.typing import NDArray
 
 from omopsim._errors import SpecificationError
-from omopsim._rust import native as _native_mod
+from omopsim._spec import DEFAULT_DGP_VERSION
+from omopsim._spec import native as _native
 from omopsim.oracle.dus import (
     DrugUtilizationTruthReport,
     IngredientPersistenceTruth,
@@ -48,7 +48,6 @@ from omopsim.oracle.phenotype import (
 )
 from omopsim.oracle.sccs import SccsTruthReport, compute_true_irr
 
-_NO_DAY = -(2**31)
 _PRIMARY_OUTCOME_CIDS: frozenset[int] = frozenset(
     {192671, 443454, 312327, 316139, 46271022, 4182210, 132797, 31967}
 )
@@ -74,35 +73,6 @@ __all__ = [
     "compute_true_irr",
     "resolve_condition",
 ]
-
-
-def _sql_path(path: Path) -> str:
-    return "'" + str(path.resolve()).replace("'", "''") + "'"
-
-
-def _resolve_target_nc_concept_id(
-    outcome: int | str,
-    nc_concepts: Sequence[int] = _NEGATIVE_CONTROL_IDS,
-) -> int:
-    """Return the standard concept_id if `outcome` targets a negative control, else -1."""
-    if isinstance(outcome, bool):
-        return -1
-    if isinstance(outcome, int):
-        return outcome if outcome in nc_concepts else -1
-    low = outcome.strip().lower()
-    if low.startswith("negative_control:"):
-        try:
-            idx = int(low.split(":", 1)[1])
-        except ValueError:
-            return -1
-        if 0 <= idx < len(nc_concepts):
-            return int(nc_concepts[idx])
-        return -1
-    try:
-        cid = int(low)
-    except ValueError:
-        return -1
-    return cid if cid in nc_concepts else -1
 
 
 def _normalize_cohort_table(cohort: pa.Table | dict[str, Any]) -> pa.Table:
@@ -262,12 +232,12 @@ class OracleHandle:
         return str(meta.column("spec_json").to_pylist()[0])
 
     def dgp_version(self) -> int:
-        """Return the DGP version recorded in ``oracle_metadata`` (defaults to ``1`` on v0.1)."""
+        """Return the DGP version recorded in ``oracle_metadata`` (defaults to ``3``)."""
         meta = pq.read_table(self.path / "oracle_metadata.parquet")
         if meta.num_rows == 0 or "dgp_version" not in meta.column_names:
-            return 1
+            return DEFAULT_DGP_VERSION
         val = meta.column("dgp_version").to_pylist()[0]
-        return 1 if val is None else int(val)
+        return DEFAULT_DGP_VERSION if val is None else int(val)
 
     def bio_spec_sha256(self) -> str | None:
         """Return the Layer-1 biological-only SHA-256 recorded in ``oracle_metadata``."""
@@ -389,316 +359,6 @@ class OracleHandle:
             return None
         return pq.read_table(coded_path)
 
-    def _prepare_cohort_features(
-        self,
-        cohort: pa.Table | dict[str, Any],
-        outcome: int | str,
-    ) -> tuple[pa.Table, dict[str, NDArray[Any]]]:
-        """Join cohort entries strictly against `<= cohort_start_date` oracle state."""
-        norm = _normalize_cohort_table(cohort)
-        target_nc_cid = _resolve_target_nc_concept_id(outcome, self.negative_control_concepts())
-
-        con = duckdb.connect(":memory:")
-        try:
-            con.register("_cohort_in", norm)
-            p_path = _sql_path(self.path / "oracle_person.parquet")
-            d_path = _sql_path(self.path / "oracle_disease_onset.parquet")
-            t_path = _sql_path(self.path / "oracle_treatment.parquet")
-
-            joined = con.sql(
-                f"""
-                WITH cond_at_idx AS (
-                    SELECT
-                        c.row_idx,
-                        MAX(CASE WHEN d.condition_concept_id = 320128
-                                 THEN 1 ELSE 0 END) AS has_htn,
-                        MAX(CASE WHEN d.condition_concept_id = 432867
-                                 THEN 1 ELSE 0 END) AS has_lipid,
-                        MAX(CASE WHEN d.condition_concept_id = 201826
-                                 THEN 1 ELSE 0 END) AS has_t2dm,
-                        MAX(CASE WHEN d.condition_concept_id = 46271022
-                                 THEN 1 ELSE 0 END) AS has_ckd,
-                        MAX(CASE WHEN d.condition_concept_id = 317576
-                                 THEN 1 ELSE 0 END) AS has_cad,
-                        MAX(CASE WHEN d.condition_concept_id = 313217
-                                 THEN 1 ELSE 0 END) AS has_afib,
-                        MAX(CASE WHEN d.condition_concept_id = 4027663
-                                 THEN 1 ELSE 0 END) AS has_ulcer,
-                        MAX(CASE WHEN d.condition_concept_id = 80180
-                                 THEN 1 ELSE 0 END) AS has_oa,
-                        MAX(CASE WHEN d.condition_concept_id = 255573
-                                 THEN 1 ELSE 0 END) AS has_copd,
-                        MAX(CASE WHEN d.condition_concept_id = 316139
-                                 THEN 1 ELSE 0 END) AS has_chf,
-                        MAX(CASE WHEN d.condition_concept_id = 443392
-                                 THEN 1 ELSE 0 END) AS has_malig,
-                        MAX(CASE WHEN d.condition_concept_id = 4182210
-                                 THEN 1 ELSE 0 END) AS has_dementia,
-                        MAX(CASE WHEN d.condition_concept_id = 312327
-                                 THEN 1 ELSE 0 END) AS has_ami,
-                        MAX(CASE WHEN d.condition_concept_id = 443454
-                                 THEN 1 ELSE 0 END) AS has_stroke,
-                        MAX(CASE WHEN d.condition_concept_id = {target_nc_cid}
-                                 THEN 1 ELSE 0 END) AS has_prior_nc,
-                        MAX(CASE WHEN d.condition_concept_id = 192671
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_gi_day,
-                        MAX(CASE WHEN d.condition_concept_id = 312327
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_ami_day,
-                        MAX(CASE WHEN d.condition_concept_id = 443454
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_stroke_day,
-                        MAX(CASE WHEN d.condition_concept_id = 132797
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_sepsis_day,
-                        MAX(CASE WHEN d.condition_concept_id = 37311061
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_covid_day,
-                        MAX(CASE WHEN d.condition_concept_id = 4266367
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_flu_day,
-                        MAX(CASE WHEN d.condition_concept_id = 255848
-                                 THEN DATE_DIFF('day', DATE '1970-01-01', d.true_onset_date)
-                                 ELSE NULL END) AS last_pneum_day,
-                        LEAST(
-                            SUM(CASE WHEN d.condition_concept_id = 192671 THEN 1 ELSE 0 END),
-                            255
-                        )::INTEGER AS prior_gi_count,
-                        LEAST(
-                            SUM(CASE WHEN d.condition_concept_id = 4266367 THEN 1 ELSE 0 END),
-                            255
-                        )::INTEGER AS prior_flu_count,
-                        LEAST(
-                            SUM(CASE WHEN d.condition_concept_id = 37311061 THEN 1 ELSE 0 END),
-                            255
-                        )::INTEGER AS prior_covid_count,
-                        LEAST(
-                            SUM(CASE WHEN d.condition_concept_id = 255848 THEN 1 ELSE 0 END),
-                            255
-                        )::INTEGER AS prior_pneum_count,
-                        SUM(CASE
-                            WHEN d.condition_concept_id IN (4266367, 37311061)
-                            THEN EXP(
-                                -0.14 * CAST(
-                                    DATE_DIFF('day', d.true_onset_date, c.cohort_start_date)
-                                    AS DOUBLE
-                                )
-                            )
-                            ELSE 0.0
-                        END)::DOUBLE AS hawkes_trigger_sum
-                    FROM _cohort_in c
-                    LEFT JOIN read_parquet({d_path}) d
-                      ON d.person_id = c.person_id
-                     AND d.true_onset_date <= c.cohort_start_date
-                    GROUP BY c.row_idx
-                ),
-                treat_at_idx AS (
-                    SELECT
-                        c.row_idx,
-                        MAX(CASE
-                            WHEN t.ingredient_concept_id IN (1118084, 1124300, 1115008, 1177480)
-                            THEN 1 ELSE 0
-                        END) AS ever_nsaid,
-                        MAX(CASE
-                            WHEN t.stop_date > c.cohort_start_date
-                             AND t.ingredient_concept_id = 1118084 THEN 2
-                            WHEN t.stop_date > c.cohort_start_date
-                             AND t.ingredient_concept_id IN (1124300, 1115008, 1177480) THEN 1
-                            ELSE 0
-                        END) AS nsaid_arm,
-                        MAX(CASE
-                            WHEN t.stop_date > c.cohort_start_date
-                             AND t.ingredient_concept_id IN (43013024, 40241331) THEN 2
-                            WHEN t.stop_date > c.cohort_start_date
-                             AND t.ingredient_concept_id = 1310149 THEN 1
-                            ELSE 0
-                        END) AS anticoag_arm,
-                        MAX(CASE
-                            WHEN t.stop_date > c.cohort_start_date
-                             AND t.ingredient_concept_id = 923645 THEN 1
-                            ELSE 0
-                        END) AS on_ppi
-                    FROM _cohort_in c
-                    LEFT JOIN read_parquet({t_path}) t
-                      ON t.person_id = c.person_id
-                     AND t.index_date <= c.cohort_start_date
-                    GROUP BY c.row_idx
-                )
-                SELECT
-                    c.row_idx,
-                    c.person_id,
-                    c.cohort_start_date,
-                    DATE_DIFF('day', DATE '1970-01-01', p.true_birth_date)::INTEGER AS birth_day,
-                    DATE_DIFF('day', DATE '1970-01-01', c.cohort_start_date)::INTEGER AS index_day,
-                    p.u1, p.u2, p.u3, p.u4, p.u5,
-                    p.u_unobs,
-                    p.deprivation,
-                    p.care_seeking,
-                    p.adherence_pdc,
-                    p.provider_iv AS provider_iv_nsaid,
-                    p.provider_iv_anticoag,
-                    (
-                        (CASE WHEN p.gender_concept_id = 8532 THEN 1 ELSE 0 END)
-                        | (CASE
-                             WHEN p.true_death_date IS NOT NULL
-                              AND p.true_death_date <= c.cohort_start_date THEN 2
-                             ELSE 0
-                           END)
-                        | (COALESCE(cf.has_htn, 0) * 4)
-                        | (COALESCE(cf.has_lipid, 0) * 8)
-                        | (COALESCE(cf.has_t2dm, 0) * 16)
-                        | (COALESCE(cf.has_ckd, 0) * 32)
-                        | (COALESCE(cf.has_cad, 0) * 64)
-                        | (COALESCE(cf.has_afib, 0) * 128)
-                        | (COALESCE(cf.has_ulcer, 0) * 256)
-                        | (COALESCE(cf.has_oa, 0) * 512)
-                        | (COALESCE(cf.has_copd, 0) * 1024)
-                        | (COALESCE(cf.has_chf, 0) * 2048)
-                        | (COALESCE(cf.has_malig, 0) * 4096)
-                        | (COALESCE(cf.has_dementia, 0) * 8192)
-                        | (COALESCE(cf.has_ami, 0) * 16384)
-                        | (COALESCE(cf.has_stroke, 0) * 32768)
-                        | (COALESCE(tf.ever_nsaid, 0) * 65536)
-                        | (COALESCE(tf.on_ppi, 0) * 131072)
-                        | (COALESCE(cf.has_prior_nc, 0) * 262144)
-                    )::UINTEGER AS state_flags,
-                    COALESCE(tf.nsaid_arm, 0)::INTEGER AS nsaid_arm,
-                    COALESCE(tf.anticoag_arm, 0)::INTEGER AS anticoag_arm,
-                    COALESCE(cf.last_gi_day, {_NO_DAY})::INTEGER AS last_gi_day,
-                    COALESCE(cf.last_ami_day, {_NO_DAY})::INTEGER AS last_ami_day,
-                    COALESCE(cf.last_stroke_day, {_NO_DAY})::INTEGER AS last_stroke_day,
-                    COALESCE(cf.last_sepsis_day, {_NO_DAY})::INTEGER AS last_sepsis_day,
-                    COALESCE(cf.last_covid_day, {_NO_DAY})::INTEGER AS last_covid_day,
-                    COALESCE(cf.last_flu_day, {_NO_DAY})::INTEGER AS last_flu_day,
-                    COALESCE(cf.last_pneum_day, {_NO_DAY})::INTEGER AS last_pneum_day,
-                    (
-                        (COALESCE(cf.prior_gi_count, 0) & 255)
-                        | ((COALESCE(cf.prior_flu_count, 0) & 255) * 256)
-                        | ((COALESCE(cf.prior_covid_count, 0) & 255) * 65536)
-                        | ((COALESCE(cf.prior_pneum_count, 0) & 255) * 16777216)
-                    )::UINTEGER AS prior_counts,
-                    COALESCE(cf.hawkes_trigger_sum, 0.0)::DOUBLE AS hawkes_trigger_sum
-                FROM _cohort_in c
-                JOIN read_parquet({p_path}) p ON p.person_id = c.person_id
-                LEFT JOIN cond_at_idx cf ON cf.row_idx = c.row_idx
-                LEFT JOIN treat_at_idx tf ON tf.row_idx = c.row_idx
-                ORDER BY c.row_idx
-                """
-            ).to_arrow_table()
-        finally:
-            con.close()
-
-        if joined.num_rows != norm.num_rows:
-            missing = norm.num_rows - joined.num_rows
-            raise SpecificationError(
-                f"{missing} cohort person_id(s) were not found in oracle_person.parquet"
-            )
-
-        arrays: dict[str, NDArray[Any]] = {
-            "person_ids": np.ascontiguousarray(joined["person_id"].to_numpy(), dtype=np.int64),
-            "birth_days": np.ascontiguousarray(joined["birth_day"].to_numpy(), dtype=np.int32),
-            "index_days": np.ascontiguousarray(joined["index_day"].to_numpy(), dtype=np.int32),
-            "u1": np.ascontiguousarray(joined["u1"].to_numpy(), dtype=np.float64),
-            "u2": np.ascontiguousarray(joined["u2"].to_numpy(), dtype=np.float64),
-            "u3": np.ascontiguousarray(joined["u3"].to_numpy(), dtype=np.float64),
-            "u4": np.ascontiguousarray(joined["u4"].to_numpy(), dtype=np.float64),
-            "u5": np.ascontiguousarray(joined["u5"].to_numpy(), dtype=np.float64),
-            "u_unobs": np.ascontiguousarray(joined["u_unobs"].to_numpy(), dtype=np.float64),
-            "deprivation": np.ascontiguousarray(joined["deprivation"].to_numpy(), dtype=np.float64),
-            "care_seeking": np.ascontiguousarray(
-                joined["care_seeking"].to_numpy(), dtype=np.float64
-            ),
-            "adherence_pdc": np.ascontiguousarray(
-                joined["adherence_pdc"].to_numpy(), dtype=np.float64
-            ),
-            "provider_iv_nsaid": np.ascontiguousarray(
-                joined["provider_iv_nsaid"].to_numpy(), dtype=np.float64
-            ),
-            "provider_iv_anticoag": np.ascontiguousarray(
-                joined["provider_iv_anticoag"].to_numpy(), dtype=np.float64
-            ),
-            "state_flags": np.ascontiguousarray(joined["state_flags"].to_numpy(), dtype=np.uint32),
-            "nsaid_arm": np.ascontiguousarray(joined["nsaid_arm"].to_numpy(), dtype=np.int32),
-            "anticoag_arm": np.ascontiguousarray(joined["anticoag_arm"].to_numpy(), dtype=np.int32),
-            "last_gi_days": np.ascontiguousarray(joined["last_gi_day"].to_numpy(), dtype=np.int32),
-            "last_ami_days": np.ascontiguousarray(
-                joined["last_ami_day"].to_numpy(), dtype=np.int32
-            ),
-            "last_stroke_days": np.ascontiguousarray(
-                joined["last_stroke_day"].to_numpy(), dtype=np.int32
-            ),
-            "last_sepsis_days": np.ascontiguousarray(
-                joined["last_sepsis_day"].to_numpy(), dtype=np.int32
-            ),
-            "last_covid_days": np.ascontiguousarray(
-                joined["last_covid_day"].to_numpy(), dtype=np.int32
-            ),
-            "last_flu_days": np.ascontiguousarray(
-                joined["last_flu_day"].to_numpy(), dtype=np.int32
-            ),
-            "last_pneum_days": np.ascontiguousarray(
-                joined["last_pneum_day"].to_numpy(), dtype=np.int32
-            ),
-            "prior_counts": np.ascontiguousarray(
-                joined["prior_counts"].to_numpy(), dtype=np.uint32
-            ),
-            "hawkes_trigger_sum": np.ascontiguousarray(
-                joined["hawkes_trigger_sum"].to_numpy(), dtype=np.float64
-            ),
-        }
-        return joined, arrays
-
-    def _call_native_risk(
-        self,
-        spec_json: str,
-        outcome: str,
-        horizon_days: float,
-        intervention: str,
-        arr: dict[str, NDArray[Any]],
-        *,
-        peer_intervention: str | None = None,
-    ) -> tuple[
-        NDArray[np.float64],
-        NDArray[np.float64],
-        NDArray[np.float64],
-        NDArray[np.float64],
-        NDArray[np.float64],
-    ]:
-        return _native_mod().oracle_evaluate_risk(
-            spec_json,
-            outcome,
-            float(horizon_days),
-            intervention,
-            arr["person_ids"],
-            arr["birth_days"],
-            arr["index_days"],
-            arr["u1"],
-            arr["u2"],
-            arr["u3"],
-            arr["u4"],
-            arr["u5"],
-            arr["u_unobs"],
-            arr["deprivation"],
-            arr["care_seeking"],
-            arr["adherence_pdc"],
-            arr["provider_iv_nsaid"],
-            arr["provider_iv_anticoag"],
-            arr["state_flags"],
-            arr["nsaid_arm"],
-            arr["anticoag_arm"],
-            arr["last_gi_days"],
-            arr["last_ami_days"],
-            arr["last_stroke_days"],
-            arr["last_sepsis_days"],
-            arr["last_covid_days"],
-            arr["last_flu_days"],
-            arr["last_pneum_days"],
-            arr["prior_counts"],
-            arr["hawkes_trigger_sum"],
-            peer_intervention,
-        )
-
     def predict_risk(
         self,
         cohort: pa.Table | dict[str, Any],
@@ -735,7 +395,7 @@ class OracleHandle:
         native_outcome = self._normalize_native_outcome(outcome)
         norm, pids, idx_days = _extract_cohort_arrays(cohort)
         try:
-            risk, risk_se, surv, death_risk, rate = _native_mod().oracle_evaluate_from_parquet(
+            risk, risk_se, surv, death_risk, rate = _native.oracle_evaluate_from_parquet(
                 str(self.path),
                 native_outcome,
                 float(horizon_days),
@@ -776,14 +436,14 @@ class OracleHandle:
         try:
             if is_death:
                 # Validate contrast class compatibility (rejects cross-class / observed)
-                _native_mod().oracle_structural_hr_from_parquet(
+                _native.oracle_structural_hr_from_parquet(
                     oracle_dir_str, "negative_control:0", treat_1, treat_0
                 )
                 hr = float("nan")
             else:
                 try:
                     hr = float(
-                        _native_mod().oracle_structural_hr_from_parquet(
+                        _native.oracle_structural_hr_from_parquet(
                             oracle_dir_str, native_outcome, treat_1, treat_0
                         )
                     )
@@ -796,7 +456,7 @@ class OracleHandle:
                         hr = float("nan")
                     else:
                         raise
-            r1, _, s1, _, _ = _native_mod().oracle_evaluate_from_parquet(
+            r1, _, s1, _, _ = _native.oracle_evaluate_from_parquet(
                 oracle_dir_str,
                 native_outcome,
                 float(horizon_days),
@@ -805,7 +465,7 @@ class OracleHandle:
                 idx_days,
                 treat_0,
             )
-            r0, _, s0, _, _ = _native_mod().oracle_evaluate_from_parquet(
+            r0, _, s0, _, _ = _native.oracle_evaluate_from_parquet(
                 oracle_dir_str,
                 native_outcome,
                 float(horizon_days),
@@ -841,7 +501,7 @@ class OracleHandle:
         native_outcome = self._normalize_native_outcome(outcome)
         try:
             return float(
-                _native_mod().oracle_structural_hr_from_parquet(
+                _native.oracle_structural_hr_from_parquet(
                     str(self.path), native_outcome, treat_1, treat_0
                 )
             )
@@ -865,7 +525,7 @@ class OracleHandle:
         native_outcome = self._normalize_native_outcome(outcome)
         norm, pids, idx_days = _extract_cohort_arrays(cohort)
         try:
-            hr_arr, log_hr_arr = _native_mod().oracle_conditional_hr_from_parquet(
+            hr_arr, log_hr_arr = _native.oracle_conditional_hr_from_parquet(
                 str(self.path),
                 native_outcome,
                 treat_1,
@@ -905,7 +565,7 @@ class OracleHandle:
         native_outcome = self._normalize_native_outcome(outcome)
         _, pids, idx_days = _extract_cohort_arrays(cohort)
         try:
-            res = _native_mod().oracle_marginal_effect_from_parquet(
+            res = _native.oracle_marginal_effect_from_parquet(
                 str(self.path),
                 native_outcome,
                 treat_1,
@@ -1087,23 +747,11 @@ class OracleHandle:
             A :class:`PhenotypeEvaluationReport` containing overall and per-stratum
             metrics, lag distributions, and unobserved true case counts.
         """
-        nc_pool = self.negative_control_concepts()
-        resolved = resolve_condition(true_condition, nc_concepts=nc_pool)
-        eval_condition: int | str = (
-            resolved.concept_id
-            if (
-                not resolved.is_death
-                and resolved.concept_id is not None
-                and isinstance(true_condition, str)
-                and true_condition.strip().lower().startswith("negative_control:")
-            )
-            else true_condition
-        )
-        report = evaluate_phenotype(
+        return evaluate_phenotype(
             self.path,
             self.spec_json(),
             cohort,
-            eval_condition,
+            true_condition,
             mode=mode,
             population=population,
             calendar=calendar,
@@ -1111,17 +759,8 @@ class OracleHandle:
             stratify_by=stratify_by,
             bootstrap_samples=bootstrap_samples,
             seed=seed,
+            nc_concepts=self.negative_control_concepts(),
         )
-        if not resolved.is_death and resolved.concept_id is not None:
-            if resolved.label.startswith("negative_control:"):
-                if report.condition_name != resolved.label:
-                    report = replace(report, condition_name=resolved.label)
-            elif resolved.concept_id in nc_pool and report.condition_name == str(
-                resolved.concept_id
-            ):
-                nc_idx = nc_pool.index(resolved.concept_id)
-                report = replace(report, condition_name=f"negative_control:{nc_idx}")
-        return report
 
     def true_drug_utilization(
         self,
