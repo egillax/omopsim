@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Documentation — omopsim</title>
+  <title>Documentation | omopsim</title>
   <meta name="description" content="Installation, verified Python, R (omopsimR), and CLI guides, storage backends, exact API signatures, and OMOP CDM / oracle schema references for omopsim." />
   <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <script>(function(){try{var s=localStorage.getItem("omopsim-theme");var d=window.matchMedia&&window.matchMedia("(prefers-color-scheme:dark)").matches;document.documentElement.setAttribute("data-theme",s||(d?"dark":"light"));}catch(e){}})();</script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="assets/style.css" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="assets/style.css?v=2" />
 </head>
 <body>
   <header class="site-header">
@@ -23,7 +23,7 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="index.html">Overview</a>
         <a href="dgp.html">DGP</a>
-        <a href="docs.html" class="active">Documentation</a>
+        <a href="docs.html" class="active">Docs</a>
         <a href="benchmarks.html">Benchmarks</a>
       </nav>
       <div class="nav-actions">
@@ -34,7 +34,7 @@
           <div class="mobile-drawer">
             <a href="index.html">Overview</a>
             <a href="dgp.html">DGP</a>
-            <a href="docs.html" class="active">Documentation</a>
+            <a href="docs.html" class="active">Docs</a>
             <a href="benchmarks.html">Benchmarks</a>
             <a href="https://github.com/egillax/omopsim" target="_blank" rel="noopener">GitHub</a>
           </div>
@@ -76,7 +76,7 @@
         <h2>Installation <a class="anchor-link" href="#install" aria-label="Link to Installation">#</a></h2>
         <p>Prebuilt Python <code>abi3</code> wheels (Python 3.11&ndash;3.14) and standalone <code>omopsim-cli</code> binaries for Linux (<code>x86_64</code>, <code>aarch64</code>), macOS (<code>arm64</code>, <code>x86_64</code>), and Windows (<code>x86_64</code>) are published on <a href="https://github.com/egillax/omopsim/releases/tag/v0.1.0" target="_blank" rel="noopener">GitHub Releases</a>.</p>
 
-        <h3>Python (prebuilt wheel — no Rust compiler needed)</h3>
+        <h3>Python (prebuilt wheel, no Rust compiler needed)</h3>
         <div class="code-box">
           <div class="code-bar">
             <span class="code-label">bash · Linux x86_64 wheel (pick macOS/Windows/ARM64 URL from Releases)</span>
@@ -100,7 +100,7 @@ pip install "omopsim[postgresql,cohorts] @ git+https://github.com/egillax/omopsi
           </div>
         </div>
 
-        <h3>R (<code>omopsimR</code> — zero Python, embedded native Rust via <code>extendr</code>)</h3>
+        <h3>R (<code>omopsimR</code>, embedded native Rust via <code>extendr</code>, no Python)</h3>
         <p>Requires a Rust toolchain (<code>rustc &gt;= 1.85</code> and <code>cargo</code>) when building from source; all Rust dependencies are vendored inside the release source tarball for offline compilation. Optional OHDSI package (<code>DatabaseConnector</code>) is only needed if you call <code>omopsimConnectionDetails()</code>.</p>
         <div class="code-box">
           <div class="code-bar">
@@ -466,7 +466,7 @@ omopsim-cli oracle --oracle-dir ./ehr_50k --cohort cohort.csv --outcome ami --ho
               </tr>
               <tr>
                 <td><strong>Oracle outcomes</strong></td>
-                <td><code>gi_bleed</code> (<code>192671</code>), <code>stroke</code> (<code>443454</code>), <code>ami</code> (<code>312327</code>), <code>chf</code> (<code>316139</code>), <code>ckd</code> (<code>46271022</code>), <code>dementia</code> (<code>4182210</code>), <code>sepsis</code> (<code>132797</code>), <code>nausea</code> (<code>31967</code>), <code>death</code>, <code>negative_control:&lt;0..24&gt;</code>, <code>custom_tco:&lt;name&gt;</code></td>
+                <td><code>gi_bleed</code> (192671), <code>stroke</code> (443454), <code>ami</code> (312327), <code>chf</code> (316139), <code>ckd</code> (46271022), <code>dementia</code> (4182210), <code>sepsis</code> (132797), <code>nausea</code> (31967), <code>death</code>, <code>negative_control:&lt;0..24&gt;</code>, <code>custom_tco:&lt;name&gt;</code></td>
               </tr>
               <tr>
                 <td><strong>Oracle interventions</strong></td>
