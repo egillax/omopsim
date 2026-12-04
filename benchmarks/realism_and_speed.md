@@ -114,11 +114,11 @@ Executed via `benchmarks/replications/legend_audit/` across a **4-site × 250,00
 | --- | --- | ---: |
 | **Throughput & Footprint** | 4-site 1M generation time / total Zstd Parquet | `36.47 s` (`27,421 pts/s`) / `6.02 GB` |
 | **Feature Spectral Geometry** | Top-300 `effective_rank_ratio` / top-10 eigenvalue share | `0.760–0.781` / `12.4–12.9%` |
-| **Clinical Breadth** | Distinct LOINCs / Procedures (all 4 sites) | `40` / `23` |
+| **Multi-Domain Clinical Coverage** | Structured LOINC labs / Procedures (plus scattered SNOMED leaves & 65 RxNorm drug classes) | `40` / `23` |
 | **Claims Vitals Capture** | BMI/BP capture (Commercial / Medicare vs GP / EHR) | `1.7%` / `1.2%` *(GP `93.7%`, EHR `90.1%`)* |
-| **Demographics & GDPR** | Commercial 90th-pct age (`80+`) / EU GP known race | `64` (`0` aged 80+) / `0.0%` |
+| **Demographic & Missingness Shift** | Commercial 90th-pct age (`80+`) / EU GP recorded race | `64` (`0` aged 80+) / `0.0%` |
 | **ER & Inpatient Fidelity** | ER visits/py / T2DM-CHF IP-ER PPV & sensitivity | `0.27–0.89` / PPV `0.94–0.98`, sens `0.25–0.41` |
-| **Informative Lab Ordering (Agniel 2018)** | Hospital EHR lab-presence AUROC lift (CHF / AMI) | `+0.0055` / `+0.0026` *(Claims near `0`)* |
+| **Informative Acute Lab Ordering (Agniel 2018)** | Hospital EHR lab-presence AUROC lift (CHF / AMI) vs bundled inpatient claims | `+0.0055` / `+0.0026` *(Claims near `0`)* |
 | **GI Bleed PPV & PLP** | 1-code PPV / EHR GI Bleed PLP AUROC (Cox E/O) | `0.641–0.830` / `0.716` (`1.13` Cox) |
 | **Empirical Calibration** | Site-TCOs with `null_sd > 0.01` / NC Type-I error | `15/20` (`med 0.071`) / `3.2%` |
 | **Multi-Site Causal Recovery** | `OA Celecoxib vs nsNSAID` (true `0.705`) | `4/4` site calibrated CI coverage (pooled `HR 0.839`) |

@@ -109,58 +109,58 @@
       <div class="container">
         <h2>2. 1,000,000-patient observational realism (Tier-1 Athena)</h2>
         <p class="section-lead">
-          Measured across a 4-site &times; 250,000-patient federated network (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>) compiled with full Tier-1 Athena leaf scattering, benchmarked against empirical properties of real observational databases.
+          Synthetic datasets often look valid on schema checks yet fail as realistic method benchmarks—for example, when codes are independent noise, vitals appear identically in claims and EHR, or diagnosis codes have unrealistically high specificity. The table below summarizes empirical properties measured across a 4-site &times; 250,000-patient federated network (<code>eu_gp</code>, <code>us_commercial_claims</code>, <code>us_medicare_claims</code>, <code>hospital_ehr</code>) compiled with Tier-1 Athena leaf scattering, and why each property matters when evaluating observational methods.
         </p>
 
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Realism property</th>
+                <th>Property</th>
                 <th>Measured in <code>omopsim</code> (1M Tier-1 Athena)</th>
-                <th>Empirical benchmark target</th>
+                <th>Why it matters for method benchmarking</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>High-dimensional feature structure</td>
-                <td class="mono">Top-300 effective rank ratio 0.76&ndash;0.78; top-10 eigenvalue share 12.4&ndash;12.9%</td>
-                <td>Low-rank correlated multimorbidity clusters (not independent white noise)</td>
+                <td><strong>Correlated comorbidity structure</strong></td>
+                <td>Top-10 principal components explain <code>12.4&ndash;12.9%</code> of variance across the top 300 features (effective rank ratio <code>0.76&ndash;0.78</code>, vs. ~5% / ~0.97 under independent codes).</td>
+                <td>Real conditions, drugs, and labs cluster around shared patient pathophysiology; collinearity stresses regularized regression and large-scale propensity score models.</td>
               </tr>
               <tr>
-                <td>Clinical code breadth</td>
-                <td class="mono">65 RxNorm drugs, 40 LOINC labs, 23 procedures, full SNOMED leaf scatter</td>
-                <td>Multi-panel labs, outpatient/inpatient procedures, rich drug eras</td>
+                <td><strong>Multi-domain clinical coverage</strong></td>
+                <td>Scattered SNOMED condition leaves plus <code>65</code> structured RxNorm drug classes, <code>40</code> coupled longitudinal LOINC lab/vital panels, and <code>23</code> diagnostic/inpatient procedures.</td>
+                <td>Exercises conditions, drug eras, numeric measurements, visits, and procedures together in one database rather than single-domain toy fixtures.</td>
               </tr>
               <tr>
-                <td>Claims vs. clinical vitals capture</td>
-                <td class="mono">Claims 1.2&ndash;1.7% vs. GP 93.7% &amp; Hospital EHR 90.1%</td>
-                <td>BMI/BP largely absent in insurance claims, routine in GP and EHR</td>
+                <td><strong>Claims vs. clinical vitals capture</strong></td>
+                <td>BMI/BP recorded for <code>1.2&ndash;1.7%</code> of patients in claims vs. <code>93.7%</code> in GP and <code>90.1%</code> in hospital EHR.</td>
+                <td>Insurance claims rarely capture routine vitals; tests whether models trained on EHR/GP vitals degrade or adapt when transported to claims.</td>
               </tr>
               <tr>
-                <td>Demographics &amp; privacy regimes</td>
-                <td class="mono">Commercial 90th-pct age 64 (0 aged 80+); EU GP race 0.0%</td>
-                <td>Working-age commercial insurance cliff; GDPR race non-collection</td>
+                <td><strong>Cross-site demographic &amp; missingness shift</strong></td>
+                <td>Commercial claims 90th-percentile age is <code>64</code> (<code>0</code> aged 80+); European GP records <code>0.0%</code> known race (<code>race_concept_id = 0</code>) while US sites populate race.</td>
+                <td>Mirrors real transatlantic OHDSI networks: working-age commercial insurance drop-off at 65, and European primary-care databases where race is routinely uncollected.</td>
               </tr>
               <tr>
-                <td>Emergency &amp; secondary IP coding</td>
-                <td class="mono">ER 0.27&ndash;0.89 visits/py; T2DM/CHF IP-ER PPV 0.94&ndash;0.98 (sens 0.25&ndash;0.41)</td>
-                <td>Realistic emergency utilization and high-PPV inpatient diagnoses</td>
+                <td><strong>Emergency &amp; inpatient-only coding</strong></td>
+                <td>ER rate <code>0.27&ndash;0.89</code> visits/person-year; inpatient/ER-only diabetes and heart failure definitions yield PPV <code>0.94&ndash;0.98</code> and sensitivity <code>0.25&ndash;0.41</code>.</td>
+                <td>Most chronic disease is managed outpatient, so inpatient-restricted definitions trade lower sensitivity for high PPV—reproducing real phenotype trade-offs.</td>
               </tr>
               <tr>
-                <td>Informative lab ordering (Agniel et al., <em>BMJ</em> 2018)</td>
-                <td class="mono">EHR lab-presence AUROC lift +0.0055 (CHF) / +0.0026 (AMI); claims ~0</td>
-                <td>Lab ordering timing/frequency carries predictive signal in EHR, not claims</td>
+                <td><strong>Informative acute lab ordering</strong><br/><span class="small muted">(Agniel et al., <em>BMJ</em> 2018)</span></td>
+                <td>Adding lab-order presence alone (without numeric values) lifts hospital EHR AUROC by <code>+0.0055</code> (CHF) and <code>+0.0026</code> (AMI), vs. <code>~0</code> in claims.</td>
+                <td>Clinicians order acute workup panels when deterioration is suspected, so ordering itself predicts outcomes in hospital EHRs; inpatient labs are bundled into hospital facility claims rather than itemized individually, creating realistic EHR-to-claims transport failure.</td>
               </tr>
               <tr>
-                <td>GI bleed phenotype validity</td>
-                <td class="mono">1-code PPV 0.64&ndash;0.83 across 4 sites; IP/ER definition PPV 0.93&ndash;0.97</td>
-                <td>Imperfect outpatient 1-code specificity; high inpatient PPV</td>
+                <td><strong>Outcome phenotype misclassification</strong></td>
+                <td>1-code GI bleed PPV is <code>0.64&ndash;0.83</code> across sites, rising to <code>0.93&ndash;0.97</code> when restricted to inpatient/ER encounters.</td>
+                <td>Outpatient single-code definitions mix true events with rule-out/coding noise, letting researchers quantify bias from imperfect phenotypes vs. stricter definitions.</td>
               </tr>
               <tr>
-                <td>Negative-control empirical calibration</td>
-                <td class="mono">15/20 site-comparisons with null SD &gt; 0.01 (med 0.071); Type-I error 3.2%</td>
-                <td>Non-degenerate residual bias across negative controls, calibrated near 5%</td>
+                <td><strong>Negative-control residual bias</strong></td>
+                <td><code>15/20</code> site-comparisons show non-zero empirical null spread (median SD <code>0.071</code>); empirical calibration brings negative-control Type-I error to <code>3.2%</code>.</td>
+                <td>A realistic benchmark must exhibit measurable residual confounding across exact-null outcomes so empirical calibration can be tested meaningfully (not trivially zero).</td>
               </tr>
             </tbody>
           </table>
