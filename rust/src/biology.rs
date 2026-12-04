@@ -2076,7 +2076,6 @@ pub fn simulate_latent_person(
                             if !nc_pool_set.contains(&resolved_cid)
                                 && !vocab.is_pathway_or_descendant(resolved_cid)
                             {
-                                picked[n_picked] = slot;
                                 n_picked += 1;
                                 add_cond(
                                     &mut conditions,
