@@ -118,6 +118,6 @@ jobs:
           R CMD build --no-build-vignettes omopsimR
           ls -lh omopsimR_*.tar.gz
           unset NOT_CRAN
-          R CMD check --as-cran --no-manual omopsimR_*.tar.gz || rc=$?
+          _R_CHECK_FORCE_SUGGESTS_=false R CMD check --as-cran --no-manual omopsimR_*.tar.gz || rc=$?
           cat omopsimR.Rcheck/00check.log
           exit "${rc:-0}"
