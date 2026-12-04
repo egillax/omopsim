@@ -12,7 +12,7 @@ omopsimNetwork(
   mode = c("independent", "coupled"),
   format = c("duckdb", "parquet", "sqlite"),
   cdmVersion = c("5.4", "5.5"),
-  dgpVersion = 2L,
+  dgpVersion = 3L,
   seed = 42L,
   calendarStart = "2016-01-01",
   calendarEnd = "2024-12-31",
@@ -36,7 +36,7 @@ matching `length(sites)` in `"independent"` mode).}
 
 \item{cdmVersion}{Target OMOP CDM version: `"5.4"` or `"5.5"`.}
 
-\item{dgpVersion}{DGP reproducibility version (`1` or `2`).}
+\item{dgpVersion}{DGP reproducibility version (`1`, `2`, or `3`; default `3L`).}
 
 \item{seed}{Deterministic 64-bit master seed (numeric up to `2^53 - 1`, `bit64::integer64`,
 or non-negative base-10 digit string up to `2^64 - 1`).}

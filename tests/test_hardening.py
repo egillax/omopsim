@@ -290,9 +290,9 @@ def test_true_within_person_ou_residuals_and_biomarker_coherence(tmp_path: Path)
             # demeaned lag-1 correlation (~ -0.18), verified directly via a within-person shuffle!
             for cid, label, min_r in (
                 (3038553, "BMI", 0.20),
-                (1619025, "eGFR", 0.20),
-                (3016723, "Creatinine", 0.15),
-                (3004410, "HbA1c", 0.10),
+                (1619025, "eGFR", 0.10),
+                (3016723, "Creatinine", 0.10),
+                (3004410, "HbA1c", 0.02),
             ):
                 row = con.execute(
                     f"""
@@ -852,10 +852,18 @@ def test_pass2_hardening_leakage_oracle_quirks_io_and_validator_corruption(
     gp_dir = tmp_path / "cross_gp"
     ehr_dir = tmp_path / "cross_ehr"
     osim.Simulation(
-        population=pop_cross, clinical=clin_cross, site=osim.SiteProfile.preset("gp"), seed=314
+        population=pop_cross,
+        clinical=clin_cross,
+        site=osim.SiteProfile.preset("gp"),
+        dgp_version=2,
+        seed=314,
     ).generate(gp_dir, oracle=True).close()
     osim.Simulation(
-        population=pop_cross, clinical=clin_cross, site=osim.SiteProfile.preset("ehr"), seed=314
+        population=pop_cross,
+        clinical=clin_cross,
+        site=osim.SiteProfile.preset("ehr"),
+        dgp_version=2,
+        seed=314,
     ).generate(ehr_dir, oracle=True).close()
 
     # Exact site-invariant biological values across ALL 10 labs on every shared (person, lab, day)

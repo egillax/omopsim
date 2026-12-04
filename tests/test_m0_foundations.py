@@ -128,7 +128,7 @@ def test_person_id_offset_and_oracle_invariance(tmp_path: Path) -> None:
         np.testing.assert_array_equal(p1, p0 + offset)
 
         assert r0.oracle is not None and r1.oracle is not None
-        assert r1.oracle.dgp_version() == 2
+        assert r1.oracle.dgp_version() == 3
         assert r1.oracle.bio_spec_sha256() == s1.bio_spec_sha256()
         assert r1.oracle.vocab_content_sha256() == osim.Vocab.core().content_sha256()
 

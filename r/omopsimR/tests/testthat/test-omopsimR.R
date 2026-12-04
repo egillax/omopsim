@@ -1,6 +1,6 @@
 test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end", {
   info <- omopsimInfo()
-  expect_equal(info$default_dgp_version, 2L)
+  expect_equal(info$default_dgp_version, 3L)
   expect_true(all(c("gp", "claims", "ehr", "linked") %in% info$presets))
 
   td <- tempfile("omopsimR_test_")
@@ -22,7 +22,7 @@ test_that("omopsimInfo and zero-Python DuckDB/SQLite generation work end-to-end"
   orc <- omopsimOracleTables(ds)
   expect_equal(nrow(orc$oracle_person), 1000L)
   expect_equal(orc$oracle_metadata$spec_sha256[1], ds$spec_sha256)
-  expect_equal(orc$oracle_metadata$dgp_version[1], 2L)
+  expect_equal(orc$oracle_metadata$dgp_version[1], 3L)
   expect_true("oracle_coded_event" %in% names(orc))
 
   # Verify oracle_coded_event row count matches main.condition_occurrence 1-to-1

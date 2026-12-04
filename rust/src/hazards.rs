@@ -531,8 +531,8 @@ pub fn htn_class_probs_v3(
         + 0.65 * cad
         - 0.30 * fem
         - 0.45 * blk
-        + 0.40 * u[0]
-        + 0.55 * gamma_u * u_unobs_4[1]
+        + 0.10 * u[0]
+        + 0.30 * gamma_u * u_unobs_4[1]
         + 0.35 * provider_iv_dm;
     let l_arb = -0.10
         + 0.70 * shift
@@ -541,15 +541,15 @@ pub fn htn_class_probs_v3(
         + 0.60 * dm
         + 0.55 * ckd
         + 0.35 * post2019
-        + 0.25 * u[0]
-        + 0.50 * gamma_u * u_unobs_4[3]
+        + 0.10 * u[0]
+        + 0.25 * gamma_u * u_unobs_4[3]
         - 0.20 * provider_iv_dm;
     let l_ccb = 0.05
         + 0.55 * age_std
         + 1.05 * blk
         - 0.35 * dm
-        + 0.35 * u[1]
-        - 0.40 * gamma_u * u_unobs_4[1]
+        + 0.10 * u[1]
+        - 0.15 * gamma_u * u_unobs_4[1]
         + 0.20 * provider_iv_dm;
     let l_hctz = -0.15
         - 0.50 * shift
@@ -559,9 +559,9 @@ pub fn htn_class_probs_v3(
         - 0.65 * dm
         - 0.85 * ckd
         - 0.55 * cad
-        - 0.35 * u[0]
-        - 0.45 * gamma_u * u_unobs_4[0]
-        - 0.35 * gamma_u * u_unobs_4[3];
+        - 0.15 * u[0]
+        - 0.25 * gamma_u * u_unobs_4[0]
+        - 0.20 * gamma_u * u_unobs_4[3];
     softmax4([l_acei, l_arb, l_ccb, l_hctz])
 }
 

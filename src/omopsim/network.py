@@ -885,7 +885,7 @@ class NetworkSimulation:
         negative_control_count: int = 10,
         vocab: Vocab = _DEFAULT_VOCAB,
         cdm_version: CdmVersion = "5.4",
-        dgp_version: DgpVersion = 2,
+        dgp_version: DgpVersion = DEFAULT_DGP_VERSION,
         seed: int = 42,
         misclassification: bool = False,
         chunk_size: int = 8_192,

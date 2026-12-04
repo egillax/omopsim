@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::parse_iso_date;
 
 pub const SPEC_SCHEMA_VERSION: u32 = 1;
-pub const DEFAULT_DGP_VERSION: u32 = 2;
+pub const DEFAULT_DGP_VERSION: u32 = 3;
 pub const MAX_POPULATION_N: usize = 100_000_000;
 pub const MAX_CHUNK_SIZE: usize = 10_000_000;
 pub const MAX_NEGATIVE_CONTROLS: usize = 60;
