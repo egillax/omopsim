@@ -786,23 +786,26 @@ def test_drug_leaf_scattering_excludes_combos_and_ranks_classes(tmp_path: Path) 
         if ing_id == _METFORMIN_ING
     ]
     met_ids = [r[0] for r in met_rows]
-    # Expected deterministic ordering:
-    # Clinical Drug (rank 0, sorted by drug_concept_id): _MET_CD_EXTRA (40100001),
-    # core Metformin 500 MG (40164929), _MET_CD_EXTRA_2 (40200001)
-    # Quant Clinical Drug (rank 1): _MET_QCD (40100002)
-    # Clinical Drug Comp (rank 2): _MET_CDC (40100003)
-    assert met_ids == [_MET_CD_EXTRA, 40164929, _MET_CD_EXTRA_2, _MET_QCD, _MET_CDC]
+    # Expected deterministic ordering under RxNorm adult dose-form tiering:
+    # Tier 0 standard Oral Tablets (sorted by concept_class_id, concept_name length, concept_id):
+    # core Metformin 500 MG (40164929, len 28), _MET_CD_EXTRA_2 (40200001, len 42),
+    # _MET_CD_EXTRA (40100001, len 43).
+    # Tier 2 Oral Solution (_MET_QCD) and Tier 3 dose-form-less Comp (_MET_CDC) are excluded
+    # whenever Tier 0 standard oral solid formulations exist.
+    assert met_ids == [40164929, _MET_CD_EXTRA_2, _MET_CD_EXTRA]
+    assert _MET_QCD not in met_ids
+    assert _MET_CDC not in met_ids
 
     # Strictly excluded: combo pill, deprecated, branded, RxNorm Extension, missing drug_strength
     all_drug_ids = set(drug_tbl["drug_concept_id"].to_pylist())
     for forbidden in (_MET_SITA_COMBO, _MET_INVALID, _MET_BRANDED, _MET_RXE, _MET_NO_DS):
         assert forbidden not in all_drug_ids
 
-    # Weights strictly follow 1 / (1 + rn) favoring Clinical Drug over Quant Clinical Drug & Comp
-    expected_weights = [1.0 / (1.0 + rn) for rn in range(1, len(met_rows) + 1)]
+    # Weights strictly follow 4 / (1 + rn) for best-tier adult formulations
+    expected_weights = [4.0 / (1.0 + rn) for rn in range(1, len(met_rows) + 1)]
     assert [r[1] for r in met_rows] == pytest.approx(expected_weights)
 
-    # Verify max_drug_leaves_per_ingredient cap keeps top-2 Clinical Drugs for Metformin
+    # Verify max_drug_leaves_per_ingredient cap keeps top-2 Oral Tablets for Metformin
     capped_dir = tmp_path / "compiled_cap2"
     capped_summary = compile_athena(zip_path, capped_dir, max_drug_leaves_per_ingredient=2)
     capped_tbl = pq.read_table(capped_dir / DRUG_LEAF_INDEX_FILENAME)
@@ -816,7 +819,7 @@ def test_drug_leaf_scattering_excludes_combos_and_ranks_classes(tmp_path: Path) 
         )
         if ing_id == _METFORMIN_ING
     ]
-    assert met_capped == [_MET_CD_EXTRA, 40164929]
+    assert met_capped == [40164929, _MET_CD_EXTRA_2]
 
 
 def test_drug_leaf_fallback_when_drug_strength_omitted(tmp_path: Path) -> None:
@@ -868,10 +871,11 @@ def test_leaf_index_sep_and_background_icd9_filtering(tmp_path: Path) -> None:
         )
         if anchor_id == 201826
     }
-    assert t2dm_seps[201826] == pytest.approx((0, 1.0))
-    assert t2dm_seps[_T2DM_SEP1] == pytest.approx((1, 0.5))
-    assert t2dm_seps[_T2DM_SEP2] == pytest.approx((2, 1.0 / 3.0))
-    assert t2dm_seps[_T2DM_SEP3] == pytest.approx((3, 0.25))
+    assert t2dm_seps[201826] == pytest.approx((0, 6.0))
+    # Unmapped sep > 0 SNOMED leaves receive 0.05 / (1 + sep) so ICD-10-billable leaves dominate
+    assert t2dm_seps[_T2DM_SEP1] == pytest.approx((1, 0.05 / 2.0))
+    assert t2dm_seps[_T2DM_SEP2] == pytest.approx((2, 0.05 / 3.0))
+    assert t2dm_seps[_T2DM_SEP3] == pytest.approx((3, 0.05 / 4.0))
     assert _T2DM_SEP4 not in t2dm_seps
     assert all(0 <= s <= 3 for s in leaf_tbl["sep"].to_pylist())
 

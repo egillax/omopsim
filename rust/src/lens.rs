@@ -1860,8 +1860,9 @@ pub fn project_to_omop(
             None
         };
 
+        let is_preexisting_tx = t.start_day < obs_periods[0].start_day;
         let mut cur_day = t.start_day;
-        if cur_day < obs_periods[0].start_day && t.stop_day >= obs_periods[0].start_day {
+        if is_preexisting_tx && t.stop_day >= obs_periods[0].start_day {
             // Draw first observed refill offset unconditionally without clamping to `t.stop_day`
             // (never pulls refills backward onto future `true_death_day`!).
             let jitter = (trng.next_u64() % (supply.min(30) as u64)) as i32;
@@ -1893,15 +1894,16 @@ pub fn project_to_omop(
             };
             let exp_end = cur_day.saturating_add(supply - 1);
 
-            // Initial Rx links ONLY to an existing visit containing `cur_day` (0-day tolerance);
-            // subsequent pharmacy refills (and discrete SCCS pharmacy bursts) leave visit NULL if none.
+            // Initial incident Rx links to an existing visit containing `cur_day` (0-day tolerance)
+            // or creates its prescribing outpatient visit; pre-existing chronic refills at enrollment
+            // and subsequent pharmacy refills (plus SCCS bursts) leave visit NULL if none coincides.
             let v_opt = if fills == 0 {
                 if let Some(existing_idx) = visits
                     .iter()
                     .position(|v| cur_day >= v.start_day && cur_day <= v.end_day)
                 {
                     Some(existing_idx)
-                } else if is_sccs_tx {
+                } else if is_sccs_tx || is_preexisting_tx {
                     None
                 } else {
                     let (vi, _) = push_visit(
@@ -2483,6 +2485,43 @@ pub fn project_to_omop(
                         latent.provider_id,
                         latent.care_site_id,
                     );
+                    // Attach one benign acute ER chief complaint (from Tier-1 symptom clusters,
+                    // strictly disjoint from anchors, NCs, inpatient-only acute codes, and
+                    // declarative safety effects). Derive the index deterministically from
+                    // `(seed, person_id, day, n_er)` so toggling `background_cloud_size` never
+                    // perturbs `er_rng` or any clinical-pathway substream.
+                    if spec.clinical.background_cloud_size > 0 {
+                        let mut z = spec
+                            .seed
+                            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ (latent.person_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                            ^ (cur as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+                            ^ (n_er as u64).wrapping_mul(0xd6e8_feb8_6659_fd93);
+                        z ^= z >> 30;
+                        z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z ^= z >> 27;
+                        let cc_seed = z as usize;
+                        if let Some((cc_cid, cc_src_id, cc_src_code)) =
+                            vocab.resolve_er_chief_complaint(spec, cc_seed, cur, icd_switch_day)
+                        {
+                            conditions.push(ConditionRec {
+                                concept_id: cc_cid,
+                                start_day: cur,
+                                end_day: cur,
+                                type_concept_id: cond_type,
+                                status_concept_id: STATUS_PRIMARY,
+                                provider_id: latent.provider_id,
+                                visit_local_idx: vi,
+                                visit_detail_local_idx: None,
+                                source_concept_id: cc_src_id,
+                                source_value: Cow::Owned(cc_src_code.to_string()),
+                                target_anchor_concept_id: 0,
+                                is_tp: true,
+                                matched_onset_day: None,
+                                source_kind: "er_chief_complaint",
+                            });
+                        }
+                    }
                     let t_sec = sample_lab_time_sec(true, &mut er_rng);
                     if er_rng.next_bernoulli(0.55) {
                         for lab in [LAB_WBC, LAB_HGB, LAB_CREAT, LAB_NA, LAB_K] {

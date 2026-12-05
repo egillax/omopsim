@@ -678,7 +678,24 @@ def test_athena_background_clinical_tiering_and_exclusions(tmp_path: Path) -> No
             ).fetchall()
         )
         assert sum(op_visits.values()) >= 40
-        assert set(op_visits.keys()) == {9202}, f"Outpatient codes leaked off OP: {op_visits}"
+        assert 9202 in op_visits
+        assert set(op_visits.keys()) <= {9202, 9203}, (
+            f"Outpatient/ER symptom codes leaked onto inpatient visits: {op_visits}"
+        )
+        # Baseline treat-and-release ER visits (9203) should carry benign acute chief complaints
+        er_counts = con.execute(
+            """
+            SELECT
+                COUNT(DISTINCT v.visit_occurrence_id) AS total_er,
+                COUNT(DISTINCT co.visit_occurrence_id) AS coded_er
+            FROM visit_occurrence v
+            LEFT JOIN condition_occurrence co
+              ON co.visit_occurrence_id = v.visit_occurrence_id
+            WHERE v.visit_concept_id = 9203
+            """
+        ).fetchone()
+        assert er_counts is not None and er_counts[0] >= 20
+        assert er_counts[1] / er_counts[0] >= 0.90, f"Too many uncoded ER visits: {er_counts}"
     finally:
         con.close()
 

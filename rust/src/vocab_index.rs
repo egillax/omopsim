@@ -598,6 +598,58 @@ impl VocabIndex {
         self.bg_clusters.get(k).map_or(&[], Vec::as_slice)
     }
 
+    /// Resolve a benign acute ER chief-complaint condition from the head of Tier-1 symptom clusters
+    /// (`bg_clusters[24..32]`), strictly excluding any active declarative safety effect or NC concept.
+    pub fn resolve_er_chief_complaint(
+        &self,
+        spec: &SimulationSpec,
+        seed_idx: usize,
+        day: i32,
+        icd_switch_day: i32,
+    ) -> Option<(i32, i32, &str)> {
+        if !self.is_external_vocab || self.background_cloud.is_empty() {
+            return None;
+        }
+        // Keep strictly in the head of `background_cloud` (away from tail NC slots `len - 76..`)
+        let head_limit = self.background_cloud.len().saturating_sub(80);
+        for attempt in 0..16_usize {
+            let k = 24 + ((seed_idx + attempt) % 8);
+            let slots = self.cluster_slots(k);
+            if slots.is_empty() {
+                continue;
+            }
+            let pos = ((seed_idx / 8) + (attempt / 8)) % slots.len().min(3);
+            let slot = slots[pos];
+            if head_limit > 0 && slot >= head_limit {
+                continue;
+            }
+            if let Some(target) = self.background_cloud.get(slot) {
+                if target.severity == EventSeverity::Inpatient {
+                    continue;
+                }
+            }
+            let Some((cid, src_id, src_code)) = self.resolve_background_at(slot, day, icd_switch_day)
+            else {
+                continue;
+            };
+            if spec
+                .clinical
+                .effects
+                .iter()
+                .any(|e| e.outcome_concept_id == cid)
+            {
+                continue;
+            }
+            if let Some(ref custom_ncs) = spec.clinical.negative_control_concepts {
+                if custom_ncs.contains(&cid) {
+                    continue;
+                }
+            }
+            return Some((cid, src_id, src_code));
+        }
+        None
+    }
+
     /// Effective Zipf cloud support size for the active vocabulary.
     ///
     /// Under Tier-1 Athena with > 4 background concepts, reserves the trailing 4 slots strictly

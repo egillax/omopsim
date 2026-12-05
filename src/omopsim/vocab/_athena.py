@@ -212,6 +212,32 @@ _BG_FORBIDDEN_ICD10_REGEX: str = (
     "'^(T86|V|W|X|Y|Z3[3-9]|N4[0-9]|N5[0-3]|N6[0-9]|N7[0-9]|N8[0-9]|N9[0-8]|"
     "C5[0-9]|C6[0-3]|D0[5-7]|D2[4-9]|D39|D40)'"
 )
+# Exclude rare, severe-crisis, genetic, or post-procedural SNOMED descendants on sep > 0
+# so everyday pathway conditions resolve primarily to canonical adult outpatient terms.
+_LEAF_EXCLUDE_REGEX: str = (
+    "'(transplant|graft|postprocedural|postoperative|"
+    "following surgical|following procedure|"
+    "malignant (essential |)hypertension|hypertensive crisis|"
+    "hypertensive urgency|hypertensive emergency|"
+    "chylomicron|familial|hereditary|genetic|"
+    "drug[- ]induced|iatrogenic|accelerated essential|"
+    "benign essential|ruptured)'"
+)
+# RxNorm adult dose-form preference tiers for single-ingredient product scattering.
+_RX_ORAL_SOLID_REGEX: str = (
+    "'(oral tablet|oral capsule|extended release oral|delayed release oral)'"
+)
+_RX_ORAL_SPECIALTY_REGEX: str = (
+    "'(disintegrat|chewable|effervescent|sublingual|oral powder|oral solution|oral suspension)'"
+)
+_RX_PAR_TOP_REGEX: str = (
+    "'(injectable|injection|prefilled syringe|auto-injector|pen injector|"
+    "metered dose inhaler|dry powder inhaler|inhalation|"
+    "nasal spray|topical cream|topical ointment|transdermal)'"
+)
+_RX_EXOTIC_FORM_REGEX: str = (
+    "'(rectal|suppository|ophthalmic|otic|vaginal|enema|foam|paste|lozenge|gum|shampoo|mouthwash)'"
+)
 
 # Priority Tier 0: curated common adult outpatient ICD-10-CM diagnoses across all 9
 # background organ clusters so high-prevalence cluster slots (pos 0..3) contain
@@ -967,6 +993,14 @@ def _build_athena_compile_statements(
                                     PARTITION BY ca.ancestor_concept_id
                                     ORDER BY
                                         ca.min_levels_of_separation ASC,
+                                        CASE
+                                            WHEN i10.icd10_code = 'I10'
+                                                 OR i10.icd10_code LIKE '%.9%'
+                                            THEN 0
+                                            WHEN i10.icd10_code IS NOT NULL THEN 1
+                                            ELSE 2
+                                        END ASC,
+                                        length(leaf.concept_name) ASC,
                                         ca.descendant_concept_id ASC
                                 ) AS rn
                             FROM read_parquet({_sql_path(ca_out)}) ca
@@ -997,8 +1031,7 @@ def _build_athena_compile_statements(
                                           lower(leaf.concept_name), {_SEX_PREGNANCY_REGEX}
                                       )
                                       AND NOT regexp_matches(
-                                          lower(leaf.concept_name),
-                                          '(transplant|graft|postprocedural|postoperative)'
+                                          lower(leaf.concept_name), {_LEAF_EXCLUDE_REGEX}
                                       )
                                   )
                               )
@@ -1010,7 +1043,11 @@ def _build_athena_compile_statements(
                             icd10_code,
                             icd9_concept_id,
                             icd9_code,
-                            (1.0 / (1.0 + sep::DOUBLE))::DOUBLE AS weight,
+                            CASE
+                                WHEN sep = 0 THEN 6.0
+                                WHEN icd10_code != '' THEN (1.0 / (1.0 + sep::DOUBLE))
+                                ELSE (0.05 / (1.0 + sep::DOUBLE))
+                            END::DOUBLE AS weight,
                             sep::INTEGER AS sep
                         FROM ranked
                         WHERE rn <= {int(max_leaves_per_anchor)}
@@ -1148,20 +1185,28 @@ def _build_athena_compile_statements(
                     GROUP BY drug_concept_id
                     HAVING COUNT(DISTINCT ingredient_concept_id) = 1
                 ),
-                ranked AS (
+                candidates AS (
                     SELECT
                         ca.ancestor_concept_id AS ingredient_concept_id,
                         drug.concept_id AS drug_concept_id,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY ca.ancestor_concept_id
-                            ORDER BY
-                                CASE drug.concept_class_id
-                                    WHEN 'Clinical Drug' THEN 0
-                                    WHEN 'Quant Clinical Drug' THEN 1
-                                    ELSE 2
-                                END ASC,
-                                drug.concept_id ASC
-                        ) AS rn
+                        drug.concept_class_id AS concept_class_id,
+                        drug.concept_name AS concept_name,
+                        CASE
+                            WHEN regexp_matches(lower(drug.concept_name), {_RX_ORAL_SOLID_REGEX})
+                                 AND NOT regexp_matches(
+                                     lower(drug.concept_name), {_RX_ORAL_SPECIALTY_REGEX}
+                                 )
+                            THEN 0
+                            WHEN regexp_matches(lower(drug.concept_name), {_RX_PAR_TOP_REGEX})
+                            THEN 1
+                            WHEN regexp_matches(
+                                lower(drug.concept_name), {_RX_ORAL_SPECIALTY_REGEX}
+                            )
+                            THEN 2
+                            WHEN regexp_matches(lower(drug.concept_name), {_RX_EXOTIC_FORM_REGEX})
+                            THEN 4
+                            ELSE 3
+                        END AS form_tier
                     FROM read_parquet({_sql_path(ca_out)}) ca
                     JOIN read_parquet({_sql_path(c_out)}) drug
                       ON drug.concept_id = ca.descendant_concept_id
@@ -1185,11 +1230,42 @@ def _build_athena_compile_statements(
                               AND sid.only_ingredient_id = ca.ancestor_concept_id
                           )
                       )
+                ),
+                tiered AS (
+                    SELECT
+                        *,
+                        MIN(form_tier) OVER (PARTITION BY ingredient_concept_id) AS best_tier
+                    FROM candidates
+                ),
+                ranked AS (
+                    SELECT
+                        ingredient_concept_id,
+                        drug_concept_id,
+                        form_tier,
+                        best_tier,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY ingredient_concept_id
+                            ORDER BY
+                                form_tier ASC,
+                                CASE concept_class_id
+                                    WHEN 'Clinical Drug' THEN 0
+                                    WHEN 'Quant Clinical Drug' THEN 1
+                                    ELSE 2
+                                END ASC,
+                                length(concept_name) ASC,
+                                drug_concept_id ASC
+                        ) AS rn
+                    FROM tiered
+                    WHERE form_tier <= LEAST(best_tier + 1, 2)
+                       OR form_tier = best_tier
                 )
                 SELECT
                     ingredient_concept_id::INTEGER AS ingredient_concept_id,
                     drug_concept_id::INTEGER AS drug_concept_id,
-                    (1.0 / (1.0 + rn::DOUBLE))::DOUBLE AS weight
+                    CASE
+                        WHEN form_tier = best_tier THEN 4.0 / (1.0 + rn::DOUBLE)
+                        ELSE 1.0 / (1.0 + rn::DOUBLE)
+                    END::DOUBLE AS weight
                 FROM ranked
                 WHERE rn <= {int(max_drug_leaves_per_ingredient)}
                 ORDER BY ingredient_concept_id, rn
