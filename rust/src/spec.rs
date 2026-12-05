@@ -349,6 +349,18 @@ fn default_tco_stop_rate() -> f64 {
     0.50
 }
 
+/// Declarative drug-to-outcome causal effect multiplying the active-exposure hazard of
+/// `outcome_concept_id` (`0` = all-cause death; `> 0` = OMOP standard `condition_concept_id`)
+/// by `exp(log_hr)` whenever a patient is actively exposed to `ingredient_concept_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrugOutcomeEffectSpec {
+    pub ingredient_concept_id: i32,
+    pub outcome_concept_id: i32,
+    pub log_hr: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_annual_rate: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClinicalSpec {
     pub model: String,
@@ -375,6 +387,8 @@ pub struct ClinicalSpec {
     pub causal_scenario: CausalScenarioSpec,
     #[serde(default)]
     pub custom_tcos: Vec<CustomTcoSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<DrugOutcomeEffectSpec>,
     pub overrides: Vec<PathwayOverrideSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_cluster_strength: Option<f64>,
@@ -897,6 +911,53 @@ impl SimulationSpec {
                 }
             }
         }
+        if self.clinical.effects.len() > 64 {
+            return Err("clinical.effects supports at most 64 drug-outcome effects".to_string());
+        }
+        let mut seen_effects: HashSet<(i32, i32)> = HashSet::new();
+        for eff in &self.clinical.effects {
+            if eff.ingredient_concept_id <= 0 {
+                return Err(format!(
+                    "clinical.effects ingredient_concept_id must be positive, got {}",
+                    eff.ingredient_concept_id
+                ));
+            }
+            if eff.outcome_concept_id < 0 {
+                return Err(format!(
+                    "clinical.effects outcome_concept_id must be >= 0 (0 = death), got {}",
+                    eff.outcome_concept_id
+                ));
+            }
+            if !seen_effects.insert((eff.ingredient_concept_id, eff.outcome_concept_id)) {
+                return Err(format!(
+                    "duplicate clinical.effects pair (ingredient={}, outcome={})",
+                    eff.ingredient_concept_id, eff.outcome_concept_id
+                ));
+            }
+            if !eff.log_hr.is_finite() || !(-10.0..=10.0).contains(&eff.log_hr) {
+                return Err(format!(
+                    "clinical.effects log_hr must be finite and in [-10, 10], got {}",
+                    eff.log_hr
+                ));
+            }
+            if let Some(r) = eff.baseline_annual_rate {
+                if !r.is_finite() || !(0.0..=5.0).contains(&r) {
+                    return Err(format!(
+                        "clinical.effects baseline_annual_rate must be finite and in [0, 5], got {r}"
+                    ));
+                }
+            }
+            if !crate::biology::is_core_effect_outcome(eff.outcome_concept_id)
+                && eff.log_hr < -1e-12
+            {
+                return Err(format!(
+                    "clinical.effects protective log_hr ({}) is only supported for core \
+                     hazard-modeled outcomes (AMI, CHF, Stroke, CKD, GI Bleed, Pneumonia, \
+                     Dementia, Nausea, Death); non-core safety outcome {} requires log_hr >= 0",
+                    eff.log_hr, eff.outcome_concept_id
+                ));
+            }
+        }
         if !self.clinical.unmeasured_confounding.is_finite()
             || !(0.0..=15.0).contains(&self.clinical.unmeasured_confounding)
         {
@@ -1257,6 +1318,7 @@ mod tests {
                 nonlinear_hazards: NonlinearHazardSpec::default(),
                 causal_scenario: CausalScenarioSpec::default(),
                 custom_tcos: vec![],
+                effects: vec![],
                 overrides: vec![],
                 background_cluster_strength: None,
                 prescribing_shift: None,

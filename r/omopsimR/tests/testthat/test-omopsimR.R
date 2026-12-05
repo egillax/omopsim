@@ -355,3 +355,53 @@ test_that("omopsimConnectionDetails handles hyphenated, spaced, and reserved-key
     }
   }
 })
+
+test_that("declarative clinical.effects work through configPath, omopsimTrueHr, and omopsimMarginalEffect", {
+  td <- tempfile("omopsimR_eff_")
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+
+  # Build a canonical config via a tiny baseline run, then inject LEGEND-HTN drug effects
+  ds_base <- omopsimGenerate(
+    outDir = file.path(td, "base"),
+    n = 40L,
+    site = "ehr",
+    seed = 2019L,
+    format = "parquet",
+    threads = 1L
+  )
+  spec_json <- omopsimOracleTables(ds_base)$oracle_metadata$spec_json[1]
+  spec <- jsonlite::fromJSON(spec_json, simplifyVector = FALSE)
+  spec$population$n <- 80L
+  spec$clinical$effects <- list(
+    list(ingredient_concept_id = 974166L, outcome_concept_id = 312327L, log_hr = log(0.84)),
+    list(ingredient_concept_id = 974166L, outcome_concept_id = 316139L, log_hr = log(0.83))
+  )
+  cfg_path <- file.path(td, "legend_htn.json")
+  writeLines(jsonlite::toJSON(spec, auto_unbox = TRUE, null = "null", digits = NA), cfg_path)
+
+  ds <- omopsimGenerate(
+    outDir = file.path(td, "legend"),
+    configPath = cfg_path,
+    format = "parquet",
+    threads = 1L
+  )
+  expect_equal(omopsimTrueHr(ds, "ami", "hydrochlorothiazide", "lisinopril"), 0.84, tolerance = 1e-12)
+  expect_equal(omopsimTrueHr(ds, "chf", "hctz", "acei"), 0.83, tolerance = 1e-12)
+  expect_equal(omopsimTrueHr(ds, "ami", "lisinopril", "losartan"), 1.0, tolerance = 1e-12)
+
+  coh <- data.frame(
+    person_id = 1:40,
+    cohort_start_date = rep(as.Date("2018-01-01"), 40)
+  )
+  me <- omopsimMarginalEffect(
+    ds, coh,
+    outcome = "ami",
+    treat1 = "hydrochlorothiazide",
+    treat0 = "lisinopril",
+    horizonDays = 1095,
+    threads = 1L
+  )
+  expect_lt(me$marginal_rd, 0)
+  expect_gt(me$pseudo_true_marginal_cox_hr, 0.78)
+  expect_lt(me$pseudo_true_marginal_cox_hr, 0.90)
+})

@@ -10,7 +10,10 @@ use rayon::prelude::*;
 
 use crate::biology::{
     COND_AMI, COND_CHF, COND_CKD, COND_DEMENTIA, COND_GIBLEED, COND_NAUSEA, COND_SEPSIS,
-    COND_STROKE, DAYS_PER_YEAR, NEGATIVE_CONTROL_CONDITIONS,
+    COND_STROKE, DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_ATORVASTATIN, DRUG_CITALOPRAM,
+    DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_HCTZ, DRUG_LISINOPRIL,
+    DRUG_LOSARTAN, DRUG_METFORMIN, DRUG_SEMAGLUTIDE, DRUG_SERTRALINE, DRUG_SITAGLIPTIN,
+    DRUG_VENLAFAXINE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
@@ -180,6 +183,105 @@ impl OracleOutcome {
         }
         Self::parse(name)
     }
+    #[inline]
+    fn effect_outcome_cid(self) -> Option<i32> {
+        match self {
+            Self::Death => Some(0),
+            Self::GiBleed => Some(COND_GIBLEED),
+            Self::Stroke => Some(COND_STROKE),
+            Self::Ami => Some(COND_AMI),
+            Self::Chf => Some(COND_CHF),
+            Self::Ckd => Some(COND_CKD),
+            Self::Dementia => Some(COND_DEMENTIA),
+            Self::Nausea => Some(COND_NAUSEA),
+            Self::Sepsis | Self::NegativeControl(_) | Self::CustomTco(_) => None,
+        }
+    }
+}
+
+#[inline]
+fn effect_log_hr_for_ingredient(spec: &SimulationSpec, ing_cid: i32, outcome_cid: i32) -> f64 {
+    if ing_cid <= 0 || spec.clinical.effects.is_empty() {
+        return 0.0;
+    }
+    spec.clinical
+        .effects
+        .iter()
+        .find(|e| e.ingredient_concept_id == ing_cid && e.outcome_concept_id == outcome_cid)
+        .map_or(0.0, |e| e.log_hr)
+}
+
+#[inline]
+fn active_effect_log_hr(spec: &SimulationSpec, active_ings: &[i32], outcome_cid: i32) -> f64 {
+    if active_ings.is_empty() || spec.clinical.effects.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for eff in &spec.clinical.effects {
+        if eff.outcome_concept_id == outcome_cid
+            && eff.log_hr.abs() > 1e-12
+            && active_ings.contains(&eff.ingredient_concept_id)
+        {
+            sum += eff.log_hr;
+        }
+    }
+    sum
+}
+
+#[inline]
+fn active_effect_mult(spec: &SimulationSpec, active_ings: &[i32], outcome_cid: i32) -> f64 {
+    let lhr = active_effect_log_hr(spec, active_ings, outcome_cid);
+    if lhr.abs() > 1e-12 {
+        lhr.exp()
+    } else {
+        1.0
+    }
+}
+
+/// Apply counterfactual `do(Ingredient = target_ing)` by replacing any active ingredient from the
+/// same therapeutic class (4-class HTN, 4-class T2DM 2nd-line, or 4-class SSRI/SNRI) with
+/// `target_ing` (or removing all of that drug if `target_ing == 0`).
+fn apply_ingredient_intervention(base_ings: &[i32], target_ing: i32) -> Vec<i32> {
+    const HTN_CLASS: [i32; 4] = [
+        DRUG_LISINOPRIL.1,
+        DRUG_LOSARTAN.1,
+        DRUG_AMLODIPINE.1,
+        DRUG_HCTZ.1,
+    ];
+    const DM2_CLASS: [i32; 4] = [
+        DRUG_GLIPIZIDE.1,
+        DRUG_EMPAGLIFLOZIN.1,
+        DRUG_SITAGLIPTIN.1,
+        DRUG_SEMAGLUTIDE.1,
+    ];
+    const AD_CLASS: [i32; 4] = [
+        DRUG_SERTRALINE.1,
+        DRUG_FLUOXETINE.1,
+        DRUG_CITALOPRAM.1,
+        DRUG_VENLAFAXINE.1,
+    ];
+    if target_ing == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<i32> = base_ings
+        .iter()
+        .copied()
+        .filter(|&ing| {
+            if HTN_CLASS.contains(&target_ing) {
+                !HTN_CLASS.contains(&ing)
+            } else if DM2_CLASS.contains(&target_ing) {
+                !DM2_CLASS.contains(&ing)
+            } else if AD_CLASS.contains(&target_ing) {
+                !AD_CLASS.contains(&ing)
+            } else {
+                ing != target_ing
+            }
+        })
+        .collect();
+    if !out.contains(&target_ing) {
+        out.push(target_ing);
+    }
+    out
 }
 
 /// Supported counterfactual treatment interventions `do(A = a)`.
@@ -190,6 +292,7 @@ pub enum TreatmentIntervention {
     Anticoag(AnticoagArm),
     Ppi(PpiArm),
     CustomTco(bool),
+    Ingredient(i32),
 }
 
 impl TreatmentIntervention {
@@ -237,11 +340,47 @@ impl TreatmentIntervention {
             }
             "no_ppi" => Ok(Some(Self::Ppi(PpiArm::None))),
             "omeprazole" | "ppi" | "923645" => Ok(Some(Self::Ppi(PpiArm::Omeprazole))),
-            other => Err(format!(
-                "unknown treatment intervention '{other}'; expected 'observed', 'celecoxib', \
-                 'non_selective_nsaid', 'no_nsaid', 'doac', 'warfarin', 'no_anticoag', \
-                 'omeprazole', 'no_ppi', 'custom_target', 'custom_comparator', or 'none'"
-            )),
+            "no_drug" | "no_htn" | "no_dm2" => Ok(Some(Self::Ingredient(0))),
+            "hydrochlorothiazide" | "hctz" | "thz" | "974166" => {
+                Ok(Some(Self::Ingredient(DRUG_HCTZ.1)))
+            }
+            "lisinopril" | "acei" | "1308216" => Ok(Some(Self::Ingredient(DRUG_LISINOPRIL.1))),
+            "losartan" | "arb" | "1367500" => Ok(Some(Self::Ingredient(DRUG_LOSARTAN.1))),
+            "amlodipine" | "ccb" | "1332418" => Ok(Some(Self::Ingredient(DRUG_AMLODIPINE.1))),
+            "empagliflozin" | "sglt2i" | "45774751" => {
+                Ok(Some(Self::Ingredient(DRUG_EMPAGLIFLOZIN.1)))
+            }
+            "semaglutide" | "glp1ra" | "793143" => Ok(Some(Self::Ingredient(DRUG_SEMAGLUTIDE.1))),
+            "sitagliptin" | "dpp4i" | "1580747" => Ok(Some(Self::Ingredient(DRUG_SITAGLIPTIN.1))),
+            "glipizide" | "su" | "1560171" => Ok(Some(Self::Ingredient(DRUG_GLIPIZIDE.1))),
+            "metformin" | "1503297" => Ok(Some(Self::Ingredient(DRUG_METFORMIN.1))),
+            "atorvastatin" | "statin" | "1545958" => {
+                Ok(Some(Self::Ingredient(DRUG_ATORVASTATIN.1)))
+            }
+            "sertraline" | "739138" => Ok(Some(Self::Ingredient(DRUG_SERTRALINE.1))),
+            "fluoxetine" | "755695" => Ok(Some(Self::Ingredient(DRUG_FLUOXETINE.1))),
+            "citalopram" | "797617" => Ok(Some(Self::Ingredient(DRUG_CITALOPRAM.1))),
+            "venlafaxine" | "743670" => Ok(Some(Self::Ingredient(DRUG_VENLAFAXINE.1))),
+            other => {
+                if let Ok(cid) = other.parse::<i32>() {
+                    if cid > 0
+                        && spec
+                            .clinical
+                            .effects
+                            .iter()
+                            .any(|e| e.ingredient_concept_id == cid)
+                    {
+                        return Ok(Some(Self::Ingredient(cid)));
+                    }
+                }
+                Err(format!(
+                    "unknown treatment intervention '{other}'; expected 'observed', 'celecoxib', \
+                     'non_selective_nsaid', 'no_nsaid', 'doac', 'warfarin', 'no_anticoag', \
+                     'omeprazole', 'no_ppi', 'hydrochlorothiazide', 'lisinopril', 'losartan', \
+                     'amlodipine', 'empagliflozin', 'semaglutide', 'sitagliptin', 'glipizide', \
+                     'custom_target', 'custom_comparator', or 'none'"
+                ))
+            }
         }
     }
 
@@ -261,6 +400,7 @@ impl TreatmentIntervention {
                 Self::Ppi(_) => Ok(Self::Ppi(PpiArm::None)),
                 Self::Nsaid(_) => Ok(Self::Nsaid(NsaidArm::None)),
                 Self::CustomTco(_) => Ok(Self::CustomTco(false)),
+                Self::Ingredient(_) => Ok(Self::Ingredient(0)),
                 Self::Observed => Err("cannot pair 'none' with 'observed'".to_string()),
             };
         }
@@ -383,6 +523,7 @@ struct ForwardState<'a> {
     custom_tco_target_win: Option<(i32, i32)>,
     custom_tco_tx_start: i32,
     acuity_starts: &'a [i32],
+    active_effect_ings: &'a [i32],
     ou_chain: Option<&'a AdaptedOuChain>,
     death_mods: Vec<DeathModifier>,
 }
@@ -764,6 +905,7 @@ fn build_competing_segments(
                                 AcuityTarget::GiBleed,
                                 is_in_acuity_window(state.acuity_starts, s_i),
                             )
+                            * active_effect_mult(spec, state.active_effect_ings, COND_GIBLEED)
                     }
                 }
                 OracleOutcome::Stroke => {
@@ -819,6 +961,7 @@ fn build_competing_segments(
                                 AcuityTarget::Stroke,
                                 is_in_acuity_window(state.acuity_starts, s_i),
                             )
+                            * active_effect_mult(spec, state.active_effect_ings, COND_STROKE)
                     }
                 }
                 OracleOutcome::Ami => {
@@ -839,6 +982,7 @@ fn build_competing_segments(
                                 AcuityTarget::Ami,
                                 is_in_acuity_window(state.acuity_starts, s_i),
                             )
+                            * active_effect_mult(spec, state.active_effect_ings, COND_AMI)
                     }
                 }
                 OracleOutcome::Chf => {
@@ -853,7 +997,7 @@ fn build_competing_segments(
                         ) * acuity_hazard_multiplier(
                             AcuityTarget::Chf,
                             is_in_acuity_window(state.acuity_starts, s_i),
-                        )
+                        ) * active_effect_mult(spec, state.active_effect_ings, COND_CHF)
                     }
                 }
                 OracleOutcome::Ckd => {
@@ -866,6 +1010,7 @@ fn build_competing_segments(
                             state.t2dm_day.is_some_and(|td| s_i >= td),
                             spec,
                         ) * renal_lab_mult(s_i)
+                            * active_effect_mult(spec, state.active_effect_ings, COND_CKD)
                     }
                 }
                 OracleOutcome::Dementia => {
@@ -874,6 +1019,7 @@ fn build_competing_segments(
                     } else {
                         dementia_annual_rate(u, age.max(55.0), spec)
                             * clinical_shock_multiplier(spec, "aging_dementia", s_i)
+                            * active_effect_mult(spec, state.active_effect_ings, COND_DEMENTIA)
                     }
                 }
                 OracleOutcome::Nausea => {
@@ -882,6 +1028,7 @@ fn build_competing_segments(
                         .is_some_and(|(a, b)| s_i >= a && s_i < b)
                     {
                         nausea_rate
+                            * active_effect_mult(spec, state.active_effect_ings, COND_NAUSEA)
                     } else {
                         0.0
                     }
@@ -1492,6 +1639,21 @@ fn eval_one_impl(
         }
     }
 
+    let eff_active_ings: Vec<i32> = match intervention {
+        TreatmentIntervention::Ingredient(target_ing) => {
+            apply_ingredient_intervention(&cohort.active_effect_ings[idx], target_ing)
+        }
+        _ => cohort.active_effect_ings[idx].clone(),
+    };
+    let eff_death_lhr = active_effect_log_hr(spec, &eff_active_ings, 0);
+    if eff_death_lhr.abs() > 1e-12 {
+        base_death_mods.push(DeathModifier {
+            start_day: win_start,
+            end_day: eff_cal_end_excl,
+            log_hr: eff_death_lhr,
+        });
+    }
+
     // Resolve initial (baseline) treatment arms under `intervention`.
     // Under explicit counterfactual `do(A = a)`, uniformly anchor initiation at `t0` across both
     // arms (new-initiation intervention matching `conditional_hr()`); under `Observed`, preserve
@@ -1718,6 +1880,7 @@ fn eval_one_impl(
                             AcuityTarget::GiBleed,
                             is_in_acuity_window(&active_pre_acuity, eff_t0),
                         )
+                        * active_effect_mult(spec, &eff_active_ings, COND_GIBLEED)
                 }
             }
             OracleOutcome::Stroke => {
@@ -1778,6 +1941,7 @@ fn eval_one_impl(
                             AcuityTarget::Stroke,
                             is_in_acuity_window(&active_pre_acuity, eff_t0),
                         )
+                        * active_effect_mult(spec, &eff_active_ings, COND_STROKE)
                 }
             }
             OracleOutcome::Ami => {
@@ -1808,6 +1972,7 @@ fn eval_one_impl(
                             AcuityTarget::Ami,
                             is_in_acuity_window(&active_pre_acuity, eff_t0),
                         )
+                        * active_effect_mult(spec, &eff_active_ings, COND_AMI)
                 }
             }
             OracleOutcome::Chf => {
@@ -1819,6 +1984,7 @@ fn eval_one_impl(
                             AcuityTarget::Chf,
                             is_in_acuity_window(&active_pre_acuity, eff_t0),
                         )
+                        * active_effect_mult(spec, &eff_active_ings, COND_CHF)
                 }
             }
             OracleOutcome::Ckd => {
@@ -1850,7 +2016,9 @@ fn eval_one_impl(
                     } else {
                         1.0
                     };
-                    ckd_annual_rate(u, age_t0.max(18.0), has_t2dm, spec) * lab_mult
+                    ckd_annual_rate(u, age_t0.max(18.0), has_t2dm, spec)
+                        * lab_mult
+                        * active_effect_mult(spec, &eff_active_ings, COND_CKD)
                 }
             }
             OracleOutcome::Dementia => {
@@ -1859,11 +2027,12 @@ fn eval_one_impl(
                 } else {
                     dementia_annual_rate(u, age_t0.max(55.0), spec)
                         * clinical_shock_multiplier(spec, "aging_dementia", eff_t0)
+                        * active_effect_mult(spec, &eff_active_ings, COND_DEMENTIA)
                 }
             }
             OracleOutcome::Nausea => {
                 if active_ad {
-                    nausea_rate
+                    nausea_rate * active_effect_mult(spec, &eff_active_ings, COND_NAUSEA)
                 } else {
                     0.0
                 }
@@ -1994,6 +2163,7 @@ fn eval_one_impl(
         custom_tco_target_win: base_custom_win,
         custom_tco_tx_start: base_custom_tx_start,
         acuity_starts: &active_pre_acuity,
+        active_effect_ings: &eff_active_ings,
         ou_chain: None,
         death_mods: base_death_mods.clone(),
     };
@@ -2323,7 +2493,8 @@ fn eval_one_impl(
                 18.0,
                 &cuts,
                 |s, age| {
-                    let base = ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec);
+                    let base = ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec)
+                        * active_effect_mult(spec, &eff_active_ings, COND_CKD);
                     if let Some(ref ou) = traj_ou {
                         let a1c = ou.hba1c_at(
                             s, u, t2dm_day, met_start, dm2_start, true, spec.seed, local_pid_i64,
@@ -2491,6 +2662,7 @@ fn eval_one_impl(
                 |s, age| {
                     dementia_annual_rate(u, age, spec)
                         * clinical_shock_multiplier(spec, "aging_dementia", s)
+                        * active_effect_mult(spec, &eff_active_ings, COND_DEMENTIA)
                 },
             );
             if d.is_some() {
@@ -2878,7 +3050,8 @@ fn eval_one_impl(
                         * acuity_hazard_multiplier(
                             AcuityTarget::Ami,
                             is_in_acuity_window(&traj_acuity, s),
-                        );
+                        )
+                        * active_effect_mult(spec, &eff_active_ings, COND_AMI);
                     base * eval_cardio_lab_mult(
                         traj_ou.as_ref(),
                         nl,
@@ -2926,6 +3099,7 @@ fn eval_one_impl(
                             AcuityTarget::Chf,
                             is_in_acuity_window(&traj_acuity, s),
                         )
+                        * active_effect_mult(spec, &eff_active_ings, COND_CHF)
                 },
             ) {
                 changed = true;
@@ -3030,7 +3204,8 @@ fn eval_one_impl(
                         * acuity_hazard_multiplier(
                             AcuityTarget::Stroke,
                             is_in_acuity_window(&traj_acuity, s),
-                        );
+                        )
+                        * active_effect_mult(spec, &eff_active_ings, COND_STROKE);
                     base * eval_cardio_lab_mult(
                         traj_ou.as_ref(),
                         nl,
@@ -3135,7 +3310,8 @@ fn eval_one_impl(
                             * acuity_hazard_multiplier(
                                 AcuityTarget::GiBleed,
                                 is_in_acuity_window(&traj_acuity, s),
-                            ),
+                            )
+                            * active_effect_mult(spec, &eff_active_ings, COND_GIBLEED),
                     });
                 }
                 for bd in sample_piecewise_recurrent(
@@ -3505,6 +3681,7 @@ fn eval_one_impl(
                 custom_tco_target_win: custom_win,
                 custom_tco_tx_start: custom_tx_start,
                 acuity_starts: &traj_acuity,
+                active_effect_ings: &eff_active_ings,
                 ou_chain: traj_ou.as_ref(),
                 death_mods,
             };
@@ -3683,11 +3860,15 @@ pub fn true_structural_hr(
                 TreatmentIntervention::CustomTco(_),
                 TreatmentIntervention::CustomTco(_)
             )
+            | (
+                TreatmentIntervention::Ingredient(_),
+                TreatmentIntervention::Ingredient(_)
+            )
     );
     if !same_class {
         return Err(format!(
             "unsupported structural HR contrast '{treat_1}' vs '{treat_0}'; both arms must be \
-             explicit counterfactual treatments from the same drug class (NSAID, Anticoagulant, PPI, or CustomTco)"
+             explicit counterfactual treatments from the same drug class (NSAID, Anticoagulant, PPI, Ingredient, or CustomTco)"
         ));
     }
 
@@ -3796,6 +3977,18 @@ pub fn true_structural_hr(
                 -const_lhr
             }
         }
+        (
+            out,
+            TreatmentIntervention::Ingredient(ing1),
+            TreatmentIntervention::Ingredient(ing0),
+        ) => {
+            if let Some(ocid) = out.effect_outcome_cid() {
+                effect_log_hr_for_ingredient(spec, ing1, ocid)
+                    - effect_log_hr_for_ingredient(spec, ing0, ocid)
+            } else {
+                0.0
+            }
+        }
         // Same-class valid treatments that have exact structural null on target outcome
         (OracleOutcome::Stroke, TreatmentIntervention::Nsaid(_), TreatmentIntervention::Nsaid(_))
         | (OracleOutcome::Stroke, TreatmentIntervention::Ppi(_), TreatmentIntervention::Ppi(_))
@@ -3857,6 +4050,10 @@ pub fn evaluate_conditional_hr_batch(
             | (
                 TreatmentIntervention::CustomTco(_),
                 TreatmentIntervention::CustomTco(_)
+            )
+            | (
+                TreatmentIntervention::Ingredient(_),
+                TreatmentIntervention::Ingredient(_)
             )
     );
     if !same_class {
@@ -3964,6 +4161,18 @@ pub fn evaluate_conditional_hr_batch(
                 let v0 = if b0 { eff } else { 0.0 };
                 v1 - v0
             }
+            (
+                out,
+                TreatmentIntervention::Ingredient(ing1),
+                TreatmentIntervention::Ingredient(ing0),
+            ) => {
+                if let Some(ocid) = out.effect_outcome_cid() {
+                    effect_log_hr_for_ingredient(spec, ing1, ocid)
+                        - effect_log_hr_for_ingredient(spec, ing0, ocid)
+                } else {
+                    0.0
+                }
+            }
             _ => 0.0,
         };
         conditional_log_hr.push(lhr);
@@ -4008,11 +4217,15 @@ pub fn evaluate_marginal_effect(
                 TreatmentIntervention::CustomTco(_),
                 TreatmentIntervention::CustomTco(_)
             )
+            | (
+                TreatmentIntervention::Ingredient(_),
+                TreatmentIntervention::Ingredient(_)
+            )
     );
     if !same_class {
         return Err(format!(
             "unsupported marginal_effect contrast '{treat_1}' vs '{treat_0}'; both arms must be \
-             explicit counterfactual treatments from the same drug class (NSAID, Anticoagulant, PPI, or CustomTco)"
+             explicit counterfactual treatments from the same drug class (NSAID, Anticoagulant, PPI, Ingredient, or CustomTco)"
         ));
     }
 
@@ -4254,6 +4467,7 @@ mod tests {
                 nonlinear_hazards: NonlinearHazardSpec::default(),
                 causal_scenario: CausalScenarioSpec::default(),
                 custom_tcos: vec![],
+                effects: vec![],
                 overrides: vec![],
                 background_cluster_strength: None,
                 prescribing_shift: None,
@@ -4387,6 +4601,32 @@ mod tests {
         spec.clinical.custom_tcos[0].hte_age_slope = 0.3;
         assert!(
             true_structural_hr(&spec, "custom_tco:pos_ctrl_2x", "target", "comparator").is_err()
+        );
+
+        // Declarative drug_effects support exact structural HRs across arbitrary drug contrasts
+        spec.clinical.effects.push(crate::spec::DrugOutcomeEffectSpec {
+            ingredient_concept_id: DRUG_HCTZ.1,
+            outcome_concept_id: COND_AMI,
+            log_hr: 0.84_f64.ln(),
+            baseline_annual_rate: None,
+        });
+        spec.clinical.effects.push(crate::spec::DrugOutcomeEffectSpec {
+            ingredient_concept_id: DRUG_HCTZ.1,
+            outcome_concept_id: COND_CHF,
+            log_hr: 0.83_f64.ln(),
+            baseline_annual_rate: None,
+        });
+        assert!(
+            (true_structural_hr(&spec, "ami", "hydrochlorothiazide", "lisinopril").unwrap() - 0.84)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (true_structural_hr(&spec, "chf", "hctz", "acei").unwrap() - 0.83).abs() < 1e-12
+        );
+        assert!(
+            (true_structural_hr(&spec, "ami", "lisinopril", "losartan").unwrap() - 1.0).abs()
+                < 1e-12
         );
     }
 }

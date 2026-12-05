@@ -1166,6 +1166,7 @@ pub fn project_to_omop(
     let mut site_mc_rng = mk_site(FeatureTag::SiteMisclassification);
     let mut site_sccs_rng = mk_site(FeatureTag::SiteSccs);
     let mut site_custom_tco_rng = mk_site(FeatureTag::SiteCustomTco);
+    let mut site_drug_eff_rng = mk_site(FeatureTag::SiteDrugEffects);
     let mut active_chronic_observed: Vec<(i32, i32, i32, i32, i32, Cow<'static, str>)> = Vec::new();
     // Consolidate pre-existing lookback chronic intakes onto 1-2 early visits drawn unconditionally
     // from [0, 45) / +[14, 44) (zero death lookahead, no Day-0 visit spikes).
@@ -1182,6 +1183,8 @@ pub fn project_to_omop(
             &mut site_sccs_rng
         } else if c.pathway.starts_with("custom_tco") {
             &mut site_custom_tco_rng
+        } else if c.pathway.as_ref() == "drug_effect" {
+            &mut site_drug_eff_rng
         } else {
             &mut site_cond_rng
         };
@@ -1238,6 +1241,8 @@ pub fn project_to_omop(
             && !c.is_negative_control
         {
             vocab.background_severity((c.concept_id - BG_COND_BASE_ID) as usize)
+        } else if c.pathway.as_ref() == "drug_effect" {
+            vocab.severity_for_concept(c.concept_id)
         } else {
             c.severity
         };
@@ -1486,7 +1491,9 @@ pub fn project_to_omop(
                 } else {
                     (BG_COND_BASE_ID + 1190 + moff as i32, 0, Cow::Borrowed("MIMIC_CODE"))
                 }
-            } else if c.is_negative_control && vocab.is_external() {
+            } else if (c.is_negative_control || c.pathway.as_ref() == "drug_effect")
+                && vocab.is_external()
+            {
                 if let Some((nc_sid, nc_scode)) =
                     vocab.resolve_nc_source(c.concept_id, cond_day, icd_switch_day)
                 {

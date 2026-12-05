@@ -84,6 +84,7 @@ pub struct OwnedOracleCohort {
     pub anticoag_start_days: Vec<i32>,
     pub custom_tco_arm: Vec<i32>,
     pub custom_tco_start_days: Vec<i32>,
+    pub active_effect_ings: Vec<Vec<i32>>,
 }
 
 impl OwnedOracleCohort {
@@ -267,6 +268,7 @@ pub fn prepare_oracle_cohort_from_parquet(
         anticoag_start_days: vec![NO_DAY; n],
         custom_tco_arm: vec![0; n],
         custom_tco_start_days: vec![NO_DAY; n],
+        active_effect_ings: vec![Vec::new(); n],
     };
 
     if n == 0 {
@@ -700,6 +702,18 @@ pub fn prepare_oracle_cohort_from_parquet(
                         cohort.sccs_recent_exp_days[r].push(tx_start);
                     }
                     let active = tx_stop > t0;
+                    if active
+                        && !meta.spec.clinical.effects.is_empty()
+                        && meta
+                            .spec
+                            .clinical
+                            .effects
+                            .iter()
+                            .any(|e| e.ingredient_concept_id == ing)
+                        && !cohort.active_effect_ings[r].contains(&ing)
+                    {
+                        cohort.active_effect_ings[r].push(ing);
+                    }
                     if (pw.is_empty() || pw == "oa_nsaid_gibleed")
                         && (ing == DRUG_CELECOXIB.1
                             || ing == DRUG_DICLOFENAC.1

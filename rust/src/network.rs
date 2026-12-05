@@ -312,6 +312,7 @@ pub fn build_network_site_spec(
             nonlinear_hazards: NonlinearHazardSpec::default(),
             causal_scenario: CausalScenarioSpec::default(),
             custom_tcos: Vec::new(),
+            effects: Vec::new(),
             overrides: Vec::new(),
             background_cluster_strength: None,
             prescribing_shift,

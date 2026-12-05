@@ -35,6 +35,149 @@ from omopsim._spec import (
 
 _MAX_INT32: int = (1 << 31) - 1
 _PRIMARY_OUTCOME_CONCEPT_IDS: frozenset[int] = frozenset({192_671, 443_454, 312_327})
+MAX_DRUG_EFFECTS: int = 64
+
+# Core hazard-modeled Layer-1 endpoints (0 = all-cause mortality) that support exact
+# multiplicative hazard scaling for both protective (hr < 1) and harmful (hr > 1) effects.
+CORE_EFFECT_OUTCOME_IDS: frozenset[int] = frozenset(
+    {
+        0,  # death
+        312_327,  # Acute myocardial infarction
+        316_139,  # Heart failure
+        443_454,  # Cerebral infarction (stroke)
+        46_271_022,  # Chronic kidney disease
+        192_671,  # Gastrointestinal hemorrhage
+        255_848,  # Pneumonia
+        4_182_210,  # Dementia
+        31_967,  # Nausea
+    }
+)
+
+DRUG_INGREDIENT_ALIASES: dict[str, int] = {
+    # 4-class antihypertensives (LEGEND-HTN)
+    "lisinopril": 1_308_216,
+    "acei": 1_308_216,
+    "losartan": 1_367_500,
+    "arb": 1_367_500,
+    "amlodipine": 1_332_418,
+    "ccb": 1_332_418,
+    "hydrochlorothiazide": 974_166,
+    "hctz": 974_166,
+    "thz": 974_166,
+    # T2DM 1st- and 2nd-line agents (LEGEND-T2DM)
+    "metformin": 1_503_297,
+    "glipizide": 1_560_171,
+    "su": 1_560_171,
+    "empagliflozin": 45_774_751,
+    "sglt2i": 45_774_751,
+    "sitagliptin": 1_580_747,
+    "dpp4i": 1_580_747,
+    "semaglutide": 793_143,
+    "glp1ra": 793_143,
+    # Cardiovascular / Anticoagulation / NSAIDs / PPI
+    "atorvastatin": 1_545_958,
+    "statin": 1_545_958,
+    "metoprolol": 1_307_046,
+    "furosemide": 956_874,
+    "aspirin": 1_112_807,
+    "warfarin": 1_310_149,
+    "apixaban": 43_013_024,
+    "rivaroxaban": 40_241_331,
+    "celecoxib": 1_118_084,
+    "diclofenac": 1_124_300,
+    "naproxen": 1_115_008,
+    "ibuprofen": 1_177_480,
+    "omeprazole": 923_645,
+    "ppi": 923_645,
+    # Mental health / Respiratory / Aging
+    "sertraline": 739_138,
+    "fluoxetine": 755_695,
+    "citalopram": 797_617,
+    "venlafaxine": 743_670,
+    "albuterol": 1_154_343,
+    "tiotropium": 1_106_776,
+    "prednisone": 1_551_099,
+    "amoxicillin": 1_713_332,
+    "azithromycin": 1_734_104,
+    "donepezil": 715_997,
+    "memantine": 701_322,
+}
+
+OUTCOME_CONCEPT_ALIASES: dict[str, int] = {
+    # Core hazard-modeled endpoints
+    "death": 0,
+    "all_cause_death": 0,
+    "mortality": 0,
+    "ami": 312_327,
+    "mi": 312_327,
+    "acute_myocardial_infarction": 312_327,
+    "chf": 316_139,
+    "hf": 316_139,
+    "heart_failure": 316_139,
+    "stroke": 443_454,
+    "ischemic_stroke": 443_454,
+    "ckd": 46_271_022,
+    "chronic_kidney_disease": 46_271_022,
+    "gibleed": 192_671,
+    "gi_bleed": 192_671,
+    "gastrointestinal_hemorrhage": 192_671,
+    "pneumonia": 255_848,
+    "dementia": 4_182_210,
+    "nausea": 31_967,
+    # Verified Athena SNOMED safety endpoints (e.g., LEGEND-HTN safety outcomes)
+    "hypokalemia": 437_833,
+    "hyponatremia": 435_515,
+    "hyperkalemia": 434_610,
+    "cough": 254_761,
+    "angioedema": 432_791,
+    "aki": 197_320,
+    "acute_kidney_injury": 197_320,
+    "gout": 440_674,
+    "hypotension": 317_002,
+    "syncope": 4_206_148,
+}
+
+
+def resolve_drug_ingredient(drug: str | int) -> int:
+    """Resolve a human-readable drug/class name or OMOP RxNorm ingredient ID."""
+    if isinstance(drug, int) and not isinstance(drug, bool):
+        if 1 <= drug <= _MAX_INT32:
+            return drug
+        raise SpecificationError(
+            f"drug ingredient_concept_id must be in 1..={_MAX_INT32}, got {drug!r}"
+        )
+    if isinstance(drug, str):
+        key = drug.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in DRUG_INGREDIENT_ALIASES:
+            return DRUG_INGREDIENT_ALIASES[key]
+        if key.isdigit():
+            val = int(key)
+            if 1 <= val <= _MAX_INT32:
+                return val
+    raise SpecificationError(
+        f"Unknown drug {drug!r}; pass a positive RxNorm ingredient_concept_id or one of: "
+        f"{', '.join(sorted(DRUG_INGREDIENT_ALIASES))}"
+    )
+
+
+def resolve_outcome_concept(outcome: str | int) -> int:
+    """Resolve a human-readable outcome name or OMOP condition concept ID (0 = death)."""
+    if isinstance(outcome, int) and not isinstance(outcome, bool):
+        if 0 <= outcome <= _MAX_INT32:
+            return outcome
+        raise SpecificationError(f"outcome_concept_id must be in 0..={_MAX_INT32}, got {outcome!r}")
+    if isinstance(outcome, str):
+        key = outcome.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in OUTCOME_CONCEPT_ALIASES:
+            return OUTCOME_CONCEPT_ALIASES[key]
+        if key.isdigit():
+            val = int(key)
+            if 0 <= val <= _MAX_INT32:
+                return val
+    raise SpecificationError(
+        f"Unknown outcome {outcome!r}; pass an OMOP condition_concept_id (0 = death) or one of: "
+        f"{', '.join(sorted(OUTCOME_CONCEPT_ALIASES))}"
+    )
 
 
 KNOWN_PATHWAYS: frozenset[str] = frozenset(
@@ -1007,6 +1150,145 @@ class CustomTcoPathway:
 
 
 @dataclass(frozen=True, slots=True)
+class DrugOutcomeEffect:
+    """Declarative drug-to-outcome causal effect multiplying active hazard by ``exp(log_hr)``.
+
+    Applies to any modeled drug ingredient (e.g., ``"hydrochlorothiazide"``, ``"lisinopril"``,
+    ``"empagliflozin"``) acting on either a core hazard-modeled endpoint (``"ami"``, ``"chf"``,
+    ``"stroke"``, ``"ckd"``, ``"gibleed"``, ``"pneumonia"``, ``"dementia"``, ``"nausea"``,
+    ``"death"``) or any non-core safety condition (e.g., ``"hypokalemia"``, ``"cough"``,
+    ``"angioedema"`` with ``hr >= 1.0`` via exact Poisson superposition).
+    """
+
+    ingredient_concept_id: int
+    outcome_concept_id: int
+    log_hr: float
+    baseline_annual_rate: float | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.ingredient_concept_id, bool)
+            or not isinstance(self.ingredient_concept_id, int)
+            or not 1 <= self.ingredient_concept_id <= _MAX_INT32
+        ):
+            raise SpecificationError(
+                f"DrugOutcomeEffect.ingredient_concept_id must be in 1..={_MAX_INT32}, "
+                f"got {self.ingredient_concept_id!r}"
+            )
+        if (
+            isinstance(self.outcome_concept_id, bool)
+            or not isinstance(self.outcome_concept_id, int)
+            or not 0 <= self.outcome_concept_id <= _MAX_INT32
+        ):
+            raise SpecificationError(
+                f"DrugOutcomeEffect.outcome_concept_id must be in 0..={_MAX_INT32}, "
+                f"got {self.outcome_concept_id!r}"
+            )
+        if (
+            isinstance(self.log_hr, bool)
+            or not isinstance(self.log_hr, (int, float))
+            or not math.isfinite(self.log_hr)
+            or not -10.0 <= float(self.log_hr) <= 10.0
+        ):
+            raise SpecificationError(
+                f"DrugOutcomeEffect.log_hr must be finite and in [-10, 10], got {self.log_hr!r}"
+            )
+        if self.baseline_annual_rate is not None:
+            r = self.baseline_annual_rate
+            if (
+                isinstance(r, bool)
+                or not isinstance(r, (int, float))
+                or not math.isfinite(r)
+                or not 0.0 <= float(r) <= 5.0
+            ):
+                raise SpecificationError(
+                    f"DrugOutcomeEffect.baseline_annual_rate must be finite and in [0, 5], "
+                    f"got {r!r}"
+                )
+        if self.outcome_concept_id not in CORE_EFFECT_OUTCOME_IDS and float(self.log_hr) < -1e-12:
+            raise SpecificationError(
+                f"Protective log_hr ({self.log_hr}) is only supported for core hazard-modeled "
+                f"outcomes (ami, chf, stroke, ckd, gibleed, pneumonia, dementia, nausea, death); "
+                f"non-core safety outcome {self.outcome_concept_id} requires hr >= 1.0"
+            )
+
+    @classmethod
+    def from_hr(
+        cls,
+        drug: str | int,
+        outcome: str | int,
+        *,
+        hr: float | None = None,
+        log_hr: float | None = None,
+        baseline_annual_rate: float | None = None,
+    ) -> DrugOutcomeEffect:
+        """Build a ``DrugOutcomeEffect`` from friendly drug/outcome names or concept IDs."""
+        if (hr is None) == (log_hr is None):
+            raise SpecificationError("Provide exactly one of `hr` or `log_hr`")
+        if hr is not None:
+            hr_f = _require_float(hr, "DrugOutcomeEffect.hr")
+            if not math.isfinite(hr_f) or hr_f <= 0.0:
+                raise SpecificationError(f"DrugOutcomeEffect.hr must be finite and > 0, got {hr!r}")
+            resolved_lhr = math.log(hr_f)
+        else:
+            assert log_hr is not None
+            resolved_lhr = _require_float(log_hr, "DrugOutcomeEffect.log_hr")
+        return cls(
+            ingredient_concept_id=resolve_drug_ingredient(drug),
+            outcome_concept_id=resolve_outcome_concept(outcome),
+            log_hr=resolved_lhr,
+            baseline_annual_rate=(
+                None
+                if baseline_annual_rate is None
+                else _require_float(baseline_annual_rate, "DrugOutcomeEffect.baseline_annual_rate")
+            ),
+        )
+
+    @classmethod
+    def from_spec_dict(cls, data: dict[str, Any]) -> DrugOutcomeEffect:
+        """Reconstruct from either canonical JSON or human-friendly TOML/JSON dict."""
+        mapping = _require_mapping(data, "DrugOutcomeEffect config")
+        raw_drug = (
+            mapping["ingredient_concept_id"]
+            if "ingredient_concept_id" in mapping
+            else _require_key(mapping, "drug", "DrugOutcomeEffect config")
+        )
+        raw_outcome = (
+            mapping["outcome_concept_id"]
+            if "outcome_concept_id" in mapping
+            else _require_key(mapping, "outcome", "DrugOutcomeEffect config")
+        )
+        raw_rate = mapping.get("baseline_annual_rate")
+        if "log_hr" in mapping and "hr" in mapping:
+            raise SpecificationError("DrugOutcomeEffect config cannot set both 'hr' and 'log_hr'")
+        if "hr" in mapping:
+            return cls.from_hr(
+                raw_drug,
+                raw_outcome,
+                hr=mapping["hr"],
+                baseline_annual_rate=raw_rate,
+            )
+        raw_lhr = _require_key(mapping, "log_hr", "DrugOutcomeEffect config")
+        return cls.from_hr(
+            raw_drug,
+            raw_outcome,
+            log_hr=raw_lhr,
+            baseline_annual_rate=raw_rate,
+        )
+
+    def to_spec_dict(self) -> dict[str, Any]:
+        """Convert to canonical Rust ``DrugOutcomeEffectSpec`` dictionary."""
+        out: dict[str, Any] = {
+            "ingredient_concept_id": self.ingredient_concept_id,
+            "outcome_concept_id": self.outcome_concept_id,
+            "log_hr": float(self.log_hr),
+        }
+        if self.baseline_annual_rate is not None:
+            out["baseline_annual_rate"] = float(self.baseline_annual_rate)
+        return out
+
+
+@dataclass(frozen=True, slots=True)
 class ClinicalModel:
     """Unified general-population Layer-1 clinical biology model.
 
@@ -1041,6 +1323,7 @@ class ClinicalModel:
     nonlinear_hazards: NonlinearHazardConfig = NonlinearHazardConfig()
     causal_scenario: CausalScenarioConfig = CausalScenarioConfig()
     custom_tcos: tuple[CustomTcoPathway, ...] = ()
+    effects: tuple[DrugOutcomeEffect, ...] = ()
     overrides: tuple[PathwayOverride, ...] = ()
     background_cluster_strength: float | None = None
     prescribing_shift: tuple[float, float, float, float] | None = None
@@ -1140,6 +1423,21 @@ class ClinicalModel:
             if tco.name in seen_tco:
                 raise SpecificationError(f"Duplicate CustomTcoPathway name {tco.name!r}")
             seen_tco.add(tco.name)
+        if len(self.effects) > MAX_DRUG_EFFECTS:
+            raise SpecificationError(
+                f"effects length ({len(self.effects)}) exceeds maximum {MAX_DRUG_EFFECTS}"
+            )
+        seen_eff: set[tuple[int, int]] = set()
+        for eff in self.effects:
+            if not isinstance(eff, DrugOutcomeEffect):
+                raise SpecificationError(
+                    f"ClinicalModel.effects elements must be DrugOutcomeEffect, "
+                    f"got {type(eff).__name__}"
+                )
+            pair = (eff.ingredient_concept_id, eff.outcome_concept_id)
+            if pair in seen_eff:
+                raise SpecificationError(f"Duplicate DrugOutcomeEffect for pair {pair}")
+            seen_eff.add(pair)
         if self.background_cluster_strength is not None:
             bcs = self.background_cluster_strength
             if (
@@ -1184,6 +1482,7 @@ class ClinicalModel:
         nonlinear_hazards: NonlinearHazardConfig = NonlinearHazardConfig(),
         causal_scenario: CausalScenarioConfig = CausalScenarioConfig(),
         custom_tcos: tuple[CustomTcoPathway, ...] = (),
+        effects: tuple[DrugOutcomeEffect, ...] = (),
         background_cluster_strength: float | None = None,
         prescribing_shift: tuple[float, float, float, float] | None = None,
     ) -> ClinicalModel:
@@ -1203,6 +1502,7 @@ class ClinicalModel:
             nonlinear_hazards=nonlinear_hazards,
             causal_scenario=causal_scenario,
             custom_tcos=custom_tcos,
+            effects=effects,
             background_cluster_strength=background_cluster_strength,
             prescribing_shift=prescribing_shift,
         )
@@ -1245,6 +1545,10 @@ class ClinicalModel:
                 "clinical.custom_tcos must be a list of CustomTcoPathway dicts"
             )
         custom_tcos = tuple(CustomTcoPathway.from_spec_dict(t) for t in raw_tcos)
+        raw_effects = mapping.get("effects", ())
+        if not isinstance(raw_effects, (list, tuple)):
+            raise SpecificationError("clinical.effects must be a list of DrugOutcomeEffect dicts")
+        effects = tuple(DrugOutcomeEffect.from_spec_dict(e) for e in raw_effects)
         raw_bcs = mapping.get("background_cluster_strength")
         bcs_val = (
             None
@@ -1292,6 +1596,7 @@ class ClinicalModel:
             nonlinear_hazards=NonlinearHazardConfig.from_spec_dict(raw_nl),
             causal_scenario=CausalScenarioConfig.from_spec_dict(raw_cs),
             custom_tcos=custom_tcos,
+            effects=effects,
             overrides=overrides,
             background_cluster_strength=bcs_val,
             prescribing_shift=ps_val,
@@ -1336,6 +1641,41 @@ class ClinicalModel:
         kept = tuple(t for t in self.custom_tcos if t.name != pathway.name)
         return replace(self, custom_tcos=(*kept, pathway))
 
+    def with_effect(
+        self,
+        drug: str | int,
+        outcome: str | int,
+        *,
+        hr: float | None = None,
+        log_hr: float | None = None,
+        baseline_annual_rate: float | None = None,
+    ) -> ClinicalModel:
+        """Return a new ``ClinicalModel`` adding or replacing a declarative drug-outcome effect.
+
+        Example::
+
+            clinical = (
+                ClinicalModel.general_population(unmeasured_confounding=0.0)
+                .with_effect("hydrochlorothiazide", "ami", hr=0.84)
+                .with_effect("hydrochlorothiazide", "chf", hr=0.83)
+                .with_effect("hydrochlorothiazide", "stroke", hr=0.83)
+            )
+        """
+        eff = DrugOutcomeEffect.from_hr(
+            drug,
+            outcome,
+            hr=hr,
+            log_hr=log_hr,
+            baseline_annual_rate=baseline_annual_rate,
+        )
+        kept = tuple(
+            e
+            for e in self.effects
+            if (e.ingredient_concept_id, e.outcome_concept_id)
+            != (eff.ingredient_concept_id, eff.outcome_concept_id)
+        )
+        return replace(self, effects=(*kept, eff))
+
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to the canonical Rust ``ClinicalSpec`` dictionary."""
         out: dict[str, Any] = {
@@ -1359,6 +1699,8 @@ class ClinicalModel:
             "custom_tcos": [t.to_spec_dict() for t in self.custom_tcos],
             "overrides": [ov.to_spec_dict() for ov in self.overrides],
         }
+        if self.effects:
+            out["effects"] = [eff.to_spec_dict() for eff in self.effects]
         if self.background_cluster_strength is not None:
             out["background_cluster_strength"] = float(self.background_cluster_strength)
         if self.prescribing_shift is not None:
