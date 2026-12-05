@@ -636,7 +636,7 @@ pub fn prepare_oracle_cohort_from_parquet(
                         let pw_matches = if let Some(ref want_pw) = custom_tco_pw {
                             pw == want_pw.as_str() || pw == "custom_tco"
                         } else {
-                            pw.is_empty() || pw == "negative_control"
+                            pw.is_empty() || pw == "negative_control" || pw == "drug_effect"
                         };
                         if pw_matches {
                             cohort.state_flags[r] |= FLAG_HAS_PRIOR_TARGET_NC;

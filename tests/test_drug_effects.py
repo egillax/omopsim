@@ -355,6 +355,24 @@ def test_legend_htn_oracle_calibration_counterfactuals_and_confounding(tmp_path:
         assert cough_me.marginal_rd < 0.0
         assert 0.58 < cough_me.pseudo_true_marginal_cox_hr < 0.76
 
+        # Pre-index latent Stage-4j "drug_effect" events must mask Oracle risk to 0.0
+        prior_hypok = [
+            (p, dt)
+            for p, dt in zip(hctz_pids + acei_pids, hctz_dates + acei_dates, strict=True)
+            if (od := hypok_map.get(p)) is not None and od <= dt
+        ]
+        assert len(prior_hypok) >= 10
+        prior_coh = pa.table(
+            {
+                "person_id": pa.array([p for p, _ in prior_hypok], type=pa.int64()),
+                "cohort_start_date": pa.array([dt for _, dt in prior_hypok], type=pa.date32()),
+            }
+        )
+        prior_risks = oracle.predict_risk(prior_coh, "hypokalemia", horizon_days=1095.0)[
+            "true_risk"
+        ].to_numpy()
+        assert float(np.max(prior_risks)) == pytest.approx(0.0, abs=1e-12)
+
 
 def test_drug_effects_isolation_ckd_death_and_tier1_athena_safety_dqd(tmp_path: Path) -> None:
     """Non-core safety effects isolate Layer-1 biology, route by acuity, and stay Oracle-exact."""
