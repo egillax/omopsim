@@ -12,6 +12,7 @@ on:
       - "**.md"
       - "design/**"
       - "website/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
