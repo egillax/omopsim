@@ -482,6 +482,10 @@ pub fn htn_class_probs_v3(
     } else {
         0.0
     };
+    // Scale unobservable continuous latent u[0]/u[1] prescribing effects cleanly with
+    // unmeasured_confounding (1.0 at the default 0.5, 0.0 when unmeasured_confounding == 0.0)
+    // so `unmeasured_confounding = 0.0` has zero unobservable latent channeling.
+    let u_lat_scale = (gamma_u / 0.5).clamp(0.0, 2.0);
     let l_acei = 0.25
         + shift
         + 0.85 * dm
@@ -489,7 +493,7 @@ pub fn htn_class_probs_v3(
         + 0.65 * cad
         - 0.30 * fem
         - 0.45 * blk
-        + 0.10 * u[0]
+        + 0.10 * u_lat_scale * u[0]
         + 0.30 * gamma_u * u_unobs_4[1]
         + 0.35 * provider_iv_dm;
     let l_arb = -0.10
@@ -499,14 +503,14 @@ pub fn htn_class_probs_v3(
         + 0.60 * dm
         + 0.55 * ckd
         + 0.35 * post2019
-        + 0.10 * u[0]
+        + 0.10 * u_lat_scale * u[0]
         + 0.25 * gamma_u * u_unobs_4[3]
         - 0.20 * provider_iv_dm;
     let l_ccb = 0.05
         + 0.55 * age_std
         + 1.05 * blk
         - 0.35 * dm
-        + 0.10 * u[1]
+        + 0.10 * u_lat_scale * u[1]
         - 0.15 * gamma_u * u_unobs_4[1]
         + 0.20 * provider_iv_dm;
     let l_hctz = -0.15
@@ -517,7 +521,7 @@ pub fn htn_class_probs_v3(
         - 0.65 * dm
         - 0.85 * ckd
         - 0.55 * cad
-        - 0.15 * u[0]
+        - 0.15 * u_lat_scale * u[0]
         - 0.25 * gamma_u * u_unobs_4[0]
         - 0.20 * gamma_u * u_unobs_4[3];
     softmax4([l_acei, l_arb, l_ccb, l_hctz])
@@ -578,10 +582,11 @@ pub fn dm2_class_probs_v3(
         - 0.35 * deprivation
         + 0.55 * gamma_u * u_unobs_4[1]
         + 0.45 * provider_iv_dm;
+    let u_lat_scale = (gamma_u / 0.5).clamp(0.0, 2.0);
     let l_glp1 = -0.45
         + 0.80 * shift
         - 0.45 * age_std
-        + 0.70 * u[0]
+        + 0.70 * u_lat_scale * u[0]
         + 0.30 * fem
         + 1.05 * post2020
         - 0.50 * deprivation
@@ -1125,6 +1130,19 @@ pub fn negative_control_annual_rate_v3(
             + u_coef * u[u_slot]
             + gamma_u * unobs_lin)
             .exp()
+}
+
+/// Baseline annual hazard for a declarative non-core safety outcome (`Stage 4j`),
+/// shared single-source-of-truth between Layer-1 `biology.rs` and `oracle.rs`.
+#[inline]
+pub fn safety_effect_baseline_annual_rate(
+    base_rate: f64,
+    age_years: f64,
+    care_seeking: f64,
+    u_frailty: f64,
+) -> f64 {
+    let age_std = (age_years - 50.0) / 18.0;
+    base_rate * (0.20 * age_std + 0.15 * care_seeking + 0.15 * u_frailty).exp()
 }
 
 // ---------------------------------------------------------------------------

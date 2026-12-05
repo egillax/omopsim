@@ -145,6 +145,100 @@ omopsimLoadParquetToDuckdb <- function(
   normalizePath(dbPath, mustWork = TRUE)
 }
 
+.DRUG_ALIAS_MAP <- c(
+  lisinopril = 1308216L, acei = 1308216L,
+  losartan = 1367500L, arb = 1367500L,
+  amlodipine = 1332418L, ccb = 1332418L,
+  hydrochlorothiazide = 974166L, hctz = 974166L, thz = 974166L,
+  metformin = 1503297L, glipizide = 1560171L, su = 1560171L,
+  empagliflozin = 45774751L, sglt2i = 45774751L,
+  sitagliptin = 1580747L, dpp4i = 1580747L,
+  semaglutide = 793143L, glp1ra = 793143L,
+  atorvastatin = 1545958L, statin = 1545958L,
+  metoprolol = 1307046L, furosemide = 956874L, aspirin = 1112807L,
+  warfarin = 1310149L, apixaban = 43013024L, rivaroxaban = 40241331L,
+  celecoxib = 1118084L, diclofenac = 1124300L, naproxen = 1115008L,
+  ibuprofen = 1177480L, omeprazole = 923645L, ppi = 923645L,
+  sertraline = 739138L, fluoxetine = 755695L, citalopram = 797617L,
+  venlafaxine = 743670L, albuterol = 1154343L, tiotropium = 1106776L,
+  prednisone = 1551099L, amoxicillin = 1713332L, azithromycin = 1734104L,
+  donepezil = 715997L, memantine = 701322L
+)
+
+.OUTCOME_ALIAS_MAP <- c(
+  death = 0L, all_cause_death = 0L, mortality = 0L,
+  ami = 312327L, mi = 312327L, acute_myocardial_infarction = 312327L,
+  chf = 316139L, hf = 316139L, heart_failure = 316139L,
+  stroke = 443454L, ischemic_stroke = 443454L,
+  ckd = 46271022L, chronic_kidney_disease = 46271022L,
+  gibleed = 192671L, gi_bleed = 192671L, gi_hemorrhage = 192671L,
+  pneumonia = 255848L, dementia = 4182210L, nausea = 31967L,
+  hypokalemia = 437833L, hyponatremia = 435515L, hyperkalemia = 434610L,
+  cough = 254761L, angioedema = 432791L, aki = 197320L,
+  acute_kidney_injury = 197320L, gout = 440674L, hypotension = 317002L,
+  syncope = 4206148L
+)
+
+.resolve_alias_cid <- function(val, alias_map, field_name, allow_zero = FALSE) {
+  if (is.numeric(val) && length(val) == 1L && is.finite(val) && val == floor(val)) {
+    iv <- as.integer(val)
+    if (iv > 0L || (allow_zero && iv == 0L)) return(iv)
+  }
+  if (is.character(val) && length(val) == 1L && !is.na(val) && nzchar(trimws(val))) {
+    k <- tolower(trimws(val))
+    if (k %in% names(alias_map)) return(unname(alias_map[[k]]))
+    if (grepl("^[0-9]+$", k)) {
+      iv <- as.integer(k)
+      if (!is.na(iv) && (iv > 0L || (allow_zero && iv == 0L))) return(iv)
+    }
+  }
+  stop(sprintf("Unknown or invalid `%s` in `effects`: %s", field_name, as.character(val)), call. = FALSE)
+}
+
+.normalize_effects_json <- function(effects) {
+  if (is.null(effects)) return(NULL)
+  items <- if (is.data.frame(effects)) {
+    if (nrow(effects) == 0L) return(NULL)
+    lapply(seq_len(nrow(effects)), function(i) as.list(effects[i, , drop = FALSE]))
+  } else if (is.list(effects)) {
+    if (length(effects) == 0L) return(NULL)
+    effects
+  } else {
+    stop("`effects` must be NULL, a data.frame, or a list of named effect lists.", call. = FALSE)
+  }
+  out <- vector("list", length(items))
+  for (i in seq_along(items)) {
+    e <- items[[i]]
+    if (!is.list(e)) stop("Each entry in `effects` must be a named list.", call. = FALSE)
+    raw_drug <- if (!is.null(e$ingredient_concept_id)) e$ingredient_concept_id else e$drug
+    raw_out <- if (!is.null(e$outcome_concept_id)) e$outcome_concept_id else e$outcome
+    ing_cid <- .resolve_alias_cid(raw_drug, .DRUG_ALIAS_MAP, "drug", allow_zero = FALSE)
+    out_cid <- .resolve_alias_cid(raw_out, .OUTCOME_ALIAS_MAP, "outcome", allow_zero = TRUE)
+    has_hr <- !is.null(e$hr) && !is.na(e$hr)
+    has_lhr <- !is.null(e$log_hr) && !is.na(e$log_hr)
+    if (has_hr == has_lhr) {
+      stop("Each `effects` entry must provide exactly one of `hr` or `log_hr`.", call. = FALSE)
+    }
+    lhr <- if (has_hr) {
+      hr_v <- as.numeric(e$hr)
+      if (!is.finite(hr_v) || hr_v <= 0) stop("`hr` in `effects` must be finite and > 0.", call. = FALSE)
+      log(hr_v)
+    } else {
+      as.numeric(e$log_hr)
+    }
+    entry <- list(
+      ingredient_concept_id = ing_cid,
+      outcome_concept_id = out_cid,
+      log_hr = lhr
+    )
+    if (!is.null(e$baseline_annual_rate) && !is.na(e$baseline_annual_rate)) {
+      entry$baseline_annual_rate <- as.numeric(e$baseline_annual_rate)
+    }
+    out[[i]] <- entry
+  }
+  jsonlite::toJSON(out, auto_unbox = TRUE, digits = NA)
+}
+
 #' Generate a synthetic OMOP CDM v5.4/v5.5 database in-process
 #'
 #' Calls the embedded native Rust engine directly via `extendr` and optionally
@@ -173,6 +267,9 @@ omopsimLoadParquetToDuckdb <- function(
 #' @param configPath Optional path to a canonical `study.json` config file.
 #' @param format Output format: `"duckdb"` (default) or `"parquet"`.
 #' @param dbPath Optional destination path for the `.duckdb` file.
+#' @param effects Optional declarative drug-to-outcome causal effects (`data.frame` or list of
+#'   lists with `drug`/`ingredient_concept_id`, `outcome`/`outcome_concept_id`, `hr`/`log_hr`,
+#'   and optional `baseline_annual_rate`). Cannot be combined with `configPath`.
 #' @return An S3 `omopsim_dataset` object.
 #' @examples
 #' out <- tempfile("omopsim_gen_")
@@ -197,7 +294,8 @@ omopsimGenerate <- function(
     threads = NULL,
     configPath = NULL,
     format = c("duckdb", "parquet"),
-    dbPath = NULL) {
+    dbPath = NULL,
+    effects = NULL) {
   site <- match.arg(site)
   cdmVersion <- match.arg(cdmVersion)
   format <- match.arg(format)
@@ -205,6 +303,7 @@ omopsimGenerate <- function(
   oracle <- .validate_scalar_flag(oracle, "oracle")
   if (!is.null(dbPath)) dbPath <- .validate_path_scalar(dbPath, "dbPath")
   threads_int <- if (!is.null(threads)) .as_pos_int(threads, "threads") else NULL
+  effects_json <- .normalize_effects_json(effects)
 
   if (!is.null(configPath)) {
     config_norm <- normalizePath(.validate_path_scalar(configPath, "configPath"), mustWork = TRUE)
@@ -213,6 +312,9 @@ omopsimGenerate <- function(
     }
     if (allowInt64Keys) {
       stop("Cannot combine `configPath` with `allowInt64Keys = TRUE`; set `allow_int64_keys` inside the JSON spec.", call. = FALSE)
+    }
+    if (!is.null(effects_json)) {
+      stop("Cannot combine `configPath` with `effects`; configure `clinical.effects` inside the JSON spec.", call. = FALSE)
     }
   } else {
     n_int <- .as_pos_int(n, "n")
@@ -246,7 +348,8 @@ omopsimGenerate <- function(
       out_dir = pqDir, n = n_int, site = site, cdm_version = cdmVersion,
       seed_str = seed_str, cal_start = cal_start, cal_end = cal_end, age_dist = age_dist,
       person_id_offset_str = offset_str, bg_cloud = bg_int, athena_dir = athena_norm,
-      write_oracle = oracle, allow_int64_keys = allowInt64Keys, threads = threads_int
+      write_oracle = oracle, allow_int64_keys = allowInt64Keys, threads = threads_int,
+      effects_json = effects_json
     )
   }
 

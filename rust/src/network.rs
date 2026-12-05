@@ -13,9 +13,9 @@ use crate::core_vocab::{athena_dir_content_sha256, core_vocab_content_sha256};
 use crate::pipeline;
 use crate::presets::site_preset;
 use crate::spec::{
-    CausalScenarioSpec, ClinicalSpec, DrugUtilizationSpec, MisclassificationSpec,
-    NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec, VocabSpec,
-    DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
+    CausalScenarioSpec, ClinicalSpec, DrugOutcomeEffectSpec, DrugUtilizationSpec,
+    MisclassificationSpec, NonlinearHazardSpec, PopulationSpec, SccsScenarioSpec, SimulationSpec,
+    VocabSpec, DEFAULT_DGP_VERSION, SPEC_SCHEMA_VERSION,
 };
 
 /// Canonical federated healthcare-system site archetypes.
@@ -423,6 +423,45 @@ pub fn generate_network(
     parquet_subdir: Option<&str>,
     num_threads: Option<usize>,
 ) -> Result<NetworkGenerationSummary, String> {
+    generate_network_with_effects(
+        root_dir,
+        sites,
+        counts,
+        mode,
+        format,
+        cdm_version,
+        master_seed,
+        calendar_start,
+        calendar_end,
+        background_cloud_size,
+        athena_dir,
+        write_oracle,
+        parquet_subdir,
+        num_threads,
+        &[],
+    )
+}
+
+/// Generate a multi-site federated synthetic OMOP CDM network with optional declarative
+/// drug-to-outcome causal effects applied consistently across all sites.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_network_with_effects(
+    root_dir: &Path,
+    sites: &[String],
+    counts: &[usize],
+    mode: &str,
+    format: &str,
+    cdm_version: &str,
+    master_seed: u64,
+    calendar_start: &str,
+    calendar_end: &str,
+    background_cloud_size: usize,
+    athena_dir: Option<&Path>,
+    write_oracle: bool,
+    parquet_subdir: Option<&str>,
+    num_threads: Option<usize>,
+    effects: &[DrugOutcomeEffectSpec],
+) -> Result<NetworkGenerationSummary, String> {
     if sites.is_empty() {
         return Err("sites must be non-empty".to_string());
     }
@@ -477,7 +516,7 @@ pub fn generate_network(
         };
         let needs_int64 = (i128::from(offset) + (n as i128)) > i128::from(i32::MAX);
 
-        let spec = build_network_site_spec(
+        let mut spec = build_network_site_spec(
             sid,
             n,
             site_seed,
@@ -493,6 +532,10 @@ pub fn generate_network(
             needs_int64,
             athena_dir,
         )?;
+        if !effects.is_empty() {
+            spec.clinical.effects = effects.to_vec();
+            spec.validate()?;
+        }
 
         let site_dir = root_canon.join(sid);
         fs::create_dir_all(&site_dir)

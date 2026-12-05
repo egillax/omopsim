@@ -591,6 +591,7 @@ version = "0.1.0"
 dependencies = [
  "extendr-api",
  "omopsim-native",
+ "serde_json",
 ]
 
 [[package]]

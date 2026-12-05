@@ -12,21 +12,21 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rustc_hash::FxHashMap;
 
 use crate::biology::{
-    COND_AFIB, COND_AMI, COND_CAD, COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA,
-    COND_DEPRESSION, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_MALIGNANCY,
-    COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE, COND_T2DM,
-    DRUG_AMLODIPINE, DRUG_APIXABAN, DRUG_ATORVASTATIN, DRUG_CELECOXIB, DRUG_CITALOPRAM,
-    DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_HCTZ,
-    DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_LOSARTAN, DRUG_METFORMIN, DRUG_NAPROXEN,
-    DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN, DRUG_SEMAGLUTIDE, DRUG_SERTRALINE, DRUG_SITAGLIPTIN,
-    DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
+    has_non_core_safety_effect, COND_AFIB, COND_AMI, COND_CAD, COND_CHF, COND_CKD, COND_COPD,
+    COND_COVID19, COND_DEMENTIA, COND_DEPRESSION, COND_GIBLEED, COND_HTN, COND_HYPERLIPID,
+    COND_INFLUENZA, COND_MALIGNANCY, COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA,
+    COND_SEPSIS, COND_STROKE, COND_T2DM, DRUG_AMLODIPINE, DRUG_APIXABAN, DRUG_ATORVASTATIN,
+    DRUG_CELECOXIB, DRUG_CITALOPRAM, DRUG_DICLOFENAC, DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE,
+    DRUG_GLIPIZIDE, DRUG_HCTZ, DRUG_IBUPROFEN, DRUG_LISINOPRIL, DRUG_LOSARTAN, DRUG_METFORMIN,
+    DRUG_NAPROXEN, DRUG_OMEPRAZOLE, DRUG_RIVAROXABAN, DRUG_SEMAGLUTIDE, DRUG_SERTRALINE,
+    DRUG_SITAGLIPTIN, DRUG_VENLAFAXINE, DRUG_WARFARIN, GENDER_FEMALE, NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::oracle::{
-    FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID, FLAG_FEMALE, FLAG_HAS_AFIB,
-    FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD, FLAG_HAS_COPD, FLAG_HAS_DEMENTIA,
-    FLAG_HAS_DEPRESSION, FLAG_HAS_HTN, FLAG_HAS_LIPID, FLAG_HAS_MALIG, FLAG_HAS_NAUSEA,
-    FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC, FLAG_HAS_STROKE, FLAG_HAS_T2DM, FLAG_HAS_ULCER,
-    FLAG_ON_PPI, NO_DAY,
+    safety_outcome_alias_cid, FLAG_ACTIVE_AD, FLAG_DEAD_AT_INDEX, FLAG_EVER_AD, FLAG_EVER_NSAID,
+    FLAG_FEMALE, FLAG_HAS_AFIB, FLAG_HAS_AMI, FLAG_HAS_CAD, FLAG_HAS_CHF, FLAG_HAS_CKD,
+    FLAG_HAS_COPD, FLAG_HAS_DEMENTIA, FLAG_HAS_DEPRESSION, FLAG_HAS_HTN, FLAG_HAS_LIPID,
+    FLAG_HAS_MALIG, FLAG_HAS_NAUSEA, FLAG_HAS_OA, FLAG_HAS_PRIOR_TARGET_NC, FLAG_HAS_STROKE,
+    FLAG_HAS_T2DM, FLAG_HAS_ULCER, FLAG_ON_PPI, NO_DAY,
 };
 use crate::spec::SimulationSpec;
 
@@ -168,19 +168,25 @@ pub fn normalize_outcome_name(outcome: &str, meta: &OracleParquetMeta) -> (Strin
             return (format!("negative_control:{idx}"), cid, None);
         }
     }
+    if let Some(cid) = safety_outcome_alias_cid(&low) {
+        if has_non_core_safety_effect(&meta.spec, cid) {
+            return (cid.to_string(), Some(cid), None);
+        }
+    }
     if let Ok(cid) = low.parse::<i32>() {
         if !matches!(
             cid,
-            COND_GIBLEED
+            0 | COND_GIBLEED
                 | COND_STROKE
                 | COND_AMI
                 | COND_CHF
                 | COND_CKD
                 | COND_DEMENTIA
+                | COND_PNEUMONIA
                 | COND_SEPSIS
                 | COND_NAUSEA
         ) {
-            // Check custom_tcos BEFORE nc_concepts (matching `OracleOutcome::parse_with_spec`)
+            // Check custom_tcos BEFORE safety effects & nc_concepts (matching `OracleOutcome::parse_with_spec`)
             if let Some(idx) = meta
                 .spec
                 .clinical
@@ -190,6 +196,9 @@ pub fn normalize_outcome_name(outcome: &str, meta: &OracleParquetMeta) -> (Strin
             {
                 let name = &meta.spec.clinical.custom_tcos[idx].name;
                 return (format!("custom_tco:{name}"), Some(cid), Some(idx));
+            }
+            if has_non_core_safety_effect(&meta.spec, cid) {
+                return (cid.to_string(), Some(cid), None);
             }
             if let Some(idx) = meta.nc_concepts.iter().position(|&c| c == cid) {
                 return (format!("negative_control:{idx}"), Some(cid), None);

@@ -26,6 +26,9 @@
 #' @param athenaDir Optional compiled Tier-1 Athena Parquet directory shared across sites.
 #' @param oracle Whether to generate each site's isolated `oracle/` sidecar.
 #' @param threads Optional Rayon worker thread count per site.
+#' @param effects Optional declarative drug-to-outcome causal effects (`data.frame` or list of
+#'   lists with `drug`/`ingredient_concept_id`, `outcome`/`outcome_concept_id`, `hr`/`log_hr`,
+#'   and optional `baseline_annual_rate`) applied consistently across all sites.
 #' @return An S3 `omopsim_network` object containing `$root_dir`, `$mode`, `$format`,
 #'   `$sites` (named list of `omopsim_dataset`), `$manifest`, and `$manifest_path`.
 #' @examples
@@ -53,11 +56,13 @@ omopsimNetwork <- function(
     backgroundCloud = 1500L,
     athenaDir = NULL,
     oracle = TRUE,
-    threads = NULL) {
+    threads = NULL,
+    effects = NULL) {
   mode <- match.arg(mode)
   format <- match.arg(format)
   cdmVersion <- match.arg(cdmVersion)
   oracle <- .validate_scalar_flag(oracle, "oracle")
+  effects_json <- .normalize_effects_json(effects)
   if (!is.character(sites) || length(sites) == 0L || anyNA(sites)) {
     stop("`sites` must be a non-empty character vector of site archetypes.", call. = FALSE)
   }
@@ -92,7 +97,8 @@ omopsimNetwork <- function(
   raw <- rust_generate_network(
     root_dir = outDir, sites = sites, counts = counts, mode = mode, format = format,
     cdm_version = cdmVersion, seed_str = seed_str, cal_start = cal_start, cal_end = cal_end,
-    bg_cloud = bg_int, athena_dir = athena_norm, write_oracle = oracle, threads = threads_int
+    bg_cloud = bg_int, athena_dir = athena_norm, write_oracle = oracle, threads = threads_int,
+    effects_json = effects_json
   )
 
   root_norm <- normalizePath(outDir, mustWork = TRUE)
