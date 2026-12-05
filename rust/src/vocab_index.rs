@@ -13,11 +13,12 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::biology::{
-    BG_COND_BASE_ID, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA, COND_CAD, COND_CHF, COND_CKD,
-    COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION, COND_DIAB_NEPHRO, COND_DIAB_NEURO,
-    COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA, COND_INSOMNIA,
-    COND_LIVER, COND_MALIGNANCY, COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER, COND_PNEUMONIA,
-    COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM, NEGATIVE_CONTROL_CONDITIONS,
+    EventSeverity, BG_COND_BASE_ID, COND_AFIB, COND_AMI, COND_ANXIETY, COND_ASTHMA, COND_CAD,
+    COND_CHF, COND_CKD, COND_COPD, COND_COVID19, COND_DEMENTIA, COND_DEPRESSION, COND_DIAB_NEPHRO,
+    COND_DIAB_NEURO, COND_DIAB_RETINO, COND_GIBLEED, COND_HTN, COND_HYPERLIPID, COND_INFLUENZA,
+    COND_INSOMNIA, COND_LIVER, COND_MALIGNANCY, COND_NAUSEA, COND_OA, COND_PEPTIC_ULCER,
+    COND_PNEUMONIA, COND_PVD, COND_RA, COND_SEPSIS, COND_STROKE, COND_T2DM,
+    NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::rng::Pcg64;
 use crate::spec::SimulationSpec;
@@ -40,6 +41,56 @@ pub struct LeafTarget {
     pub cum_weight: f64,
 }
 
+/// Classify default clinical care setting from a standard ICD-10-CM diagnosis block.
+///
+/// Uses vocabulary-version-independent ICD-10-CM acute-care categories so acute
+/// inpatient/emergency conditions in a compiled Athena background cloud route to
+/// authentic hospital or emergency encounters in Layer 2 instead of routine outpatient visits.
+pub fn icd10_clinical_severity(icd10_code: &str) -> EventSeverity {
+    let code = icd10_code.trim();
+    if code.len() < 3 {
+        return EventSeverity::AcuteOutpatient;
+    }
+    let p3 = &code[..3];
+    if matches!(
+        p3,
+        "I26" // Pulmonary embolism
+            | "I60" // Nontraumatic subarachnoid hemorrhage
+            | "I61" // Nontraumatic intracerebral hemorrhage
+            | "I62" // Other nontraumatic intracranial hemorrhage
+            | "J93" // Pneumothorax
+            | "K35" // Acute appendicitis
+            | "K56" // Paralytic ileus and intestinal obstruction
+            | "K85" // Acute pancreatitis
+            | "N10" // Acute pyelonephritis
+            | "N17" // Acute kidney failure (AKI)
+            | "G45" // Transient cerebral ischemic attack (TIA)
+    ) || code.starts_with("I20.0") // Unstable angina / preinfarction syndrome
+        || code.starts_with("I44.2") // Complete atrioventricular block
+        || code.starts_with("J96.0") // Acute respiratory failure
+        || code.starts_with("J96.2") // Acute and chronic respiratory failure
+        || code.starts_with("J96.9") // Respiratory failure, unspecified
+        || code == "J96"
+        || code.starts_with("K81.0") // Acute cholecystitis
+        || code == "K81"
+        || code.starts_with("L51.1") // Stevens-Johnson syndrome
+        || code.starts_with("L51.2") // Toxic epidermal necrolysis
+        || code.starts_with("M62.82") // Rhabdomyolysis
+    {
+        return EventSeverity::Inpatient;
+    }
+    if matches!(p3, "J90" | "J91") // Pleural effusion
+        || code.starts_with("I82.4") // Acute deep vein thrombosis of lower extremity
+        || code.starts_with("I82.5") // Chronic/other deep vein thrombosis of lower extremity
+        || code.starts_with("I44.1") // Second-degree atrioventricular block
+        || code.starts_with("E87.5") // Hyperkalemia
+        || code.starts_with("E87.2") // Acidosis
+    {
+        return EventSeverity::Emergency;
+    }
+    EventSeverity::AcuteOutpatient
+}
+
 #[derive(Clone, Debug)]
 pub struct BgTarget {
     pub concept_id: i32,
@@ -47,6 +98,7 @@ pub struct BgTarget {
     pub icd10_code: String,
     pub icd9_id: i32,
     pub icd9_code: String,
+    pub severity: EventSeverity,
 }
 
 #[derive(Clone, Debug)]
@@ -347,14 +399,16 @@ impl VocabIndex {
                 if cids.is_null(i) {
                     continue;
                 }
+                let icd10_code = if icd10_codes.is_null(i) {
+                    String::new()
+                } else {
+                    icd10_codes.value(i).to_string()
+                };
+                let severity = icd10_clinical_severity(&icd10_code);
                 targets.push(BgTarget {
                     concept_id: cids.value(i),
                     icd10_id: if icd10_ids.is_null(i) { 0 } else { icd10_ids.value(i) },
-                    icd10_code: if icd10_codes.is_null(i) {
-                        String::new()
-                    } else {
-                        icd10_codes.value(i).to_string()
-                    },
+                    icd10_code,
                     icd9_id: match icd9_ids {
                         Some(col) if !col.is_null(i) => col.value(i),
                         _ => 0,
@@ -363,6 +417,7 @@ impl VocabIndex {
                         Some(col) if !col.is_null(i) => col.value(i).to_string(),
                         _ => String::new(),
                     },
+                    severity,
                 });
             }
         }
@@ -465,6 +520,14 @@ impl VocabIndex {
     #[inline]
     pub fn background_concept_id(&self, slot: usize) -> Option<i32> {
         self.background_cloud.get(slot).map(|t| t.concept_id)
+    }
+
+    /// Clinical care setting inferred from the ICD-10-CM category of `background_cloud[slot]`.
+    #[inline]
+    pub fn background_severity(&self, slot: usize) -> EventSeverity {
+        self.background_cloud
+            .get(slot)
+            .map_or(EventSeverity::AcuteOutpatient, |t| t.severity)
     }
 
     /// Return `true` when `cid` is a Layer-1 pathway anchor condition or any of its loaded Athena
@@ -715,6 +778,39 @@ impl VocabIndex {
             Some((chosen.concept_id, chosen.icd10_id, chosen.icd10_code.as_str()))
         } else {
             Some((chosen.concept_id, 0, ""))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icd10_clinical_severity_routes_acute_inpatient_emergency_and_outpatient() {
+        for code in [
+            "K35.8", "K85.9", "I26", "I61.9", "I62", "I60.9", "N17.9", "J96.00", "G45.9",
+            "I20.0", "K81.0", "J93.9", "K56.6", "I44.2", "L51.2", "M62.82",
+        ] {
+            assert_eq!(
+                icd10_clinical_severity(code),
+                EventSeverity::Inpatient,
+                "expected Inpatient for {code}"
+            );
+        }
+        for code in ["I82.409", "I82.50", "J90", "J91", "I44.1", "E87.5", "E87.20"] {
+            assert_eq!(
+                icd10_clinical_severity(code),
+                EventSeverity::Emergency,
+                "expected Emergency for {code}"
+            );
+        }
+        for code in ["", "R05", "K29.70", "K81.1", "J96.10", "M54.2", "H25.9", "L40.9"] {
+            assert_eq!(
+                icd10_clinical_severity(code),
+                EventSeverity::AcuteOutpatient,
+                "expected AcuteOutpatient for {code}"
+            );
         }
     }
 }

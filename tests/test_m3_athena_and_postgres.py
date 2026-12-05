@@ -624,6 +624,64 @@ def test_athena_background_clinical_tiering_and_exclusions(tmp_path: Path) -> No
     pos_generic = bg_ids.index(40_000_002)
     assert max(pos_cough, pos_gast) < pos_pe < pos_generic
 
+    # ICD-10-CM acuity routing: PE (I26.99) routes to IP/ER-IP visits with visit_detail,
+    # while outpatient codes (R05, K29.70) stay on OP visits and DQD + Layer-1 oracle hold.
+    pop = osim.Population(n=1_500, calendar=("2016-01-01", "2024-12-31"))
+    clin = osim.ClinicalModel.general_population(background_cloud_size=45)
+    site = osim.SiteProfile.preset("ehr").with_inpatient(osim.InpatientConfig.realistic())
+    core_run = osim.Simulation(
+        population=pop, clinical=clin, site=site, vocab=osim.Vocab.core(), seed=77
+    ).generate(tmp_path / "run_core_acuity", oracle=True)
+    ath_run = osim.Simulation(
+        population=pop, clinical=clin, site=site, vocab=osim.Vocab.athena(out_dir), seed=77
+    ).generate(tmp_path / "run_ath_acuity", oracle=True)
+
+    report = osim.validate_parquet(ath_run.parquet_dir)
+    assert report.passed, f"Athena inpatient acuity DQD failed: {report.failed_checks()}"
+    assert pq.read_table(core_run.parquet_dir / "oracle" / "oracle_person.parquet").equals(
+        pq.read_table(ath_run.parquet_dir / "oracle" / "oracle_person.parquet")
+    )
+
+    con = ath_run.to_duckdb(":memory:", materialize=False)
+    try:
+        pe_visits = dict(
+            con.execute(
+                """
+                SELECT v.visit_concept_id, COUNT(*)
+                FROM condition_occurrence co
+                JOIN visit_occurrence v ON v.visit_occurrence_id = co.visit_occurrence_id
+                WHERE co.condition_concept_id = 40500003
+                GROUP BY 1
+                """
+            ).fetchall()
+        )
+        pe_total = sum(pe_visits.values())
+        assert pe_total >= 20
+        assert set(pe_visits.keys()) <= {9201, 262}, f"PE leaked to non-IP visits: {pe_visits}"
+        pe_missing_vd = con.execute(
+            """
+            SELECT COUNT(*) FROM condition_occurrence
+            WHERE condition_concept_id = 40500003 AND visit_detail_id IS NULL
+            """
+        ).fetchone()
+        assert pe_missing_vd is not None and pe_missing_vd[0] == 0
+
+        op_visits = dict(
+            con.execute(
+                """
+                SELECT v.visit_concept_id, COUNT(*)
+                FROM condition_occurrence co
+                JOIN visit_occurrence v ON v.visit_occurrence_id = co.visit_occurrence_id
+                WHERE co.condition_concept_id IN (40500001, 40500002)
+                GROUP BY 1
+                """
+            ).fetchall()
+        )
+        assert sum(op_visits.values()) >= 40
+        assert set(op_visits.keys()) == {9202}, f"Outpatient codes leaked off OP: {op_visits}"
+    finally:
+        con.close()
+
 
 @dataclass
 class _FakeAdbcCursor:
