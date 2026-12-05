@@ -1229,13 +1229,26 @@ pub fn project_to_omop(
             continue;
         };
 
+        // Derive effective clinical care setting for Layer-2 encounter projection.
+        // Core pathways carry their severity from Layer 1; Tier-1 Athena background
+        // diagnoses infer acute care setting from their ICD-10-CM category so hospital
+        // emergencies route to inpatient/ED visits while keeping Layer 1 100% invariant.
+        let eff_severity = if c.pathway.as_ref() == "background_cloud"
+            && c.concept_id >= BG_COND_BASE_ID
+            && !c.is_negative_control
+        {
+            vocab.background_severity((c.concept_id - BG_COND_BASE_ID) as usize)
+        } else {
+            c.severity
+        };
+
         // Keep hospital admission anchored at `admit_day` (NEVER shifted forward by discharge lag!).
         // Only the condition recording date (`cond_day`) shifts when discharge coding lag applies,
         // and Day-0 leaked outcomes are never shifted off Day 0.
         let admit_day = obs_day;
         let discharge_lag = if !leaked_day0
             && !c.is_chronic
-            && matches!(c.severity, EventSeverity::Inpatient | EventSeverity::CriticalIcu)
+            && matches!(eff_severity, EventSeverity::Inpatient | EventSeverity::CriticalIcu)
             && spec.site.discharge_coding_lag_days > 0.0
         {
             (crng.next_exponential() * spec.site.discharge_coding_lag_days).min(45.0) as i32
@@ -1245,7 +1258,7 @@ pub fn project_to_omop(
 
         // Ascertainment probability (care_seeking modulates outpatient/NC ascertainment!)
         let cs_mod = (0.15 * latent.care_seeking).clamp(-0.20, 0.15);
-        let base_p_obs = match c.severity {
+        let base_p_obs = match eff_severity {
             EventSeverity::CriticalIcu | EventSeverity::Inpatient => 0.96,
             EventSeverity::Emergency => 0.90,
             EventSeverity::ChronicOutpatient => (0.88 + 0.5 * cs_mod).clamp(0.70, 0.97),
@@ -1259,7 +1272,7 @@ pub fn project_to_omop(
         };
         if (shock_asc_mult - 1.0).abs() > 1e-12
             && matches!(
-                c.severity,
+                eff_severity,
                 EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
             )
         {
@@ -1330,7 +1343,7 @@ pub fn project_to_omop(
             }
             (visits[pv_idx].visit_concept_id, pv_idx, new_end)
         } else if let Some(vi) = if matches!(
-            c.severity,
+            eff_severity,
             EventSeverity::ChronicOutpatient | EventSeverity::AcuteOutpatient
         ) {
             visits
@@ -1343,7 +1356,7 @@ pub fn project_to_omop(
             reused_op_visit = true;
             (VISIT_OP, vi, visits[vi].end_day)
         } else {
-            let (vc, v_dur) = match c.severity {
+            let (vc, v_dur) = match eff_severity {
                 EventSeverity::CriticalIcu => {
                     let vc_ip = if spec.site.observation_mode != "registration"
                         && crng.next_bernoulli(0.65)
@@ -1387,12 +1400,12 @@ pub fn project_to_omop(
             (vc, vi, ve)
         };
 
-        let vd_idx = if matches!(c.severity, EventSeverity::Inpatient | EventSeverity::CriticalIcu)
+        let vd_idx = if matches!(eff_severity, EventSeverity::Inpatient | EventSeverity::CriticalIcu)
         {
             let idx = visit_details.len();
             visit_details.push(VisitDetailRec {
                 visit_local_idx: v_idx,
-                visit_detail_concept_id: if c.severity == EventSeverity::CriticalIcu {
+                visit_detail_concept_id: if eff_severity == EventSeverity::CriticalIcu {
                     VISIT_ICU
                 } else {
                     VISIT_IP
@@ -2974,7 +2987,8 @@ pub fn project_to_omop(
                     COND_STROKE => &[DRUG_ASPIRIN],
                     COND_GIBLEED => &[DRUG_OMEPRAZOLE],
                     COND_PNEUMONIA | COND_SEPSIS => &[DRUG_AMOXICILLIN],
-                    _ => &[DRUG_FUROSEMIDE],
+                    COND_CHF => &[DRUG_FUROSEMIDE],
+                    _ => &[],
                 };
                 for &(d_cid, ing_cid) in mar_drugs {
                     let bit = mar_bit(ing_cid);
@@ -3217,6 +3231,16 @@ pub fn project_to_omop(
                         )
                     };
                     (mcid, msid, msval, false, None)
+                } else if readmit_anchor >= BG_COND_BASE_ID {
+                    let slot = (readmit_anchor - BG_COND_BASE_ID) as usize;
+                    let (cid, sid, sval) = if let Some((bg_cid, bg_src_id, bg_src_code)) =
+                        vocab.resolve_background_at(slot, r_start, icd_switch_day)
+                    {
+                        (bg_cid, bg_src_id, Cow::Owned(bg_src_code.to_string()))
+                    } else {
+                        (readmit_anchor, 0, Cow::Borrowed("BG_CODE"))
+                    };
+                    (cid, sid, sval, index_onset_day.is_some(), index_onset_day)
                 } else {
                     let (cid, sid, sval): (i32, i32, Cow<'static, str>) =
                         if let Some((leaf_cid, leaf_src_id, leaf_src_code)) = vocab.scatter_anchor(
