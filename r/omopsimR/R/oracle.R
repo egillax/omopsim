@@ -19,10 +19,9 @@
     return(trimws(outcome))
   }
   if ((is.numeric(outcome) || inherits(outcome, "integer64")) && length(outcome) == 1L && !is.na(outcome)) {
-    s <- .as_int64_str(outcome, "outcome")
-    if (s != "0") return(s)
+    return(.as_int64_str(outcome, "outcome"))
   }
-  stop("`outcome` must be a non-empty character string or positive integer concept_id.", call. = FALSE)
+  stop("`outcome` must be a non-empty character string or non-negative integer concept_id (0 = death).", call. = FALSE)
 }
 
 .format_cohort_input <- function(cohort) {

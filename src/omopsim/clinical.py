@@ -371,6 +371,7 @@ class DrugUtilizationConfig:
     statin_titration_prob: float = 0.0
     stockpiling_prob: float = 0.0
     gap_noise_scale: float = 1.0
+    htn_discontinuation_annual_rate: float = 0.0
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "DrugUtilizationConfig.enabled")
@@ -390,6 +391,14 @@ class DrugUtilizationConfig:
                 f"DrugUtilizationConfig.gap_noise_scale must be finite and in [0.1, 5.0], "
                 f"got {self.gap_noise_scale}"
             )
+        if (
+            not math.isfinite(self.htn_discontinuation_annual_rate)
+            or not 0.0 <= self.htn_discontinuation_annual_rate <= 5.0
+        ):
+            raise SpecificationError(
+                "DrugUtilizationConfig.htn_discontinuation_annual_rate must be finite and "
+                f"in [0, 5], got {self.htn_discontinuation_annual_rate}"
+            )
 
     @classmethod
     def none(cls) -> DrugUtilizationConfig:
@@ -397,7 +406,7 @@ class DrugUtilizationConfig:
         return cls()
 
     @classmethod
-    def realistic(cls) -> DrugUtilizationConfig:
+    def realistic(cls, *, htn_discontinuation_annual_rate: float = 0.0) -> DrugUtilizationConfig:
         """Return a realistic chronic-disease switching, titration, and stockpiling config."""
         return cls(
             enabled=True,
@@ -407,6 +416,7 @@ class DrugUtilizationConfig:
             statin_titration_prob=0.30,
             stockpiling_prob=0.15,
             gap_noise_scale=1.25,
+            htn_discontinuation_annual_rate=htn_discontinuation_annual_rate,
         )
 
     @classmethod
@@ -439,11 +449,15 @@ class DrugUtilizationConfig:
                 mapping.get("gap_noise_scale", 1.0),
                 "drug_utilization.gap_noise_scale",
             ),
+            htn_discontinuation_annual_rate=_require_float(
+                mapping.get("htn_discontinuation_annual_rate", 0.0),
+                "drug_utilization.htn_discontinuation_annual_rate",
+            ),
         )
 
     def to_spec_dict(self) -> dict[str, Any]:
         """Convert to canonical Rust ``DrugUtilizationSpec`` dictionary."""
-        return {
+        out: dict[str, Any] = {
             "enabled": self.enabled,
             "acei_to_arb_switch_prob": float(self.acei_to_arb_switch_prob),
             "warfarin_to_doac_switch_prob": float(self.warfarin_to_doac_switch_prob),
@@ -452,6 +466,9 @@ class DrugUtilizationConfig:
             "stockpiling_prob": float(self.stockpiling_prob),
             "gap_noise_scale": float(self.gap_noise_scale),
         }
+        if self.htn_discontinuation_annual_rate != 0.0:
+            out["htn_discontinuation_annual_rate"] = float(self.htn_discontinuation_annual_rate)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1157,7 +1174,7 @@ class DrugOutcomeEffect:
     ``"empagliflozin"``) acting on either a core hazard-modeled endpoint (``"ami"``, ``"chf"``,
     ``"stroke"``, ``"ckd"``, ``"gibleed"``, ``"pneumonia"``, ``"dementia"``, ``"nausea"``,
     ``"death"``) or any non-core safety condition (e.g., ``"hypokalemia"``, ``"cough"``,
-    ``"angioedema"`` with ``hr >= 1.0`` via exact Poisson superposition).
+    ``"angioedema"`` with explicit Layer-1 baseline hazard and exact multiplicative HR).
     """
 
     ingredient_concept_id: int
@@ -1199,18 +1216,13 @@ class DrugOutcomeEffect:
                 isinstance(r, bool)
                 or not isinstance(r, (int, float))
                 or not math.isfinite(r)
-                or not 0.0 <= float(r) <= 5.0
+                or float(r) <= 0.0
+                or float(r) > 5.0
             ):
                 raise SpecificationError(
-                    f"DrugOutcomeEffect.baseline_annual_rate must be finite and in [0, 5], "
+                    f"DrugOutcomeEffect.baseline_annual_rate must be finite and in (0, 5], "
                     f"got {r!r}"
                 )
-        if self.outcome_concept_id not in CORE_EFFECT_OUTCOME_IDS and float(self.log_hr) < -1e-12:
-            raise SpecificationError(
-                f"Protective log_hr ({self.log_hr}) is only supported for core hazard-modeled "
-                f"outcomes (ami, chf, stroke, ckd, gibleed, pneumonia, dementia, nausea, death); "
-                f"non-core safety outcome {self.outcome_concept_id} requires hr >= 1.0"
-            )
 
     @classmethod
     def from_hr(

@@ -21,7 +21,8 @@ use crate::hazards::{
     negative_control_annual_rate_v3, nsaid_stop_annual_rate, oa_annual_rate, p_afib_doac_fn_v3,
     p_afib_treat_fn, p_celecoxib_fn_v3, p_ppi_fn,
     pathway_override, pneumonia_alpha_daily, pneumonia_base_daily_rate, push_clinical_shock_cuts,
-    pvd_annual_rate, sample_hawkes_events_piecewise, sample_piecewise_exp,
+    pvd_annual_rate, safety_effect_baseline_annual_rate, sample_hawkes_events_piecewise,
+    sample_piecewise_exp,
     sample_piecewise_gompertz, sample_piecewise_recurrent, sample_seasonal_recurrent, sigmoid,
     stroke_annual_rate, stroke_anticoag_log_hr, stroke_unobs_extra_v3, t2dm_annual_rate,
     ulcer_annual_rate, year_bin_age, AcuityTarget, AnticoagArm, DeathModifier, HazardInterval,
@@ -444,6 +445,26 @@ pub fn is_core_effect_outcome(outcome_cid: i32) -> bool {
             | COND_DEMENTIA
             | COND_NAUSEA
     )
+}
+
+#[inline]
+pub fn safety_effect_base_rate(spec: &SimulationSpec, outcome_cid: i32) -> f64 {
+    spec.clinical
+        .effects
+        .iter()
+        .find(|e| e.outcome_concept_id == outcome_cid && e.baseline_annual_rate.is_some())
+        .and_then(|e| e.baseline_annual_rate)
+        .unwrap_or(0.010)
+}
+
+#[inline]
+pub fn has_non_core_safety_effect(spec: &SimulationSpec, outcome_cid: i32) -> bool {
+    !is_core_effect_outcome(outcome_cid)
+        && spec
+            .clinical
+            .effects
+            .iter()
+            .any(|e| e.outcome_concept_id == outcome_cid)
 }
 
 #[inline]
@@ -964,6 +985,155 @@ pub fn simulate_latent_person(
     let mut bp_drug_start: Option<i32> = None;
     let mut met_start_day: Option<i32> = None;
     let mut dm2_start_day: Option<i32> = None;
+    let mut ckd_pre_end: i32 = cal_end_excl;
+
+    // When NonlinearHazardConfig or a declarative CKD drug effect deferred Stage-2 CKD,
+    // pre-resolve treatment start dates (which do NOT depend on CKD) and sample pre-treatment
+    // CKD BEFORE class-choice propensities so HTN/T2DM/AFib prescribing accurately sees prior CKD.
+    let pre_sample_ckd = nl.enabled || has_ckd_eff;
+    let mut pre_dm2_sampled = false;
+    if pre_sample_ckd {
+        bp_drug_start = find_rec_day(&conditions, COND_HTN)
+            .map(|d| d + 7)
+            .filter(|&d| d <= cal_end);
+        met_start_day = find_rec_day(&conditions, COND_T2DM)
+            .map(|d| d + 7)
+            .filter(|&d| d <= cal_end);
+        if let Some(d) = find_rec_day(&conditions, COND_T2DM) {
+            let esc_start = d.saturating_add(60);
+            if esc_start < cal_end_excl {
+                let mut esc_cuts = Vec::with_capacity(2);
+                if let Some(hd) = htn_day {
+                    esc_cuts.push(hd);
+                }
+                if let Some(cd) = cad_day {
+                    esc_cuts.push(cd);
+                }
+                dm2_start_day = sample_pw(
+                    rng,
+                    esc_start,
+                    cal_end_excl,
+                    cal_start,
+                    birth_day,
+                    18.0,
+                    &esc_cuts,
+                    |s, _| {
+                        dm2_escalation_annual_rate_v3(
+                            u,
+                            htn_day.is_some_and(|hd| s >= hd),
+                            cad_day.is_some_and(|cd| s >= cd),
+                            u_unobs_4,
+                            spec,
+                        )
+                    },
+                );
+            }
+            pre_dm2_sampled = true;
+        }
+        if has_ckd_eff {
+            let mut earliest_eff_day = cal_end_excl;
+            let cand_starts: [Option<i32>; 10] = [
+                bp_drug_start.map(|d| d.saturating_add(1)),
+                met_start_day.map(|d| d.saturating_add(1)),
+                dm2_start_day.map(|d| d.saturating_add(1)),
+                find_rec_day(&conditions, COND_HYPERLIPID).map(|d| d.saturating_add(15)),
+                find_rec_day(&conditions, COND_CAD).map(|d| d.saturating_add(4)),
+                find_rec_day(&conditions, COND_AFIB).map(|d| d.saturating_add(1)),
+                find_rec_day(&conditions, COND_OA).map(|d| d.saturating_add(1)),
+                find_rec_day(&conditions, COND_DEPRESSION).map(|d| d.saturating_add(1)),
+                find_rec_day(&conditions, COND_COPD).map(|d| d.saturating_add(6)),
+                find_rec_day(&conditions, COND_DEMENTIA).map(|d| d.saturating_add(15)),
+            ];
+            for cand in cand_starts.into_iter().flatten() {
+                if cand < earliest_eff_day {
+                    earliest_eff_day = cand;
+                }
+            }
+            ckd_pre_end = earliest_eff_day.clamp(adult_start, cal_end_excl);
+        }
+        if ckd_pre_end > adult_start {
+            let mut ckd_pre_cuts = Vec::with_capacity(48);
+            if let Some(d) = t2dm_day {
+                ckd_pre_cuts.push(d);
+            }
+            if let Some(ref ou) = ou_chain {
+                if let Some(d) = htn_day {
+                    ckd_pre_cuts.push(d);
+                }
+                if let Some(d) = bp_drug_start {
+                    ckd_pre_cuts.push(d);
+                }
+                if let Some(d) = met_start_day {
+                    ckd_pre_cuts.push(d);
+                }
+                if let Some(d) = dm2_start_day {
+                    ckd_pre_cuts.push(d);
+                }
+                ou.push_knot_cuts(adult_start, ckd_pre_end, &mut ckd_pre_cuts);
+            }
+            ckd_day = sample_pw(
+                rng,
+                adult_start,
+                ckd_pre_end,
+                cal_start,
+                birth_day,
+                18.0,
+                &ckd_pre_cuts,
+                |s, age| {
+                    let base = ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec);
+                    if let Some(ref ou) = ou_chain {
+                        let hba1c = ou.hba1c_at(
+                            s,
+                            u,
+                            t2dm_day,
+                            met_start_day,
+                            dm2_start_day,
+                            true,
+                            spec.seed,
+                            person_id,
+                        );
+                        let sbp = ou.sbp_at(
+                            s,
+                            birth_day,
+                            u,
+                            htn_day,
+                            bp_drug_start,
+                            true,
+                            spec.seed,
+                            person_id,
+                        );
+                        base * nonlinear_lab_log_hr(nl, LabHazardKind::RenalMicro, hba1c, sbp, 90.0)
+                            .exp()
+                    } else {
+                        base
+                    }
+                },
+            );
+            if let Some(d) = ckd_day {
+                add_cond(
+                    &mut conditions,
+                    cal_end,
+                    birth_day,
+                    "cardiometabolic_renal",
+                    COND_CKD,
+                    d,
+                    true,
+                    EventSeverity::ChronicOutpatient,
+                    false,
+                );
+                if mean_rec_lag > 0.0 {
+                    let lag = (rec_rng.next_exponential() * mean_rec_lag)
+                        .round()
+                        .min(1_095.0) as i32;
+                    if let Some(last) = conditions.last_mut() {
+                        if last.concept_id == COND_CKD && last.onset_day == d {
+                            last.recognition_day = d.saturating_add(lag);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(d) = find_rec_day(&conditions, COND_HTN) {
         let tx_start = d + 7;
         if tx_start <= cal_end {
@@ -1006,6 +1176,24 @@ pub fn simulate_latent_person(
                 if sw <= cal_end {
                     htn_stop = (sw - 1).max(tx_start);
                     arb_switch = Some(sw);
+                }
+            }
+            if dus.enabled && dus.htn_discontinuation_annual_rate > 0.0 && tx_start < cal_end {
+                let stop_rate = dus.htn_discontinuation_annual_rate
+                    * (1.35 - adherence_pdc).clamp(0.25, 1.50);
+                if let Some(disc_day) = sample_piecewise_exp(
+                    &mut dus_rng,
+                    &[HazardInterval {
+                        start_day: tx_start.saturating_add(1),
+                        end_day: cal_end_excl,
+                        annual_rate: stop_rate,
+                    }],
+                ) {
+                    let disc_stop = disc_day.min(cal_end).max(tx_start);
+                    if disc_stop < htn_stop {
+                        htn_stop = disc_stop;
+                        arb_switch = None;
+                    }
                 }
             }
             treatments.push(LatentTreatment {
@@ -1070,32 +1258,38 @@ pub fn simulate_latent_person(
         }
         let esc_start = d.saturating_add(60);
         if esc_start < cal_end_excl {
-            let mut esc_cuts = Vec::with_capacity(2);
-            if let Some(hd) = htn_day {
-                esc_cuts.push(hd);
-            }
-            if let Some(cd) = cad_day {
-                esc_cuts.push(cd);
-            }
-            if let Some(second_start) = sample_pw(
-                rng,
-                esc_start,
-                cal_end_excl,
-                cal_start,
-                birth_day,
-                18.0,
-                &esc_cuts,
-                |s, _| {
-                    dm2_escalation_annual_rate_v3(
-                        u,
-                        htn_day.is_some_and(|hd| s >= hd),
-                        cad_day.is_some_and(|cd| s >= cd),
-                        u_unobs_4,
-                        spec,
-                    )
-                },
-            ) {
-                dm2_start_day = Some(second_start);
+            let resolved_second_start = if pre_dm2_sampled {
+                dm2_start_day
+            } else {
+                let mut esc_cuts = Vec::with_capacity(2);
+                if let Some(hd) = htn_day {
+                    esc_cuts.push(hd);
+                }
+                if let Some(cd) = cad_day {
+                    esc_cuts.push(cd);
+                }
+                let sampled = sample_pw(
+                    rng,
+                    esc_start,
+                    cal_end_excl,
+                    cal_start,
+                    birth_day,
+                    18.0,
+                    &esc_cuts,
+                    |s, _| {
+                        dm2_escalation_annual_rate_v3(
+                            u,
+                            htn_day.is_some_and(|hd| s >= hd),
+                            cad_day.is_some_and(|cd| s >= cd),
+                            u_unobs_4,
+                            spec,
+                        )
+                    },
+                );
+                dm2_start_day = sampled;
+                sampled
+            };
+            if let Some(second_start) = resolved_second_start {
                 let age_sec = ((i64::from(second_start) - i64::from(birth_day)) as f64
                     / DAYS_PER_YEAR)
                     .max(18.0);
@@ -1559,31 +1753,33 @@ pub fn simulate_latent_person(
                 apply_rec(&mut conditions, &mut rec_rng, dneu, COND_DIAB_NEURO);
             }
         }
-        push_drug_effect_cuts(spec, &treatments, COND_CKD, &mut renal_cuts);
-        ckd_day = sample_pw(
-            rng,
-            adult_start,
-            cal_end_excl,
-            cal_start,
-            birth_day,
-            18.0,
-            &renal_cuts,
-            |s, age| {
-                ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec)
-                    * renal_mult_at(s)
-                    * drug_effect_hazard_mult(spec, &treatments, COND_CKD, s)
-            },
-        );
-        if let Some(d) = ckd_day {
-            add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
-            apply_rec(&mut conditions, &mut rec_rng, d, COND_CKD);
+        if has_ckd_eff && ckd_day.is_none() && ckd_pre_end < cal_end_excl {
+            push_drug_effect_cuts(spec, &treatments, COND_CKD, &mut renal_cuts);
+            ckd_day = sample_pw(
+                rng,
+                ckd_pre_end,
+                cal_end_excl,
+                cal_start,
+                birth_day,
+                18.0,
+                &renal_cuts,
+                |s, age| {
+                    ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec)
+                        * renal_mult_at(s)
+                        * drug_effect_hazard_mult(spec, &treatments, COND_CKD, s)
+                },
+            );
+            if let Some(d) = ckd_day {
+                add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
+                apply_rec(&mut conditions, &mut rec_rng, d, COND_CKD);
+            }
         }
-    } else if has_ckd_eff {
+    } else if has_ckd_eff && ckd_day.is_none() && ckd_pre_end < cal_end_excl {
         let mut ckd_cuts: Vec<i32> = t2dm_day.into_iter().collect();
         push_drug_effect_cuts(spec, &treatments, COND_CKD, &mut ckd_cuts);
         ckd_day = sample_pw(
             rng,
-            adult_start,
+            ckd_pre_end,
             cal_end_excl,
             cal_start,
             birth_day,
@@ -2218,6 +2414,7 @@ pub fn simulate_latent_person(
                     let resolved_cid = vocab.background_concept_id(slot).unwrap_or(bg_cid);
                     if nc_pool_set.contains(&resolved_cid)
                         || vocab.is_pathway_or_descendant(resolved_cid)
+                        || has_non_core_safety_effect(spec, resolved_cid)
                     {
                         continue;
                     }
@@ -2245,6 +2442,7 @@ pub fn simulate_latent_person(
                                 vocab.background_concept_id(slot).unwrap_or(bg_cid);
                             if !nc_pool_set.contains(&resolved_cid)
                                 && !vocab.is_pathway_or_descendant(resolved_cid)
+                                && !has_non_core_safety_effect(spec, resolved_cid)
                             {
                                 n_picked += 1;
                                 add_cond(
@@ -2300,6 +2498,7 @@ pub fn simulate_latent_person(
                 let resolved_cid = vocab.background_concept_id(idx).unwrap_or(bg_cid);
                 if nc_pool_set.contains(&resolved_cid)
                     || vocab.is_pathway_or_descendant(resolved_cid)
+                    || has_non_core_safety_effect(spec, resolved_cid)
                 {
                     continue;
                 }
@@ -2498,66 +2697,47 @@ pub fn simulate_latent_person(
         }
     }
 
-    // 4j. Optional Declarative Non-Core Drug-Induced Safety Effects (exact Poisson superposition
-    // during active exposure `[tx.start_day + 1, tx_end_excl)` on isolated `BioDrugEffects` RNG)
-    if spec
-        .clinical
-        .effects
-        .iter()
-        .any(|e| !is_core_effect_outcome(e.outcome_concept_id) && e.log_hr > 1e-12)
-    {
-        for (eff_idx, eff) in spec.clinical.effects.iter().enumerate() {
-            if is_core_effect_outcome(eff.outcome_concept_id) || eff.log_hr <= 1e-12 {
-                continue;
+    // 4j. Optional Declarative Non-Core Safety Effects (explicit Layer-1 baseline hazard
+    // multiplied by exact active-exposure `exp(log_hr)` on `[tx.start_day + 1, tx_end_excl)`,
+    // supporting both harmful and protective HRs and exact Oracle calibration).
+    if !spec.clinical.effects.is_empty() && cal_end_excl > adult_start {
+        let mut safety_cids: Vec<i32> = Vec::new();
+        for eff in &spec.clinical.effects {
+            if !is_core_effect_outcome(eff.outcome_concept_id)
+                && !safety_cids.contains(&eff.outcome_concept_id)
+            {
+                safety_cids.push(eff.outcome_concept_id);
             }
-            let mut spans: Vec<(i32, i32)> = Vec::new();
-            for tx in &treatments {
-                if tx.ingredient_concept_id == eff.ingredient_concept_id {
-                    let s = tx.start_day.saturating_add(1).max(cal_start);
-                    let e = if tx.stop_exclusive {
-                        tx.stop_day
-                    } else {
-                        tx.stop_day.saturating_add(1)
-                    }
-                    .min(cal_end_excl);
-                    if e > s {
-                        spans.push((s, e));
-                    }
-                }
-            }
-            if spans.is_empty() {
-                continue;
-            }
-            spans.sort_unstable();
-            let mut merged: Vec<HazardInterval> = Vec::with_capacity(spans.len());
-            let base_rate = eff.baseline_annual_rate.unwrap_or(0.0085);
-            let excess_rate = base_rate * (eff.log_hr.exp() - 1.0);
-            for (s, e) in spans {
-                if let Some(last) = merged.last_mut() {
-                    if s <= last.end_day {
-                        last.end_day = last.end_day.max(e);
-                        continue;
-                    }
-                }
-                merged.push(HazardInterval {
-                    start_day: s,
-                    end_day: e,
-                    annual_rate: excess_rate,
-                });
-            }
+        }
+        for out_cid in safety_cids {
+            let base_rate = safety_effect_base_rate(spec, out_cid);
+            let mut eff_cuts = Vec::new();
+            push_drug_effect_cuts(spec, &treatments, out_cid, &mut eff_cuts);
             let mut eff_rng = Pcg64::for_person_feature(
-                spec.seed ^ ((eff_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                spec.seed ^ ((out_cid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 person_id as u64,
                 StreamDomain::Biology,
                 FeatureTag::BioDrugEffects,
             );
-            if let Some(ev_day) = sample_piecewise_exp(&mut eff_rng, &merged) {
+            if let Some(ev_day) = sample_pw(
+                &mut eff_rng,
+                adult_start,
+                cal_end_excl,
+                cal_start,
+                birth_day,
+                18.0,
+                &eff_cuts,
+                |s, age| {
+                    safety_effect_baseline_annual_rate(base_rate, age, care_seeking, u[4])
+                        * drug_effect_hazard_mult(spec, &treatments, out_cid, s)
+                },
+            ) {
                 add_cond(
                     &mut conditions,
                     cal_end,
                     birth_day,
                     "drug_effect",
-                    eff.outcome_concept_id,
+                    out_cid,
                     ev_day,
                     false,
                     EventSeverity::AcuteOutpatient,

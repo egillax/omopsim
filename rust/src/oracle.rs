@@ -9,11 +9,12 @@
 use rayon::prelude::*;
 
 use crate::biology::{
-    COND_AMI, COND_CHF, COND_CKD, COND_DEMENTIA, COND_GIBLEED, COND_NAUSEA, COND_SEPSIS,
-    COND_STROKE, DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_ATORVASTATIN, DRUG_CITALOPRAM,
-    DRUG_EMPAGLIFLOZIN, DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_HCTZ, DRUG_LISINOPRIL,
-    DRUG_LOSARTAN, DRUG_METFORMIN, DRUG_SEMAGLUTIDE, DRUG_SERTRALINE, DRUG_SITAGLIPTIN,
-    DRUG_VENLAFAXINE, NEGATIVE_CONTROL_CONDITIONS,
+    has_non_core_safety_effect, safety_effect_base_rate, COND_AMI, COND_CHF, COND_CKD,
+    COND_DEMENTIA, COND_GIBLEED, COND_NAUSEA, COND_PNEUMONIA, COND_SEPSIS, COND_STROKE,
+    DAYS_PER_YEAR, DRUG_AMLODIPINE, DRUG_ATORVASTATIN, DRUG_CITALOPRAM, DRUG_EMPAGLIFLOZIN,
+    DRUG_FLUOXETINE, DRUG_GLIPIZIDE, DRUG_HCTZ, DRUG_LISINOPRIL, DRUG_LOSARTAN, DRUG_METFORMIN,
+    DRUG_SEMAGLUTIDE, DRUG_SERTRALINE, DRUG_SITAGLIPTIN, DRUG_VENLAFAXINE,
+    NEGATIVE_CONTROL_CONDITIONS,
 };
 use crate::calendar::{parse_iso_date, ymd_to_days};
 use crate::hazards::{
@@ -30,7 +31,8 @@ use crate::hazards::{
     oa_annual_rate, p_afib_doac_fn_v3, p_afib_treat_fn, p_celecoxib_fn_v3, p_ppi_fn,
     pathway_has_non_ph_or_hte, pathway_override,
     pneumonia_alpha_daily, pneumonia_base_daily_rate, push_clinical_shock_cuts,
-    sample_hawkes_events_piecewise, sample_piecewise_exp, sample_piecewise_recurrent,
+    safety_effect_baseline_annual_rate, sample_hawkes_events_piecewise, sample_piecewise_exp,
+    sample_piecewise_recurrent,
     sample_seasonal_recurrent, sigmoid, stroke_annual_rate, stroke_anticoag_log_hr,
     stroke_unobs_extra_v3, t2dm_annual_rate, ulcer_annual_rate, year_bin_age, AcuityTarget,
     AnticoagArm, CompetingRiskSummary, CompetingSegment, DeathModifier, HazardInterval, NsaidArm,
@@ -78,6 +80,23 @@ pub const NO_DAY: i32 = i32::MIN;
 /// Number of Rao-Blackwellized forward trajectories per person (with O(1) no-jump cache).
 const RB_TRAJECTORIES: usize = 128;
 
+/// Resolve human-friendly non-core safety outcome aliases to standard Athena SNOMED concept IDs.
+#[inline]
+pub fn safety_outcome_alias_cid(name: &str) -> Option<i32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "hypokalemia" => Some(437_833),
+        "hyponatremia" => Some(435_515),
+        "hyperkalemia" => Some(434_610),
+        "cough" => Some(254_761),
+        "angioedema" => Some(432_791),
+        "aki" | "acute_kidney_injury" => Some(197_320),
+        "gout" => Some(440_674),
+        "hypotension" => Some(317_002),
+        "syncope" => Some(4_206_148),
+        _ => None,
+    }
+}
+
 /// Supported exact-oracle target outcomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OracleOutcome {
@@ -87,11 +106,13 @@ pub enum OracleOutcome {
     Chf,
     Ckd,
     Dementia,
+    Pneumonia,
     Sepsis,
     Nausea,
     Death,
     NegativeControl(usize),
     CustomTco(usize),
+    SafetyEffect(i32),
 }
 
 impl OracleOutcome {
@@ -104,9 +125,10 @@ impl OracleOutcome {
             "chf" | "heart_failure" | "congestive_heart_failure" | "316139" => Ok(Self::Chf),
             "ckd" | "chronic_kidney_disease" | "46271022" => Ok(Self::Ckd),
             "dementia" | "4182210" => Ok(Self::Dementia),
+            "pneumonia" | "255848" => Ok(Self::Pneumonia),
             "sepsis" | "132797" => Ok(Self::Sepsis),
             "nausea" | "31967" => Ok(Self::Nausea),
-            "death" | "all_cause_death" | "mortality" => Ok(Self::Death),
+            "death" | "all_cause_death" | "mortality" | "0" => Ok(Self::Death),
             other => {
                 if let Some(rest) = other.strip_prefix("negative_control:") {
                     let idx: usize = rest
@@ -126,8 +148,9 @@ impl OracleOutcome {
                 }
                 Err(format!(
                     "unsupported oracle outcome '{name}'; expected 'gi_bleed', 'stroke', 'ami', \
-                     'chf', 'ckd', 'dementia', 'sepsis', 'nausea', 'death', \
-                     'negative_control:<0..{}>', 'custom_tco:<name>', or a valid outcome concept_id",
+                     'chf', 'ckd', 'dementia', 'pneumonia', 'sepsis', 'nausea', 'death', \
+                     'negative_control:<0..{}>', 'custom_tco:<name>', a configured safety effect \
+                     outcome, or a valid outcome concept_id",
                     MAX_NEGATIVE_CONTROLS - 1
                 ))
             }
@@ -154,15 +177,21 @@ impl OracleOutcome {
                     .collect::<Vec<_>>()
             ));
         }
+        if let Some(cid) = safety_outcome_alias_cid(&lower) {
+            if has_non_core_safety_effect(spec, cid) {
+                return Ok(Self::SafetyEffect(cid));
+            }
+        }
         if let Ok(cid) = lower.parse::<i32>() {
             if !matches!(
                 cid,
-                COND_GIBLEED
+                0 | COND_GIBLEED
                     | COND_STROKE
                     | COND_AMI
                     | COND_CHF
                     | COND_CKD
                     | COND_DEMENTIA
+                    | COND_PNEUMONIA
                     | COND_SEPSIS
                     | COND_NAUSEA
             ) {
@@ -173,6 +202,9 @@ impl OracleOutcome {
                     .position(|t| t.outcome_concept_id == cid)
                 {
                     return Ok(Self::CustomTco(idx));
+                }
+                if has_non_core_safety_effect(spec, cid) {
+                    return Ok(Self::SafetyEffect(cid));
                 }
                 if let Some(ref custom_ncs) = spec.clinical.negative_control_concepts {
                     if let Some(idx) = custom_ncs.iter().position(|&c| c == cid) {
@@ -193,7 +225,9 @@ impl OracleOutcome {
             Self::Chf => Some(COND_CHF),
             Self::Ckd => Some(COND_CKD),
             Self::Dementia => Some(COND_DEMENTIA),
+            Self::Pneumonia => Some(COND_PNEUMONIA),
             Self::Nausea => Some(COND_NAUSEA),
+            Self::SafetyEffect(cid) => Some(cid),
             Self::Sepsis | Self::NegativeControl(_) | Self::CustomTco(_) => None,
         }
     }
@@ -524,6 +558,7 @@ struct ForwardState<'a> {
     custom_tco_tx_start: i32,
     acuity_starts: &'a [i32],
     active_effect_ings: &'a [i32],
+    has_copd: bool,
     ou_chain: Option<&'a AdaptedOuChain>,
     death_mods: Vec<DeathModifier>,
 }
@@ -584,7 +619,11 @@ fn build_competing_segments(
     let u_unobs = u_unobs_4[0];
     if matches!(
         outcome,
-        OracleOutcome::GiBleed | OracleOutcome::Stroke | OracleOutcome::Ami | OracleOutcome::Chf
+        OracleOutcome::GiBleed
+            | OracleOutcome::Stroke
+            | OracleOutcome::Ami
+            | OracleOutcome::Chf
+            | OracleOutcome::Pneumonia
     ) {
         for &a in state.acuity_starts {
             push_cut(a);
@@ -740,7 +779,13 @@ fn build_competing_segments(
                 push_cut(e);
             }
         }
-        OracleOutcome::Sepsis | OracleOutcome::NegativeControl(_) | OracleOutcome::Death => {}
+        OracleOutcome::SafetyEffect(_) => {
+            push_cut(age_gate_day(birth_day, 18.0));
+        }
+        OracleOutcome::Pneumonia
+        | OracleOutcome::Sepsis
+        | OracleOutcome::NegativeControl(_)
+        | OracleOutcome::Death => {}
     }
     if !spec.clinical.calendar_shocks.is_empty() {
         let mut shock_cuts = Vec::new();
@@ -759,10 +804,12 @@ fn build_competing_segments(
             }
             OracleOutcome::Chf
             | OracleOutcome::Ckd
+            | OracleOutcome::Pneumonia
             | OracleOutcome::Sepsis
             | OracleOutcome::Nausea
             | OracleOutcome::NegativeControl(_)
             | OracleOutcome::CustomTco(_)
+            | OracleOutcome::SafetyEffect(_)
             | OracleOutcome::Death => {}
         }
         for d in shock_cuts {
@@ -1033,6 +1080,15 @@ fn build_competing_segments(
                         0.0
                     }
                 }
+                OracleOutcome::Pneumonia => {
+                    pneumonia_base_daily_rate(u, age, state.has_copd, spec)
+                        * DAYS_PER_YEAR
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Pneumonia,
+                            is_in_acuity_window(state.acuity_starts, s_i),
+                        )
+                        * active_effect_mult(spec, state.active_effect_ings, COND_PNEUMONIA)
+                }
                 OracleOutcome::Sepsis => 0.0,
                 OracleOutcome::NegativeControl(nc_idx) => negative_control_annual_rate_v3(
                     nc_idx,
@@ -1042,6 +1098,18 @@ fn build_competing_segments(
                     u_unobs_4,
                     spec,
                 ),
+                OracleOutcome::SafetyEffect(cid) => {
+                    if s_i < age18_d {
+                        0.0
+                    } else {
+                        safety_effect_baseline_annual_rate(
+                            safety_effect_base_rate(spec, cid),
+                            age.max(18.0),
+                            care_seeking,
+                            u[4],
+                        ) * active_effect_mult(spec, state.active_effect_ings, cid)
+                    }
+                }
                 OracleOutcome::CustomTco(tco_idx) => {
                     if s_i < age18_d {
                         0.0
@@ -1549,12 +1617,14 @@ fn eval_one_impl(
         OracleOutcome::Ckd => has_ckd,
         OracleOutcome::Dementia => has_dementia,
         OracleOutcome::Nausea => has_nausea,
+        OracleOutcome::Pneumonia => false,
         OracleOutcome::Sepsis => false,
         OracleOutcome::GiBleed => prior_gi_count >= 3,
         OracleOutcome::NegativeControl(nc_idx) => has_prior_nc || nc_idx >= effective_nc_len,
         OracleOutcome::CustomTco(tco_idx) => {
             has_prior_nc || tco_idx >= spec.clinical.custom_tcos.len()
         }
+        OracleOutcome::SafetyEffect(cid) => has_prior_nc || !has_non_core_safety_effect(spec, cid),
         OracleOutcome::Death => false,
     };
 
@@ -2037,6 +2107,15 @@ fn eval_one_impl(
                     0.0
                 }
             }
+            OracleOutcome::Pneumonia => {
+                pneumonia_base_daily_rate(u, age_t0, has_copd, spec)
+                    * DAYS_PER_YEAR
+                    * acuity_hazard_multiplier(
+                        AcuityTarget::Pneumonia,
+                        is_in_acuity_window(&active_pre_acuity, eff_t0),
+                    )
+                    * active_effect_mult(spec, &eff_active_ings, COND_PNEUMONIA)
+            }
             OracleOutcome::Sepsis => {
                 let pending_r = pending_sepsis_jumps
                     .first()
@@ -2067,6 +2146,18 @@ fn eval_one_impl(
             }
             OracleOutcome::NegativeControl(nc_idx) => {
                 negative_control_annual_rate_v3(nc_idx, age_t0, care_seeking, u, u_unobs_4, spec)
+            }
+            OracleOutcome::SafetyEffect(cid) => {
+                if eff_t0 < age18_d {
+                    0.0
+                } else {
+                    safety_effect_baseline_annual_rate(
+                        safety_effect_base_rate(spec, cid),
+                        age_t0.max(18.0),
+                        care_seeking,
+                        u[4],
+                    ) * active_effect_mult(spec, &eff_active_ings, cid)
+                }
             }
             OracleOutcome::CustomTco(tco_idx) => {
                 if eff_t0 < age18_d {
@@ -2164,6 +2255,7 @@ fn eval_one_impl(
         custom_tco_tx_start: base_custom_tx_start,
         acuity_starts: &active_pre_acuity,
         active_effect_ings: &eff_active_ings,
+        has_copd,
         ou_chain: None,
         death_mods: base_death_mods.clone(),
     };
@@ -3682,6 +3774,7 @@ fn eval_one_impl(
                 custom_tco_tx_start: custom_tx_start,
                 acuity_starts: &traj_acuity,
                 active_effect_ings: &eff_active_ings,
+                has_copd,
                 ou_chain: traj_ou.as_ref(),
                 death_mods,
             };
@@ -4006,9 +4099,11 @@ pub fn true_structural_hr(
         | (OracleOutcome::Chf, _, _)
         | (OracleOutcome::Ckd, _, _)
         | (OracleOutcome::Dementia, _, _)
+        | (OracleOutcome::Pneumonia, _, _)
         | (OracleOutcome::Sepsis, _, _)
         | (OracleOutcome::Nausea, _, _)
-        | (OracleOutcome::CustomTco(_), _, _) => 0.0,
+        | (OracleOutcome::CustomTco(_), _, _)
+        | (OracleOutcome::SafetyEffect(_), _, _) => 0.0,
         _ => {
             return Err(format!(
                 "unsupported treatment contrast ({treat_1} vs {treat_0}) for outcome '{outcome_name}'"

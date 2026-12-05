@@ -49,7 +49,7 @@ from omopsim.oracle.phenotype import (
 from omopsim.oracle.sccs import SccsTruthReport, compute_true_irr
 
 _PRIMARY_OUTCOME_CIDS: frozenset[int] = frozenset(
-    {192671, 443454, 312327, 316139, 46271022, 4182210, 132797, 31967}
+    {0, 192671, 443454, 312327, 316139, 46271022, 4182210, 255848, 132797, 31967}
 )
 
 __all__ = [
@@ -198,6 +198,9 @@ class OracleHandle:
     _custom_tco_outcome_ids_cache: frozenset[int] | None = field(
         default=None, init=False, repr=False, compare=False, hash=False
     )
+    _safety_effect_outcome_ids_cache: frozenset[int] | None = field(
+        default=None, init=False, repr=False, compare=False, hash=False
+    )
 
     @classmethod
     def open(cls, path: str | Path) -> OracleHandle:
@@ -304,6 +307,26 @@ class OracleHandle:
         object.__setattr__(self, "_custom_tco_outcome_ids_cache", frozen)
         return frozen
 
+    def _safety_effect_outcome_ids(self) -> frozenset[int]:
+        """Return cached set of non-core ``outcome_concept_id`` values in ``clinical.effects``."""
+        if self._safety_effect_outcome_ids_cache is not None:
+            return self._safety_effect_outcome_ids_cache
+        try:
+            spec = json.loads(self.spec_json())
+        except Exception:
+            spec = {}
+        raw_effs = spec.get("clinical", {}).get("effects", ()) if isinstance(spec, dict) else ()
+        cids: set[int] = set()
+        if isinstance(raw_effs, list):
+            for eff in raw_effs:
+                if isinstance(eff, dict) and isinstance(eff.get("outcome_concept_id"), int):
+                    cid = int(eff["outcome_concept_id"])
+                    if cid not in _PRIMARY_OUTCOME_CIDS:
+                        cids.add(cid)
+        frozen = frozenset(cids)
+        object.__setattr__(self, "_safety_effect_outcome_ids_cache", frozen)
+        return frozen
+
     def _normalize_native_outcome(self, outcome: int | str) -> str:
         """Map dynamic negative-control concept IDs to ``negative_control:<idx>``.
 
@@ -316,6 +339,7 @@ class OracleHandle:
             if (
                 outcome not in _PRIMARY_OUTCOME_CIDS
                 and outcome not in self._custom_tco_outcome_ids()
+                and outcome not in self._safety_effect_outcome_ids()
             ):
                 nc_pool = self.negative_control_concepts()
                 try:
@@ -331,7 +355,11 @@ class OracleHandle:
         low = outcome.strip().lower()
         if low.isascii() and low.isdigit():
             cid = int(low)
-            if cid not in _PRIMARY_OUTCOME_CIDS and cid not in self._custom_tco_outcome_ids():
+            if (
+                cid not in _PRIMARY_OUTCOME_CIDS
+                and cid not in self._custom_tco_outcome_ids()
+                and cid not in self._safety_effect_outcome_ids()
+            ):
                 nc_pool = self.negative_control_concepts()
                 try:
                     idx = nc_pool.index(cid)

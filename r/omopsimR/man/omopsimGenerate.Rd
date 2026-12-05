@@ -21,7 +21,8 @@ omopsimGenerate(
   threads = NULL,
   configPath = NULL,
   format = c("duckdb", "parquet"),
-  dbPath = NULL
+  dbPath = NULL,
+  effects = NULL
 )
 }
 \arguments{
@@ -64,6 +65,11 @@ with \code{configPath}).}
 \item{format}{Output format: \code{"duckdb"} (default) or \code{"parquet"}.}
 
 \item{dbPath}{Optional destination path for the \code{.duckdb} file.}
+
+\item{effects}{Optional declarative drug-to-outcome causal effects (\code{data.frame} or list of
+lists with \code{drug}/\code{ingredient_concept_id}, \code{outcome}/\code{outcome_concept_id},
+\code{hr}/\code{log_hr}, and optional \code{baseline_annual_rate}). Cannot be combined with
+\code{configPath}.}
 }
 \value{
 An S3 \code{omopsim_dataset} object.

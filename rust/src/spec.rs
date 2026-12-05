@@ -73,6 +73,10 @@ pub struct PathwayOverrideSpec {
     pub confounding_strength: Option<f64>,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DrugUtilizationSpec {
     #[serde(default)]
@@ -89,6 +93,8 @@ pub struct DrugUtilizationSpec {
     pub stockpiling_prob: f64,
     #[serde(default = "default_one")]
     pub gap_noise_scale: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub htn_discontinuation_annual_rate: f64,
 }
 
 impl Default for DrugUtilizationSpec {
@@ -101,6 +107,7 @@ impl Default for DrugUtilizationSpec {
             statin_titration_prob: 0.0,
             stockpiling_prob: 0.0,
             gap_noise_scale: 1.0,
+            htn_discontinuation_annual_rate: 0.0,
         }
     }
 }
@@ -714,6 +721,14 @@ impl SimulationSpec {
                     .to_string(),
             );
         }
+        if !dus.htn_discontinuation_annual_rate.is_finite()
+            || !(0.0..=5.0).contains(&dus.htn_discontinuation_annual_rate)
+        {
+            return Err(
+                "clinical.drug_utilization.htn_discontinuation_annual_rate must be finite and in [0.0, 5.0]"
+                    .to_string(),
+            );
+        }
         let sc = &self.clinical.sccs;
         if !sc.true_irr.is_finite() || !(0.05..=50.0).contains(&sc.true_irr) {
             return Err("clinical.sccs.true_irr must be finite and in [0.05, 50.0]".to_string());
@@ -941,21 +956,11 @@ impl SimulationSpec {
                 ));
             }
             if let Some(r) = eff.baseline_annual_rate {
-                if !r.is_finite() || !(0.0..=5.0).contains(&r) {
+                if !r.is_finite() || r <= 0.0 || r > 5.0 {
                     return Err(format!(
-                        "clinical.effects baseline_annual_rate must be finite and in [0, 5], got {r}"
+                        "clinical.effects baseline_annual_rate must be finite and in (0, 5], got {r}"
                     ));
                 }
-            }
-            if !crate::biology::is_core_effect_outcome(eff.outcome_concept_id)
-                && eff.log_hr < -1e-12
-            {
-                return Err(format!(
-                    "clinical.effects protective log_hr ({}) is only supported for core \
-                     hazard-modeled outcomes (AMI, CHF, Stroke, CKD, GI Bleed, Pneumonia, \
-                     Dementia, Nausea, Death); non-core safety outcome {} requires log_hr >= 0",
-                    eff.log_hr, eff.outcome_concept_id
-                ));
             }
         }
         if !self.clinical.unmeasured_confounding.is_finite()

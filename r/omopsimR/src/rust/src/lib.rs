@@ -8,7 +8,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use _native::core_vocab::core_vocab_content_sha256;
-use _native::network::generate_network;
+use _native::network::generate_network_with_effects;
 use _native::oracle::{evaluate_marginal_effect, evaluate_risk_batch, true_structural_hr};
 use _native::oracle_prep::{
     normalize_outcome_name, prepare_oracle_cohort_from_parquet, read_oracle_metadata,
@@ -17,7 +17,7 @@ use _native::pipeline::{
     finalize_and_generate, load_spec_from_config_file, run_with_threads, GenerationSummary,
 };
 use _native::presets::default_simulation_spec;
-use _native::spec::DEFAULT_DGP_VERSION;
+use _native::spec::{DrugOutcomeEffectSpec, DEFAULT_DGP_VERSION};
 use extendr_api::prelude::*;
 use extendr_api::Result;
 
@@ -115,6 +115,16 @@ fn rust_info() -> Result<List> {
     ))
 }
 
+fn parse_effects_arg(effects_json: Nullable<String>) -> Result<Vec<DrugOutcomeEffectSpec>> {
+    match effects_json {
+        Nullable::NotNull(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Vec<DrugOutcomeEffectSpec>>(&raw)
+                .map_err(|e| to_err(format!("invalid `effects` specification: {e}")))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Generate a synthetic OMOP CDM Parquet dataset directly from preset arguments.
 #[allow(clippy::too_many_arguments)]
 #[extendr]
@@ -133,6 +143,7 @@ fn rust_generate_from_preset(
     write_oracle: bool,
     allow_int64_keys: bool,
     threads: Nullable<i32>,
+    effects_json: Nullable<String>,
 ) -> Result<List> {
     if n <= 0 {
         return Err(to_err("`n` must be a positive integer."));
@@ -154,8 +165,9 @@ fn rust_generate_from_preset(
 
     let num_threads = effective_threads(parse_threads_arg(threads)?);
     let athena_path = parse_optional_path(athena_dir);
+    let effects = parse_effects_arg(effects_json)?;
 
-    let spec = default_simulation_spec(
+    let mut spec = default_simulation_spec(
         n as usize,
         site,
         cdm_version,
@@ -169,6 +181,10 @@ fn rust_generate_from_preset(
         allow_int64_keys,
     )
     .map_err(to_err)?;
+    if !effects.is_empty() {
+        spec.clinical.effects = effects;
+        spec.validate().map_err(to_err)?;
+    }
 
     let summary = finalize_and_generate(
         spec,
@@ -221,6 +237,7 @@ fn rust_generate_network(
     athena_dir: Nullable<String>,
     write_oracle: bool,
     threads: Nullable<i32>,
+    effects_json: Nullable<String>,
 ) -> Result<List> {
     if bg_cloud < 0 {
         return Err(to_err("`background_cloud` must be a non-negative integer."));
@@ -239,8 +256,9 @@ fn rust_generate_network(
 
     let num_threads = effective_threads(parse_threads_arg(threads)?);
     let athena_path = parse_optional_path(athena_dir);
+    let effects = parse_effects_arg(effects_json)?;
 
-    let summary = generate_network(
+    let summary = generate_network_with_effects(
         Path::new(root_dir),
         &sites,
         &counts_usize,
@@ -255,6 +273,7 @@ fn rust_generate_network(
         write_oracle,
         Some("parquet"),
         num_threads,
+        &effects,
     )
     .map_err(to_err)?;
 

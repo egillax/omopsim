@@ -18,7 +18,8 @@ omopsimNetwork(
   backgroundCloud = 1500L,
   athenaDir = NULL,
   oracle = TRUE,
-  threads = NULL
+  threads = NULL,
+  effects = NULL
 )
 }
 \arguments{
@@ -49,6 +50,11 @@ or non-negative base-10 digit string up to \code{2^64 - 1}).}
 \item{oracle}{Whether to generate each site's isolated \verb{oracle/} sidecar.}
 
 \item{threads}{Optional Rayon worker thread count per site.}
+
+\item{effects}{Optional declarative drug-to-outcome causal effects (\code{data.frame} or list of
+lists with \code{drug}/\code{ingredient_concept_id}, \code{outcome}/\code{outcome_concept_id},
+\code{hr}/\code{log_hr}, and optional \code{baseline_annual_rate}) applied consistently across
+all sites.}
 }
 \value{
 An S3 \code{omopsim_network} object containing \verb{$root_dir}, \verb{$mode}, \verb{$format},

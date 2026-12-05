@@ -404,4 +404,73 @@ test_that("declarative clinical.effects work through configPath, omopsimTrueHr, 
   expect_lt(me$marginal_rd, 0)
   expect_gt(me$pseudo_true_marginal_cox_hr, 0.78)
   expect_lt(me$pseudo_true_marginal_cox_hr, 0.90)
+
+  # First-class native R `effects` API (zero JSON surgery!) on both omopsimGenerate & omopsimNetwork
+  eff_df <- data.frame(
+    drug = c("hydrochlorothiazide", "hydrochlorothiazide", "lisinopril", "hydrochlorothiazide"),
+    outcome = c("ami", "hypokalemia", "cough", "death"),
+    hr = c(0.84, 2.80, 1.35, 0.85),
+    baseline_annual_rate = c(NA_real_, 0.015, 0.020, NA_real_),
+    stringsAsFactors = FALSE
+  )
+  ds_nat <- omopsimGenerate(
+    outDir = file.path(td, "native_eff"),
+    n = 80L,
+    site = "ehr",
+    seed = 2020L,
+    format = "parquet",
+    threads = 1L,
+    effects = eff_df
+  )
+  expect_equal(omopsimTrueHr(ds_nat, "ami", "hydrochlorothiazide", "lisinopril"), 0.84, tolerance = 1e-12)
+  expect_equal(omopsimTrueHr(ds_nat, "hypokalemia", "hydrochlorothiazide", "lisinopril"), 2.80, tolerance = 1e-12)
+  expect_equal(omopsimTrueHr(ds_nat, "cough", "hydrochlorothiazide", "lisinopril"), 1.0 / 1.35, tolerance = 1e-12)
+  expect_error(
+    omopsimTrueHr(ds_nat, 0L, "hydrochlorothiazide", "lisinopril"),
+    "all-cause 'death'"
+  )
+  me_death_0 <- omopsimMarginalEffect(
+    ds_nat, coh,
+    outcome = 0L,
+    treat1 = "hydrochlorothiazide",
+    treat0 = "lisinopril",
+    horizonDays = 1095,
+    threads = 1L
+  )
+  me_death_str <- omopsimMarginalEffect(
+    ds_nat, coh,
+    outcome = "death",
+    treat1 = "hydrochlorothiazide",
+    treat0 = "lisinopril",
+    horizonDays = 1095,
+    threads = 1L
+  )
+  expect_equal(me_death_0$marginal_rd, me_death_str$marginal_rd, tolerance = 1e-12)
+  expect_lt(me_death_0$marginal_rd, 0)
+
+  me_hypok <- omopsimMarginalEffect(
+    ds_nat, coh,
+    outcome = "hypokalemia",
+    treat1 = "hydrochlorothiazide",
+    treat0 = "lisinopril",
+    horizonDays = 1095,
+    threads = 1L
+  )
+  expect_gt(me_hypok$marginal_rd, 0)
+  expect_gt(me_hypok$pseudo_true_marginal_cox_hr, 2.3)
+
+  net_eff <- omopsimNetwork(
+    outDir = file.path(td, "net_eff"),
+    sites = c("eu_gp", "hospital_ehr"),
+    nPerSite = 40L,
+    format = "parquet",
+    seed = 2021L,
+    threads = 1L,
+    effects = list(
+      list(drug = "hydrochlorothiazide", outcome = "ami", hr = 0.84),
+      list(drug = "hydrochlorothiazide", outcome = "hypokalemia", hr = 2.80, baseline_annual_rate = 0.015)
+    )
+  )
+  expect_equal(omopsimTrueHr(net_eff$sites$eu_gp, "ami", "hydrochlorothiazide", "lisinopril"), 0.84, tolerance = 1e-12)
+  expect_equal(omopsimTrueHr(net_eff$sites$hospital_ehr, "hypokalemia", "hydrochlorothiazide", "lisinopril"), 2.80, tolerance = 1e-12)
 })

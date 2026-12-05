@@ -91,9 +91,15 @@ seed = 42
     ami_eff = next(e for e in clin_upd.effects if e.outcome_concept_id == 312_327)
     assert math.isclose(math.exp(ami_eff.log_hr), 0.75, rel_tol=1e-12)
 
-    # Rejects protective HR on non-core safety outcomes, invalid names, and ambiguous hr+log_hr
-    with pytest.raises(osim.SpecificationError, match="Protective log_hr"):
-        osim.DrugOutcomeEffect.from_hr("hydrochlorothiazide", "hypokalemia", hr=0.5)
+    # Protective HRs are supported on non-core safety outcomes (explicit Layer-1 baseline hazard)
+    prot_eff = osim.DrugOutcomeEffect.from_hr("hydrochlorothiazide", "hypokalemia", hr=0.5)
+    assert math.isclose(math.exp(prot_eff.log_hr), 0.5, rel_tol=1e-12)
+
+    # Rejects invalid baseline rates, invalid names, and ambiguous hr+log_hr
+    with pytest.raises(osim.SpecificationError, match="baseline_annual_rate"):
+        osim.DrugOutcomeEffect.from_hr(
+            "hydrochlorothiazide", "hypokalemia", hr=2.0, baseline_annual_rate=0.0
+        )
     with pytest.raises(osim.SpecificationError, match="Provide exactly one"):
         osim.DrugOutcomeEffect.from_hr("hctz", "ami", hr=0.84, log_hr=-0.17)
     with pytest.raises(osim.SpecificationError, match="Unknown drug"):
@@ -148,8 +154,8 @@ def test_legend_htn_oracle_calibration_counterfactuals_and_confounding(tmp_path:
             )
         )
         ami_map: dict[int, date] = {}
-        hypok_set: set[int] = set()
-        cough_set: set[int] = set()
+        hypok_map: dict[int, date] = {}
+        cough_map: dict[int, date] = {}
         for pid, cid, od in zip(
             d_tbl["person_id"].to_pylist(),
             d_tbl["condition_concept_id"].to_pylist(),
@@ -161,9 +167,13 @@ def test_legend_htn_oracle_calibration_counterfactuals_and_confounding(tmp_path:
                 if prev is None or od < prev:
                     ami_map[int(pid)] = od
             elif int(cid) == 437_833:
-                hypok_set.add(int(pid))
+                prev = hypok_map.get(int(pid))
+                if prev is None or od < prev:
+                    hypok_map[int(pid)] = od
             elif int(cid) == 254_761:
-                cough_set.add(int(pid))
+                prev = cough_map.get(int(pid))
+                if prev is None or od < prev:
+                    cough_map[int(pid)] = od
 
         hctz_pids: list[int] = []
         hctz_dates: list[date] = []
@@ -266,14 +276,84 @@ def test_legend_htn_oracle_calibration_counterfactuals_and_confounding(tmp_path:
             f"got {crude_rr:.3f}"
         )
 
-        # 6. Non-core safety outcomes via Poisson superposition fire strictly on exposed arm
-        hctz_hypok = sum(1 for p in hctz_pids if p in hypok_set)
-        acei_hypok = sum(1 for p in acei_pids if p in hypok_set)
-        assert hctz_hypok >= 30 and acei_hypok == 0
+        # 6. Non-core safety outcomes have explicit Layer-1 baseline hazards + exact Oracle HR
+        assert oracle.true_hr("hypokalemia", "hydrochlorothiazide", "lisinopril") == pytest.approx(
+            2.80, rel=1e-12
+        )
+        assert oracle.true_hr("cough", "hydrochlorothiazide", "lisinopril") == pytest.approx(
+            1.0 / 1.50, rel=1e-12
+        )
 
-        acei_cough = sum(1 for p in acei_pids if p in cough_set)
-        hctz_cough = sum(1 for p in hctz_pids if p in cough_set)
-        assert acei_cough >= 20 and hctz_cough == 0
+        # Strictly incident post-index 3-year safety events + exact Oracle risk calibration
+        for outcome_name, omap, expect_ratio in (
+            ("hypokalemia", hypok_map, ("hctz_higher", 1.8)),
+            ("cough", cough_map, ("acei_higher", 1.15)),
+        ):
+            arm_rates: dict[str, tuple[int, int]] = {}
+            for arm_key, pids, dates in (
+                ("hctz", hctz_pids, hctz_dates),
+                ("acei", acei_pids, acei_dates),
+            ):
+                inc_pids: list[int] = []
+                inc_dates: list[date] = []
+                inc_y: list[float] = []
+                for p, dt in zip(pids, dates, strict=True):
+                    od = omap.get(p)
+                    if od is not None and od <= dt:
+                        continue
+                    inc_pids.append(p)
+                    inc_dates.append(dt)
+                    inc_y.append(
+                        1.0 if (od is not None and dt < od <= dt + timedelta(days=1095)) else 0.0
+                    )
+                coh_inc = pa.table(
+                    {
+                        "person_id": pa.array(inc_pids, type=pa.int64()),
+                        "cohort_start_date": pa.array(inc_dates, type=pa.date32()),
+                    }
+                )
+                pred_s = oracle.predict_risk(coh_inc, outcome_name, horizon_days=1095.0)[
+                    "true_risk"
+                ].to_numpy()
+                p_mean = float(np.mean(pred_s))
+                y_mean = float(np.mean(inc_y))
+                se = math.sqrt(p_mean * (1.0 - p_mean) / len(pred_s))
+                assert abs(y_mean - p_mean) / se < 3.5, (
+                    f"{arm_key} {outcome_name} calibration drift: "
+                    f"obs={y_mean:.4f}, pred={p_mean:.4f}, se={se:.4f}"
+                )
+                arm_rates[arm_key] = (int(sum(inc_y)), len(inc_pids))
+
+            h_ev, h_n = arm_rates["hctz"]
+            a_ev, a_n = arm_rates["acei"]
+            direction, min_mult = expect_ratio
+            if direction == "hctz_higher":
+                assert h_ev >= 25 and a_ev >= 10
+                assert (h_ev / h_n) > min_mult * (a_ev / a_n)
+            else:
+                assert a_ev >= 25 and h_ev >= 10
+                assert (a_ev / a_n) > min_mult * (h_ev / h_n)
+
+        # Exact Oracle marginal_effect works directly on non-core safety outcomes!
+        hypok_me = oracle.marginal_effect(
+            all_coh,
+            outcome="hypokalemia",
+            treat_1="hydrochlorothiazide",
+            treat_0="lisinopril",
+            horizon_days=1095.0,
+        )
+        assert hypok_me.marginal_rd > 0.0
+        assert 2.5 < hypok_me.pseudo_true_marginal_cox_hr < 3.1
+
+        cough_me = oracle.marginal_effect(
+            all_coh,
+            outcome="cough",
+            treat_1="hydrochlorothiazide",
+            treat_0="lisinopril",
+            horizon_days=1095.0,
+        )
+        assert cough_me.marginal_rd < 0.0
+        assert 0.58 < cough_me.pseudo_true_marginal_cox_hr < 0.76
 
 
 def test_drug_effects_isolation_ckd_death_and_tier1_athena_safety_dqd(tmp_path: Path) -> None:
@@ -316,3 +396,68 @@ def test_drug_effects_isolation_ckd_death_and_tier1_athena_safety_dqd(tmp_path: 
     )
     assert dm.marginal_rd < 0.0
     assert 0.72 < dm.pseudo_true_marginal_cox_hr < 0.88
+
+    # 3. Pneumonia Oracle support + Stage-3 CKD renal channeling under NonlinearHazardConfig
+    nl_clin = (
+        osim.ClinicalModel.general_population(
+            baseline_hazard_multiplier=1.5,
+            background_cloud_size=0,
+            nonlinear_hazards=osim.NonlinearHazardConfig.default_coupled(),
+            drug_utilization=osim.DrugUtilizationConfig.realistic(
+                htn_discontinuation_annual_rate=0.35
+            ),
+        )
+        .with_effect("lisinopril", "pneumonia", hr=0.75)
+        .with_effect("hydrochlorothiazide", "ami", hr=0.84)
+    )
+    r_nl = osim.Simulation(
+        osim.Population(n=8_000, calendar=("2016-01-01", "2024-12-31")),
+        nl_clin,
+        site,
+        seed=93,
+    ).generate(tmp_path / "nl_ckd", oracle=True)
+    assert r_nl.oracle is not None
+    assert r_nl.oracle.true_hr("pneumonia", "lisinopril", "hydrochlorothiazide") == pytest.approx(
+        0.75, rel=1e-12
+    )
+    # Verify prior CKD genuinely channels HTN initiators toward ACEi over HCTZ under NL hazards
+    o_tbl = r_nl.oracle.disease_onset_table()
+    ckd_map: dict[int, date] = {}
+    for pid, cid, od in zip(
+        o_tbl["person_id"].to_pylist(),
+        o_tbl["condition_concept_id"].to_pylist(),
+        o_tbl["true_onset_date"].to_pylist(),
+        strict=True,
+    ):
+        if int(cid) == 46_271_022:
+            ckd_map[int(pid)] = od
+    t_tbl = r_nl.oracle.treatment_table()
+    ckd_acei = ckd_hctz = nockd_acei = nockd_hctz = htn_stopped = htn_total = 0
+    cal_end_d = date(2024, 12, 31)
+    for pid, ing, idx_d, stop_d in zip(
+        t_tbl["person_id"].to_pylist(),
+        t_tbl["ingredient_concept_id"].to_pylist(),
+        t_tbl["index_date"].to_pylist(),
+        t_tbl["stop_date"].to_pylist(),
+        strict=True,
+    ):
+        ing_i = int(ing)
+        if ing_i in (974_166, 1_308_216):
+            htn_total += 1
+            if stop_d < cal_end_d:
+                htn_stopped += 1
+            prior_ckd = (ckd_d := ckd_map.get(int(pid))) is not None and ckd_d <= idx_d
+            if prior_ckd:
+                if ing_i == 1_308_216:
+                    ckd_acei += 1
+                else:
+                    ckd_hctz += 1
+            elif ing_i == 1_308_216:
+                nockd_acei += 1
+            else:
+                nockd_hctz += 1
+    assert ckd_acei + ckd_hctz >= 50
+    # Prior CKD strongly increases ACEi share vs HCTZ (logit delta +1.55)
+    assert (ckd_acei / (ckd_acei + ckd_hctz)) > (nockd_acei / (nockd_acei + nockd_hctz)) + 0.15
+    # Optional HTN discontinuation genuinely terminates HTN spans before calendar end
+    assert htn_stopped / max(htn_total, 1) > 0.30
