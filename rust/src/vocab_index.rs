@@ -530,6 +530,16 @@ impl VocabIndex {
             .map_or(EventSeverity::AcuteOutpatient, |t| t.severity)
     }
 
+    /// Clinical care setting inferred for any SNOMED condition present in the background or NC index.
+    #[inline]
+    pub fn severity_for_concept(&self, concept_id: i32) -> EventSeverity {
+        self.bg_by_concept
+            .get(&concept_id)
+            .and_then(|&slot| self.background_cloud.get(slot))
+            .or_else(|| self.nc_sources.get(&concept_id))
+            .map_or(EventSeverity::AcuteOutpatient, |t| t.severity)
+    }
+
     /// Return `true` when `cid` is a Layer-1 pathway anchor condition or any of its loaded Athena
     /// descendants (enforces `(Pathway + Descendants) ∩ (BG/Clusters) = ∅`).
     #[inline]

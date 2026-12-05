@@ -427,6 +427,102 @@ where
     sample_piecewise_exp(rng, &intervals)
 }
 
+/// Return `true` when `outcome_cid` is one of the core hazard-modeled Layer-1 endpoints
+/// (`0` = all-cause mortality; or AMI, CHF, Stroke, CKD, GI Bleed, Pneumonia, Dementia, Nausea)
+/// that support exact multiplicative hazard scaling for both protective (`log_hr < 0`) and
+/// harmful (`log_hr > 0`) declarative drug effects.
+#[inline]
+pub fn is_core_effect_outcome(outcome_cid: i32) -> bool {
+    matches!(
+        outcome_cid,
+        0 | COND_AMI
+            | COND_CHF
+            | COND_STROKE
+            | COND_CKD
+            | COND_GIBLEED
+            | COND_PNEUMONIA
+            | COND_DEMENTIA
+            | COND_NAUSEA
+    )
+}
+
+#[inline]
+fn has_drug_effect_on(spec: &SimulationSpec, outcome_cid: i32) -> bool {
+    spec.clinical
+        .effects
+        .iter()
+        .any(|e| e.outcome_concept_id == outcome_cid && e.log_hr.abs() > 1e-12)
+}
+
+#[inline]
+fn push_drug_effect_cuts(
+    spec: &SimulationSpec,
+    treatments: &[LatentTreatment],
+    outcome_cid: i32,
+    cuts: &mut Vec<i32>,
+) {
+    if spec.clinical.effects.is_empty() {
+        return;
+    }
+    for eff in &spec.clinical.effects {
+        if eff.outcome_concept_id != outcome_cid || eff.log_hr.abs() <= 1e-12 {
+            continue;
+        }
+        for tx in treatments {
+            if tx.ingredient_concept_id == eff.ingredient_concept_id {
+                let s = tx.start_day.saturating_add(1);
+                let e = if tx.stop_exclusive {
+                    tx.stop_day
+                } else {
+                    tx.stop_day.saturating_add(1)
+                };
+                if e > s {
+                    cuts.push(s);
+                    cuts.push(e);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn drug_effect_hazard_mult(
+    spec: &SimulationSpec,
+    treatments: &[LatentTreatment],
+    outcome_cid: i32,
+    day: i32,
+) -> f64 {
+    if spec.clinical.effects.is_empty() {
+        return 1.0;
+    }
+    let mut sum_log_hr = 0.0;
+    for eff in &spec.clinical.effects {
+        if eff.outcome_concept_id != outcome_cid || eff.log_hr.abs() <= 1e-12 {
+            continue;
+        }
+        let active = treatments.iter().any(|tx| {
+            if tx.ingredient_concept_id != eff.ingredient_concept_id {
+                return false;
+            }
+            let s = tx.start_day.saturating_add(1);
+            let e = if tx.stop_exclusive {
+                tx.stop_day
+            } else {
+                tx.stop_day.saturating_add(1)
+            };
+            day >= s && day < e
+        });
+        if active {
+            sum_log_hr += eff.log_hr;
+        }
+    }
+    if sum_log_hr.abs() > 1e-12 {
+        sum_log_hr.exp()
+    } else {
+        1.0
+    }
+}
+
 /// Simulate Layer-1 strictly forward-in-time latent biology for a single person `person_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_latent_person(
@@ -644,9 +740,11 @@ pub fn simulate_latent_person(
         }
     }
 
-    // CKD elevated strictly for t >= t2dm_day (deferred to Stage 3b under nonlinear lab-coupled hazards)
+    // CKD elevated strictly for t >= t2dm_day (deferred to Stage 3b under nonlinear lab-coupled
+    // hazards or when a declarative drug effect targets CKD)
+    let has_ckd_eff = has_drug_effect_on(spec, COND_CKD);
     let mut ckd_day: Option<i32> = None;
-    if !nl.enabled {
+    if !nl.enabled && !has_ckd_eff {
         let ckd_cuts: Vec<i32> = t2dm_day.into_iter().collect();
         ckd_day = sample_pw(
             rng,
@@ -792,11 +890,15 @@ pub fn simulate_latent_person(
     // Aging / Charlson chronic conditions (Dementia gated by time-varying age >= 55!)
     let mut ag_cuts = Vec::new();
     push_clinical_shock_cuts(spec, "aging_dementia", &mut ag_cuts);
-    let dem_day = sample_pw(rng, age55_start, cal_end_excl, cal_start, birth_day, 55.0, &ag_cuts, |s, age| {
-        dementia_annual_rate(u, age, spec) * clinical_shock_multiplier(spec, "aging_dementia", s)
-    });
-    if let Some(d) = dem_day {
-        add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
+    let has_dem_eff = has_drug_effect_on(spec, COND_DEMENTIA);
+    let mut dem_day: Option<i32> = None;
+    if !has_dem_eff {
+        dem_day = sample_pw(rng, age55_start, cal_end_excl, cal_start, birth_day, 55.0, &ag_cuts, |s, age| {
+            dementia_annual_rate(u, age, spec) * clinical_shock_multiplier(spec, "aging_dementia", s)
+        });
+        if let Some(d) = dem_day {
+            add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
+        }
     }
     let malig_day = sample_pw(rng, adult_start, cal_end_excl, cal_start, birth_day, 18.0, &ag_cuts, |s, age| {
         malignancy_annual_rate(u, age, spec) * clinical_shock_multiplier(spec, "aging_dementia", s)
@@ -1325,14 +1427,33 @@ pub fn simulate_latent_person(
                 });
             }
             let nausea_rate = 0.11 * (0.25 * female_f + 0.25 * u[2] + 0.20 * u[4]).exp();
-            if let Some(nd) = sample_piecewise_exp(
-                rng,
-                &[HazardInterval {
-                    start_day: ad_start.saturating_add(1),
-                    end_day: ad_stop.saturating_add(1),
-                    annual_rate: nausea_rate,
-                }],
-            ) {
+            let mut nau_cuts = Vec::new();
+            push_drug_effect_cuts(spec, &treatments, COND_NAUSEA, &mut nau_cuts);
+            let nau_s = ad_start.saturating_add(1);
+            let nau_e = ad_stop.saturating_add(1);
+            let nau_day = if nau_cuts.is_empty() {
+                sample_piecewise_exp(
+                    rng,
+                    &[HazardInterval {
+                        start_day: nau_s,
+                        end_day: nau_e,
+                        annual_rate: nausea_rate,
+                    }],
+                )
+            } else {
+                let nau_pts = build_breakpoints(nau_s, nau_e, cal_start, &nau_cuts);
+                let mut nau_ints = Vec::with_capacity(nau_pts.len());
+                for win in nau_pts.windows(2) {
+                    nau_ints.push(HazardInterval {
+                        start_day: win[0],
+                        end_day: win[1],
+                        annual_rate: nausea_rate
+                            * drug_effect_hazard_mult(spec, &treatments, COND_NAUSEA, win[0]),
+                    });
+                }
+                sample_piecewise_exp(rng, &nau_ints)
+            };
+            if let Some(nd) = nau_day {
                 add_cond(&mut conditions, cal_end, birth_day, "depression_mental_health", COND_NAUSEA, nd, false, EventSeverity::AcuteOutpatient, false);
             }
         }
@@ -1438,6 +1559,7 @@ pub fn simulate_latent_person(
                 apply_rec(&mut conditions, &mut rec_rng, dneu, COND_DIAB_NEURO);
             }
         }
+        push_drug_effect_cuts(spec, &treatments, COND_CKD, &mut renal_cuts);
         ckd_day = sample_pw(
             rng,
             adult_start,
@@ -1447,12 +1569,89 @@ pub fn simulate_latent_person(
             18.0,
             &renal_cuts,
             |s, age| {
-                ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec) * renal_mult_at(s)
+                ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec)
+                    * renal_mult_at(s)
+                    * drug_effect_hazard_mult(spec, &treatments, COND_CKD, s)
             },
         );
         if let Some(d) = ckd_day {
             add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
             apply_rec(&mut conditions, &mut rec_rng, d, COND_CKD);
+        }
+    } else if has_ckd_eff {
+        let mut ckd_cuts: Vec<i32> = t2dm_day.into_iter().collect();
+        push_drug_effect_cuts(spec, &treatments, COND_CKD, &mut ckd_cuts);
+        ckd_day = sample_pw(
+            rng,
+            adult_start,
+            cal_end_excl,
+            cal_start,
+            birth_day,
+            18.0,
+            &ckd_cuts,
+            |s, age| {
+                ckd_annual_rate(u, age, t2dm_day.is_some_and(|td| s >= td), spec)
+                    * drug_effect_hazard_mult(spec, &treatments, COND_CKD, s)
+            },
+        );
+        if let Some(d) = ckd_day {
+            add_cond(&mut conditions, cal_end, birth_day, "cardiometabolic_renal", COND_CKD, d, true, EventSeverity::ChronicOutpatient, false);
+            if mean_rec_lag > 0.0 {
+                let lag = (rec_rng.next_exponential() * mean_rec_lag).round().min(1_095.0) as i32;
+                if let Some(last) = conditions.last_mut() {
+                    if last.concept_id == COND_CKD && last.onset_day == d {
+                        last.recognition_day = d.saturating_add(lag);
+                    }
+                }
+            }
+        }
+    }
+    if has_dem_eff {
+        let mut dem_cuts = Vec::new();
+        push_clinical_shock_cuts(spec, "aging_dementia", &mut dem_cuts);
+        push_drug_effect_cuts(spec, &treatments, COND_DEMENTIA, &mut dem_cuts);
+        dem_day = sample_pw(
+            rng,
+            age55_start,
+            cal_end_excl,
+            cal_start,
+            birth_day,
+            55.0,
+            &dem_cuts,
+            |s, age| {
+                dementia_annual_rate(u, age, spec)
+                    * clinical_shock_multiplier(spec, "aging_dementia", s)
+                    * drug_effect_hazard_mult(spec, &treatments, COND_DEMENTIA, s)
+            },
+        );
+        if let Some(d) = dem_day {
+            add_cond(&mut conditions, cal_end, birth_day, "aging_dementia", COND_DEMENTIA, d, true, EventSeverity::ChronicOutpatient, false);
+            let mut dem_rec = d;
+            if mean_rec_lag > 0.0 {
+                let lag = (rec_rng.next_exponential() * mean_rec_lag).round().min(1_095.0) as i32;
+                dem_rec = d.saturating_add(lag);
+                if let Some(last) = conditions.last_mut() {
+                    if last.concept_id == COND_DEMENTIA && last.onset_day == d {
+                        last.recognition_day = dem_rec;
+                    }
+                }
+            }
+            let dem_start = dem_rec + 14;
+            if dem_start <= cal_end {
+                let is_don = rng.next_bernoulli(0.65);
+                let dem_drug = if is_don { DRUG_DONEPEZIL } else { DRUG_MEMANTINE };
+                treatments.push(LatentTreatment {
+                    pathway: Cow::Borrowed("aging_dementia"),
+                    drug_concept_id: dem_drug.0,
+                    ingredient_concept_id: dem_drug.1,
+                    start_day: dem_start,
+                    stop_day: cal_end,
+                    stop_exclusive: false,
+                    days_supply: 30,
+                    true_propensity: Some(if is_don { 0.65 } else { 0.35 }),
+                    true_log_hr: 0.0,
+                });
+            }
         }
     }
 
@@ -1521,6 +1720,7 @@ pub fn simulate_latent_person(
     push_cvd_ou_cuts(age25_start, &mut ami_cuts);
     push_clinical_shock_cuts(spec, "cardiometabolic_renal", &mut ami_cuts);
     push_acuity_cuts(&mut ami_cuts);
+    push_drug_effect_cuts(spec, &treatments, COND_AMI, &mut ami_cuts);
     let ami_day = sample_pw(
         rng,
         age25_start,
@@ -1544,6 +1744,7 @@ pub fn simulate_latent_person(
                     AcuityTarget::Ami,
                     is_in_acuity_window(&acuity_starts, s),
                 )
+                * drug_effect_hazard_mult(spec, &treatments, COND_AMI, s)
         },
     );
     if let Some(d) = ami_day {
@@ -1567,6 +1768,7 @@ pub fn simulate_latent_person(
     // 4b. Congestive Heart Failure (elevated strictly for t >= ami_day!)
     let mut chf_cuts: Vec<i32> = ami_day.into_iter().collect();
     push_acuity_cuts(&mut chf_cuts);
+    push_drug_effect_cuts(spec, &treatments, COND_CHF, &mut chf_cuts);
     let chf_day = sample_pw(
         rng,
         adult_start,
@@ -1581,6 +1783,7 @@ pub fn simulate_latent_person(
                     AcuityTarget::Chf,
                     is_in_acuity_window(&acuity_starts, s),
                 )
+                * drug_effect_hazard_mult(spec, &treatments, COND_CHF, s)
         },
     );
     if let Some(d) = chf_day {
@@ -1645,6 +1848,7 @@ pub fn simulate_latent_person(
     push_cvd_ou_cuts(age25_start, &mut stroke_cuts);
     push_clinical_shock_cuts(spec, "afib_stroke", &mut stroke_cuts);
     push_acuity_cuts(&mut stroke_cuts);
+    push_drug_effect_cuts(spec, &treatments, COND_STROKE, &mut stroke_cuts);
     let stroke_day = sample_pw(
         rng,
         age25_start,
@@ -1702,6 +1906,7 @@ pub fn simulate_latent_person(
                     AcuityTarget::Stroke,
                     is_in_acuity_window(&acuity_starts, s),
                 )
+                * drug_effect_hazard_mult(spec, &treatments, COND_STROKE, s)
         },
     );
     if let Some(d) = stroke_day {
@@ -1731,6 +1936,7 @@ pub fn simulate_latent_person(
     }
     push_clinical_shock_cuts(spec, "oa_nsaid_gibleed", &mut gi_cuts);
     push_acuity_cuts(&mut gi_cuts);
+    push_drug_effect_cuts(spec, &treatments, COND_GIBLEED, &mut gi_cuts);
     let gi_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &gi_cuts);
     let mut gi_intervals = Vec::with_capacity(gi_pts.len());
     let base_cel_log_hr = gi_bleed_celecoxib_log_hr(spec);
@@ -1781,7 +1987,8 @@ pub fn simulate_latent_person(
                 * acuity_hazard_multiplier(
                     AcuityTarget::GiBleed,
                     is_in_acuity_window(&acuity_starts, s),
-                ),
+                )
+                * drug_effect_hazard_mult(spec, &treatments, COND_GIBLEED, s),
         });
     }
     let gi_bleed_days =
@@ -1820,6 +2027,7 @@ pub fn simulate_latent_person(
     let mut pneum_cuts: Vec<i32> = copd_day.into_iter().collect();
     push_clinical_shock_cuts(spec, "respiratory_infection", &mut pneum_cuts);
     push_acuity_cuts(&mut pneum_cuts);
+    push_drug_effect_cuts(spec, &treatments, COND_PNEUMONIA, &mut pneum_cuts);
     let pneum_pts = build_breakpoints(cal_start, cal_end_excl, cal_start, &pneum_cuts);
     let mut pneum_base_intervals = Vec::with_capacity(pneum_pts.len());
     for win in pneum_pts.windows(2) {
@@ -1838,7 +2046,8 @@ pub fn simulate_latent_person(
                 * acuity_hazard_multiplier(
                     AcuityTarget::Pneumonia,
                     is_in_acuity_window(&acuity_starts, s),
-                ),
+                )
+                * drug_effect_hazard_mult(spec, &treatments, COND_PNEUMONIA, s),
         });
     }
     let pneum_days = sample_hawkes_events_piecewise(
@@ -2289,6 +2498,75 @@ pub fn simulate_latent_person(
         }
     }
 
+    // 4j. Optional Declarative Non-Core Drug-Induced Safety Effects (exact Poisson superposition
+    // during active exposure `[tx.start_day + 1, tx_end_excl)` on isolated `BioDrugEffects` RNG)
+    if spec
+        .clinical
+        .effects
+        .iter()
+        .any(|e| !is_core_effect_outcome(e.outcome_concept_id) && e.log_hr > 1e-12)
+    {
+        for (eff_idx, eff) in spec.clinical.effects.iter().enumerate() {
+            if is_core_effect_outcome(eff.outcome_concept_id) || eff.log_hr <= 1e-12 {
+                continue;
+            }
+            let mut spans: Vec<(i32, i32)> = Vec::new();
+            for tx in &treatments {
+                if tx.ingredient_concept_id == eff.ingredient_concept_id {
+                    let s = tx.start_day.saturating_add(1).max(cal_start);
+                    let e = if tx.stop_exclusive {
+                        tx.stop_day
+                    } else {
+                        tx.stop_day.saturating_add(1)
+                    }
+                    .min(cal_end_excl);
+                    if e > s {
+                        spans.push((s, e));
+                    }
+                }
+            }
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_unstable();
+            let mut merged: Vec<HazardInterval> = Vec::with_capacity(spans.len());
+            let base_rate = eff.baseline_annual_rate.unwrap_or(0.0085);
+            let excess_rate = base_rate * (eff.log_hr.exp() - 1.0);
+            for (s, e) in spans {
+                if let Some(last) = merged.last_mut() {
+                    if s <= last.end_day {
+                        last.end_day = last.end_day.max(e);
+                        continue;
+                    }
+                }
+                merged.push(HazardInterval {
+                    start_day: s,
+                    end_day: e,
+                    annual_rate: excess_rate,
+                });
+            }
+            let mut eff_rng = Pcg64::for_person_feature(
+                spec.seed ^ ((eff_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                person_id as u64,
+                StreamDomain::Biology,
+                FeatureTag::BioDrugEffects,
+            );
+            if let Some(ev_day) = sample_piecewise_exp(&mut eff_rng, &merged) {
+                add_cond(
+                    &mut conditions,
+                    cal_end,
+                    birth_day,
+                    "drug_effect",
+                    eff.outcome_concept_id,
+                    ev_day,
+                    false,
+                    EventSeverity::AcuteOutpatient,
+                    false,
+                );
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Stage 5: Competing Piecewise-Gompertz Mortality over `[cal_start + 1, cal_end_excl)`
     // (Everyone is alive at baseline `cal_start`; death occurs strictly in `[cal_start + 1, cal_end]`)
@@ -2360,6 +2638,44 @@ pub fn simulate_latent_person(
         });
     }
     death_mods.extend(sccs_death_mods);
+    for eff in &spec.clinical.effects {
+        if eff.outcome_concept_id != 0 || eff.log_hr.abs() <= 1e-12 {
+            continue;
+        }
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        for tx in &treatments {
+            if tx.ingredient_concept_id == eff.ingredient_concept_id {
+                let s = tx.start_day.saturating_add(1).max(cal_start.saturating_add(1));
+                let e = if tx.stop_exclusive {
+                    tx.stop_day
+                } else {
+                    tx.stop_day.saturating_add(1)
+                }
+                .min(cal_end_excl);
+                if e > s {
+                    spans.push((s, e));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        for (s, e) in merged {
+            death_mods.push(DeathModifier {
+                start_day: s,
+                end_day: e,
+                log_hr: eff.log_hr,
+            });
+        }
+    }
     if let Some(ref ou) = ou_chain {
         let mut mort_cuts = Vec::with_capacity(48);
         if let Some(d) = ckd_day {
