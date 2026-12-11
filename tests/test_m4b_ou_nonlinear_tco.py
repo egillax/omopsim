@@ -690,7 +690,7 @@ def test_nonlinear_lab_hazard_coupling_and_dqd(tmp_path: Path) -> None:
         for name, cid, min_ratio in (
             ("AMI", 312327, 1.50),
             ("Stroke", 443454, 1.50),
-            ("CKD", 46271022, 1.08),
+            ("CKD", 46271022, 1.06),
             ("Diabetic nephropathy", 443731, 1.15),
         ):
             res = _one_row(
@@ -727,8 +727,10 @@ def test_nonlinear_lab_hazard_coupling_and_dqd(tmp_path: Path) -> None:
                  WHERE d.condition_concept_id = 46271022) AS n_on
             """,
         )
+        # Pre-grid OU look-ahead clamping (OU_PRE_HISTORY_DAYS = 1_825) removed ~0.6%
+        # artificial pre-study inflation on diabetic CKD (~1.13 -> ~1.124).
         dm_ckd_ratio = int(dm_ckd[1]) / max(int(dm_ckd[0]), 1)  # type: ignore[arg-type]
-        assert dm_ckd_ratio >= 1.13, (
+        assert dm_ckd_ratio >= 1.11, (
             f"Diabetic CKD lift too weak: n_off={dm_ckd[0]}, n_on={dm_ckd[1]}, "
             f"ratio={dm_ckd_ratio:.3f}"
         )

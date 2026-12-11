@@ -1,13 +1,16 @@
 //! Adapted left-knot Layer-1 Ornstein-Uhlenbeck biomarker trajectories (`Y(t) = m(t) + R(t)`).
 //!
 //! Eliminates future-knot peeking (`knots[k+1]` is NEVER read at `t < t_{k+1}`):
-//! - Knot grid starts strictly at `grid_start = cal_start - 365` with fixed 30-day spacing.
+//! - Knot grid starts at `grid_start = cal_start - 1825` (matching `biology.rs` 5-year lookback)
+//!   with fixed 30-day spacing, and `for_hazard` setpoints clamp `eval_day = knot_day.min(day)`
+//!   so even pre-grid queries cannot read future clinical changes.
 //! - Layer-1 hazards read the **left-knot adapted state** `Y(t_k) = m(t_k) + R_k`, which is
 //!   piecewise-constant on `[t_k, t_{k+1})` so competing-risk integration stays 100% exact
 //!   and rejection-free via `sample_piecewise_exp` and `exact_competing_risk_piecewise`.
 //! - Layer-2 lab measurements evaluate strictly forward from the left knot `R_k` to day `t`
-//!   (`R(t) = exp(-theta*dt) * R_k + sd_stat * sqrt(1 - exp(-2*theta*dt)) * Z_day`), plus
-//!   independent assay noise, added to the smooth analytical exponential-filtered mean `m(t)`.
+//!   (`R(t) = exp(-theta*dt) * R_k + sd_stat * sqrt(1 - exp(-2*theta*dt)) * Z_day`), added to
+//!   the smooth analytical exponential-filtered mean `m(t)` (with physiological clamping and
+//!   2-decimal rounding in Layer 2, and no separate assay-noise term).
 //! - Exact Oracle evaluation reconstructs pre-index knots `0..=k(t_0)` strictly from
 //!   `FeatureTag::BioLabs` and samples fresh forward OU transitions for `k > k(t_0)` inside each
 //!   Rao-Blackwellized trajectory (paired via CRN across counterfactual arms).
@@ -16,7 +19,9 @@ use crate::biology::DAYS_PER_YEAR;
 use crate::rng::{FeatureTag, Pcg64, StreamDomain};
 use crate::spec::NonlinearHazardSpec;
 
-pub const OU_PRE_HISTORY_DAYS: i32 = 365;
+/// Pre-history span before `cal_start` (1,825 days = 5 years, covering the full Layer-1
+/// lookback horizon in `biology.rs` so pre-study hazard queries never clamp to a future knot).
+pub const OU_PRE_HISTORY_DAYS: i32 = 1_825;
 pub const OU_KNOT_STEP_DAYS: i32 = 30;
 
 /// `(theta_per_year, stationary_sd)` for the 7 longitudinal biomarker slots:
@@ -208,7 +213,11 @@ impl AdaptedOuChain {
         if end_day <= start_day {
             return;
         }
-        let k_start = self.knot_index(start_day) + 1;
+        let k_start = if start_day < self.grid_start {
+            0
+        } else {
+            self.knot_index(start_day) + 1
+        };
         let k_end = self.knot_index(end_day);
         for k in k_start..=k_end {
             let kd = self.knot_day(k);
@@ -269,7 +278,7 @@ impl AdaptedOuChain {
         local_pid: i64,
     ) -> f64 {
         let eval_day = if for_hazard {
-            self.knot_day(self.knot_index(day))
+            self.knot_day(self.knot_index(day)).min(day)
         } else {
             day
         };
@@ -301,7 +310,7 @@ impl AdaptedOuChain {
         local_pid: i64,
     ) -> f64 {
         let eval_day = if for_hazard {
-            self.knot_day(self.knot_index(day))
+            self.knot_day(self.knot_index(day)).min(day)
         } else {
             day
         };
@@ -334,7 +343,7 @@ impl AdaptedOuChain {
         local_pid: i64,
     ) -> (f64, f64) {
         let eval_day = if for_hazard {
-            self.knot_day(self.knot_index(day))
+            self.knot_day(self.knot_index(day)).min(day)
         } else {
             day
         };
@@ -425,5 +434,60 @@ mod tests {
         assert!((r90 - (1.0 - (-1.0_f64).exp())).abs() < 1e-12);
         let r360 = exp_relax(1360, Some(start), 90.0);
         assert!(r360 > 0.98 && r360 < 1.0);
+    }
+
+    #[test]
+    fn pre_grid_and_lookback_hazard_queries_never_peek_at_future_onsets() {
+        let cal_s = ymd_to_days(2016, 1, 1);
+        let cal_e = ymd_to_days(2024, 12, 31);
+        let birth = ymd_to_days(1960, 1, 1);
+        let chain = AdaptedOuChain::new_full(7, 99, cal_s, cal_e);
+        let u = [0.4, 0.2, 0.0, 0.0, 0.1];
+
+        // Lookback day 4 years before cal_start (well before old 365-day grid_start!)
+        let d_lookback = cal_s - 1_460;
+        assert!(d_lookback >= chain.grid_start);
+        // Moving diabetes/HTN/CKD onset from just before cal_start-365 to after cal_start-365
+        // MUST leave lookback hazard evaluations strictly unchanged!
+        let a1c_before = chain.hba1c_at(d_lookback, u, Some(cal_s - 400), None, None, true, 7, 99);
+        let a1c_after = chain.hba1c_at(d_lookback, u, Some(cal_s - 300), None, None, true, 7, 99);
+        assert_eq!(a1c_before, a1c_after);
+
+        let sbp_before =
+            chain.sbp_at(d_lookback, birth, u, Some(cal_s - 400), None, true, 7, 99);
+        let sbp_after =
+            chain.sbp_at(d_lookback, birth, u, Some(cal_s - 300), None, true, 7, 99);
+        assert_eq!(sbp_before, sbp_after);
+
+        // Even for a hypothetical query strictly before grid_start, `eval_day.min(day)`
+        // prevents reading any future clinical onset between `day` and `grid_start`.
+        let d_pre_grid = chain.grid_start - 100;
+        let a1c_pg_1 =
+            chain.hba1c_at(d_pre_grid, u, Some(chain.grid_start - 10), None, None, true, 7, 99);
+        let a1c_pg_2 =
+            chain.hba1c_at(d_pre_grid, u, Some(chain.grid_start + 10), None, None, true, 7, 99);
+        assert_eq!(a1c_pg_1, a1c_pg_2);
+
+        let (_, egfr_pg_1) = chain.scr_and_egfr_at(
+            d_pre_grid,
+            birth,
+            true,
+            u,
+            Some(chain.grid_start - 10),
+            true,
+            7,
+            99,
+        );
+        let (_, egfr_pg_2) = chain.scr_and_egfr_at(
+            d_pre_grid,
+            birth,
+            true,
+            u,
+            Some(chain.grid_start + 10),
+            true,
+            7,
+            99,
+        );
+        assert_eq!(egfr_pg_1, egfr_pg_2);
     }
 }

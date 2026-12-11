@@ -558,7 +558,11 @@ struct ForwardState<'a> {
     custom_tco_tx_start: i32,
     acuity_starts: &'a [i32],
     active_effect_ings: &'a [i32],
-    has_copd: bool,
+    copd_day: Option<i32>,
+    last_pneum_day: i32,
+    hawkes_trigger_sum: f64,
+    hawkes_ref_day: i32,
+    hawkes_triggers: &'a [i32],
     ou_chain: Option<&'a AdaptedOuChain>,
     death_mods: Vec<DeathModifier>,
 }
@@ -782,8 +786,18 @@ fn build_competing_segments(
         OracleOutcome::SafetyEffect(_) => {
             push_cut(age_gate_day(birth_day, 18.0));
         }
-        OracleOutcome::Pneumonia
-        | OracleOutcome::Sepsis
+        OracleOutcome::Pneumonia => {
+            if let Some(cd) = state.copd_day {
+                push_cut(cd);
+            }
+            if state.last_pneum_day != NO_DAY {
+                push_cut(state.last_pneum_day.saturating_add(30));
+            }
+            for &td in state.hawkes_triggers {
+                push_cut(td);
+            }
+        }
+        OracleOutcome::Sepsis
         | OracleOutcome::NegativeControl(_)
         | OracleOutcome::Death => {}
     }
@@ -802,9 +816,11 @@ fn build_competing_segments(
             OracleOutcome::Dementia => {
                 push_clinical_shock_cuts(spec, "aging_dementia", &mut shock_cuts);
             }
+            OracleOutcome::Pneumonia => {
+                push_clinical_shock_cuts(spec, "respiratory_infection", &mut shock_cuts);
+            }
             OracleOutcome::Chf
             | OracleOutcome::Ckd
-            | OracleOutcome::Pneumonia
             | OracleOutcome::Sepsis
             | OracleOutcome::Nausea
             | OracleOutcome::NegativeControl(_)
@@ -1081,13 +1097,21 @@ fn build_competing_segments(
                     }
                 }
                 OracleOutcome::Pneumonia => {
-                    pneumonia_base_daily_rate(u, age, state.has_copd, spec)
-                        * DAYS_PER_YEAR
-                        * acuity_hazard_multiplier(
-                            AcuityTarget::Pneumonia,
-                            is_in_acuity_window(state.acuity_starts, s_i),
-                        )
-                        * active_effect_mult(spec, state.active_effect_ings, COND_PNEUMONIA)
+                    if state.last_pneum_day != NO_DAY
+                        && s_i < state.last_pneum_day.saturating_add(30)
+                    {
+                        0.0
+                    } else {
+                        let has_copd_now = state.copd_day.is_some_and(|cd| s_i >= cd);
+                        pneumonia_base_daily_rate(u, age, has_copd_now, spec)
+                            * DAYS_PER_YEAR
+                            * clinical_shock_multiplier(spec, "respiratory_infection", s_i)
+                            * acuity_hazard_multiplier(
+                                AcuityTarget::Pneumonia,
+                                is_in_acuity_window(state.acuity_starts, s_i),
+                            )
+                            * active_effect_mult(spec, state.active_effect_ings, COND_PNEUMONIA)
+                    }
                 }
                 OracleOutcome::Sepsis => 0.0,
                 OracleOutcome::NegativeControl(nc_idx) => negative_control_annual_rate_v3(
@@ -1139,11 +1163,45 @@ fn build_competing_segments(
             }
         };
 
+        let (hawkes_amp, hawkes_decay) = if !target_blocked
+            && outcome == OracleOutcome::Pneumonia
+            && (state.last_pneum_day == NO_DAY || s_i >= state.last_pneum_day.saturating_add(30))
+        {
+            let mut trig_sum = if state.hawkes_trigger_sum > 0.0 {
+                state.hawkes_trigger_sum
+                    * (-0.14 * (s - f64::from(state.hawkes_ref_day)).max(0.0)).exp()
+            } else {
+                0.0
+            };
+            for &td in state.hawkes_triggers {
+                let tdf = f64::from(td);
+                if tdf <= s + 1e-9 {
+                    trig_sum += (-0.14 * (s - tdf).max(0.0)).exp();
+                }
+            }
+            if trig_sum > 1e-15 {
+                let has_copd_now = state.copd_day.is_some_and(|cd| s_i >= cd);
+                let age_at_start =
+                    ((i64::from(cal_start) - i64::from(birth_day)) as f64 / DAYS_PER_YEAR)
+                        .max(0.0);
+                let amp_yr = pneumonia_alpha_daily(u, age_at_start, has_copd_now)
+                    * DAYS_PER_YEAR
+                    * trig_sum;
+                (amp_yr, 0.14 * DAYS_PER_YEAR)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
         segs.push(CompetingSegment {
             start_day: s,
             end_day: e,
             event_rate: ev_rate,
             death_eta_shift: death_shift,
+            hawkes_amp,
+            hawkes_decay,
         });
     }
     segs
@@ -1617,7 +1675,7 @@ fn eval_one_impl(
         OracleOutcome::Ckd => has_ckd,
         OracleOutcome::Dementia => has_dementia,
         OracleOutcome::Nausea => has_nausea,
-        OracleOutcome::Pneumonia => false,
+        OracleOutcome::Pneumonia => prior_pneum_count >= 3,
         OracleOutcome::Sepsis => false,
         OracleOutcome::GiBleed => prior_gi_count >= 3,
         OracleOutcome::NegativeControl(nc_idx) => has_prior_nc || nc_idx >= effective_nc_len,
@@ -2108,13 +2166,29 @@ fn eval_one_impl(
                 }
             }
             OracleOutcome::Pneumonia => {
-                pneumonia_base_daily_rate(u, age_t0, has_copd, spec)
-                    * DAYS_PER_YEAR
-                    * acuity_hazard_multiplier(
-                        AcuityTarget::Pneumonia,
-                        is_in_acuity_window(&active_pre_acuity, eff_t0),
-                    )
-                    * active_effect_mult(spec, &eff_active_ings, COND_PNEUMONIA)
+                if target_blocked
+                    || (last_pneum_day != NO_DAY && eff_t0 < last_pneum_day.saturating_add(30))
+                {
+                    0.0
+                } else {
+                    let base_yr = pneumonia_base_daily_rate(u, age_t0, has_copd, spec)
+                        * DAYS_PER_YEAR
+                        * clinical_shock_multiplier(spec, "respiratory_infection", eff_t0)
+                        * acuity_hazard_multiplier(
+                            AcuityTarget::Pneumonia,
+                            is_in_acuity_window(&active_pre_acuity, eff_t0),
+                        )
+                        * active_effect_mult(spec, &eff_active_ings, COND_PNEUMONIA);
+                    let exc_yr = if hawkes_trigger_sum > 0.0 {
+                        pneumonia_alpha_daily(u, age_at_start, has_copd)
+                            * DAYS_PER_YEAR
+                            * hawkes_trigger_sum
+                            * (-0.14 * f64::from((eff_t0 - t0).max(0))).exp()
+                    } else {
+                        0.0
+                    };
+                    base_yr + exc_yr
+                }
             }
             OracleOutcome::Sepsis => {
                 let pending_r = pending_sepsis_jumps
@@ -2255,7 +2329,11 @@ fn eval_one_impl(
         custom_tco_tx_start: base_custom_tx_start,
         acuity_starts: &active_pre_acuity,
         active_effect_ings: &eff_active_ings,
-        has_copd,
+        copd_day: if has_copd { Some(t0) } else { None },
+        last_pneum_day,
+        hawkes_trigger_sum,
+        hawkes_ref_day: t0,
+        hawkes_triggers: &[],
         ou_chain: None,
         death_mods: base_death_mods.clone(),
     };
@@ -2704,7 +2782,7 @@ fn eval_one_impl(
         let copd_day = if has_copd {
             Some(t0)
         } else {
-            sample_pw_oracle(
+            let d = sample_pw_oracle(
                 &mut trng,
                 adult_f_start,
                 t_end,
@@ -2713,7 +2791,11 @@ fn eval_one_impl(
                 18.0,
                 &[],
                 |_, age| copd_annual_rate(u, age, spec),
-            )
+            );
+            if d.is_some() && outcome == OracleOutcome::Pneumonia {
+                changed = true;
+            }
+            d
         };
         let mut ag_cuts = Vec::with_capacity(4);
         push_clinical_shock_cuts(spec, "aging_dementia", &mut ag_cuts);
@@ -3464,6 +3546,9 @@ fn eval_one_impl(
             }
         }
         triggers.sort_unstable();
+        if outcome == OracleOutcome::Pneumonia && !triggers.is_empty() {
+            changed = true;
+        }
 
         // Pre-index recent pneumonia (within 0..3 days before index, without prior post-pneumonia
         // sepsis) still carries a live 1..=4 day conditional probability of triggering sepsis.
@@ -3507,7 +3592,7 @@ fn eval_one_impl(
         } else {
             Vec::new()
         };
-        if rem_pneum > 0 && pneum_start < t_end {
+        if outcome != OracleOutcome::Pneumonia && rem_pneum > 0 && pneum_start < t_end {
             let mut p_cuts: Vec<i32> = copd_day.into_iter().collect();
             push_clinical_shock_cuts(spec, "respiratory_infection", &mut p_cuts);
             push_traj_acuity_cuts(&mut p_cuts);
@@ -3774,7 +3859,11 @@ fn eval_one_impl(
                 custom_tco_tx_start: custom_tx_start,
                 acuity_starts: &traj_acuity,
                 active_effect_ings: &eff_active_ings,
-                has_copd,
+                copd_day,
+                last_pneum_day,
+                hawkes_trigger_sum,
+                hawkes_ref_day: t0,
+                hawkes_triggers: &triggers,
                 ou_chain: traj_ou.as_ref(),
                 death_mods,
             };
@@ -4723,5 +4812,171 @@ mod tests {
             (true_structural_hr(&spec, "ami", "lisinopril", "losartan").unwrap() - 1.0).abs()
                 < 1e-12
         );
+    }
+
+    #[test]
+    fn pneumonia_oracle_enforces_cap_refractory_hawkes_and_shocks() {
+        let mut spec = test_spec();
+        let cal_start = ymd_to_days(2016, 1, 1);
+        let cal_end = ymd_to_days(2024, 12, 31);
+        let t0 = ymd_to_days(2019, 6, 1);
+        let birth_day = ymd_to_days(1950, 1, 1);
+
+        let make_cohort = |prior_pneum: u32, last_pneum_day: i32, trig_sum: f64| OwnedOracleCohort {
+            person_ids: vec![1],
+            birth_days: vec![birth_day],
+            index_days: vec![t0],
+            u1: vec![0.2],
+            u2: vec![0.1],
+            u3: vec![0.0],
+            u4: vec![0.6],
+            u5: vec![0.3],
+            u_unobs: vec![0.0],
+            u_unobs_2: vec![0.0],
+            u_unobs_3: vec![0.0],
+            u_unobs_4: vec![0.0],
+            deprivation: vec![0.0],
+            care_seeking: vec![0.0],
+            adherence_pdc: vec![0.85],
+            provider_iv_nsaid: vec![0.0],
+            provider_iv_anticoag: vec![0.0],
+            state_flags: vec![0],
+            nsaid_arm: vec![0],
+            anticoag_arm: vec![0],
+            last_gi_days: vec![NO_DAY],
+            last_ami_days: vec![NO_DAY],
+            last_stroke_days: vec![NO_DAY],
+            last_sepsis_days: vec![NO_DAY],
+            last_covid_days: vec![NO_DAY],
+            last_flu_days: vec![NO_DAY],
+            last_pneum_days: vec![last_pneum_day],
+            prior_counts: vec![prior_pneum << 24],
+            hawkes_trigger_sum: vec![trig_sum],
+            htn_onset_days: vec![NO_DAY],
+            t2dm_onset_days: vec![NO_DAY],
+            ckd_onset_days: vec![NO_DAY],
+            afib_onset_days: vec![NO_DAY],
+            oa_onset_days: vec![NO_DAY],
+            htn_rec_days: vec![NO_DAY],
+            t2dm_rec_days: vec![NO_DAY],
+            afib_rec_days: vec![NO_DAY],
+            oa_rec_days: vec![NO_DAY],
+            dep_onset_days: vec![NO_DAY],
+            dep_rec_days: vec![NO_DAY],
+            last_sccs_ev_days: vec![NO_DAY],
+            sccs_recent_ev_days: vec![vec![]],
+            sccs_recent_exp_days: vec![vec![]],
+            bp_drug_start_days: vec![NO_DAY],
+            met_start_days: vec![NO_DAY],
+            dm2_start_days: vec![NO_DAY],
+            nsaid_start_days: vec![NO_DAY],
+            anticoag_start_days: vec![NO_DAY],
+            custom_tco_arm: vec![0],
+            custom_tco_start_days: vec![NO_DAY],
+            active_effect_ings: vec![vec![]],
+        };
+
+        // 1. Lifetime 3-event cap -> exact zero risk and zero initial hazard
+        let c_capped = make_cohort(3, t0 - 200, 1.0);
+        let (r_cap, _, _) = eval_one_impl(
+            0,
+            &c_capped,
+            &spec,
+            cal_start,
+            cal_end,
+            OracleOutcome::Pneumonia,
+            365.0,
+            TreatmentIntervention::Observed,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_cap.true_risk, 0.0);
+        assert_eq!(r_cap.true_annual_hazard, 0.0);
+
+        // 2. Inside 30-day refractory gap (prior pneumonia 5 days ago, 20-day horizon) -> exact zero
+        let c_ref = make_cohort(1, t0 - 5, 1.0);
+        let (r_ref, _, _) = eval_one_impl(
+            0,
+            &c_ref,
+            &spec,
+            cal_start,
+            cal_end,
+            OracleOutcome::Pneumonia,
+            20.0,
+            TreatmentIntervention::Observed,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_ref.true_risk, 0.0);
+        assert_eq!(r_ref.true_annual_hazard, 0.0);
+
+        // 3. Recent influenza trigger (hawkes_trigger_sum = 1.0) strictly elevates 30-day risk & rate
+        let c_no_trig = make_cohort(0, NO_DAY, 0.0);
+        let c_trig = make_cohort(0, NO_DAY, 1.0);
+        let (r_base, _, _) = eval_one_impl(
+            0,
+            &c_no_trig,
+            &spec,
+            cal_start,
+            cal_end,
+            OracleOutcome::Pneumonia,
+            30.0,
+            TreatmentIntervention::Observed,
+            None,
+            false,
+        )
+        .unwrap();
+        let (r_trig, _, _) = eval_one_impl(
+            0,
+            &c_trig,
+            &spec,
+            cal_start,
+            cal_end,
+            OracleOutcome::Pneumonia,
+            30.0,
+            TreatmentIntervention::Observed,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            r_trig.true_risk > r_base.true_risk * 5.0,
+            "recent Hawkes trigger must substantially elevate 30d pneumonia risk: base={} trig={}",
+            r_base.true_risk,
+            r_trig.true_risk
+        );
+        assert!(r_trig.true_annual_hazard > r_base.true_annual_hazard * 10.0);
+
+        // 4. Respiratory calendar shock elevates pneumonia risk & initial hazard
+        spec.clinical
+            .calendar_shocks
+            .push(crate::spec::ClinicalCalendarShockSpec {
+                start_date: "2019-05-01".to_string(),
+                end_date: "2019-08-01".to_string(),
+                pathway: "respiratory_infection".to_string(),
+                hazard_multiplier: 4.0,
+            });
+        let (r_shock, _, _) = eval_one_impl(
+            0,
+            &c_no_trig,
+            &spec,
+            cal_start,
+            cal_end,
+            OracleOutcome::Pneumonia,
+            30.0,
+            TreatmentIntervention::Observed,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            r_shock.true_risk > r_base.true_risk * 2.5,
+            "respiratory shock must elevate 30d pneumonia risk: base={} shock={}",
+            r_base.true_risk,
+            r_shock.true_risk
+        );
+        assert!(r_shock.true_annual_hazard > r_base.true_annual_hazard * 3.5);
     }
 }

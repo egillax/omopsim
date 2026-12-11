@@ -170,6 +170,10 @@ pub struct CompetingSegment {
     pub end_day: f64,
     pub event_rate: f64,
     pub death_eta_shift: f64,
+    /// Optional exponentially decaying Hawkes excitation amplitude at `start_day` (`yr^-1`).
+    pub hawkes_amp: f64,
+    /// Hawkes exponential decay rate (`yr^-1`); `0.0` when `hawkes_amp == 0.0`.
+    pub hawkes_decay: f64,
 }
 
 #[inline]
@@ -1536,13 +1540,28 @@ pub struct CompetingRiskSummary {
     pub true_annual_hazard: f64,
 }
 
+/// Exact cumulative event hazard over `[0, u]` (years) for `r0 + amp * exp(-decay * t)`.
+#[inline]
+fn segment_event_cum_hazard(r0: f64, amp: f64, decay: f64, u: f64) -> f64 {
+    if amp <= 0.0 {
+        r0 * u
+    } else if decay > 1e-12 {
+        r0 * u - amp * (-decay * u).exp_m1() / decay
+    } else {
+        (r0 + amp) * u
+    }
+}
+
 /// Integrate one smooth sub-interval `[age0, age0 + dt_years]` with adaptive subdivision
-/// so quadrature error stays below `1e-12` even at stiff hazards (`rate > 1000/yr`).
+/// so quadrature error stays below `1e-12` even at stiff hazards (`rate > 1000/yr`)
+/// or sharp exponentially decaying Hawkes spikes.
 #[allow(clippy::too_many_arguments)]
 fn integrate_subsegment(
     age0: f64,
     dt_years: f64,
     event_rate: f64,
+    hawkes_amp: f64,
+    hawkes_decay: f64,
     death_eta: f64,
     cum_h: &mut f64,
     cif_event: &mut f64,
@@ -1551,20 +1570,54 @@ fn integrate_subsegment(
     if dt_years <= 0.0 || *cum_h > 700.0 {
         return;
     }
+    let has_hawkes = hawkes_amp > 0.0 && hawkes_decay > 1e-12;
+    // If an active Hawkes spike spans > 6 e-foldings across a long segment, split at 6 e-foldings
+    // so the sharp active spike is resolved to full GL16 accuracy without over-subdividing the tail.
+    if has_hawkes && hawkes_decay * dt_years > 6.0 {
+        let dt_head = 6.0 / hawkes_decay;
+        integrate_subsegment(
+            age0,
+            dt_head,
+            event_rate,
+            hawkes_amp,
+            hawkes_decay,
+            death_eta,
+            cum_h,
+            cif_event,
+            cif_death,
+        );
+        let amp_tail = hawkes_amp * (-6.0_f64).exp();
+        integrate_subsegment(
+            age0 + dt_head,
+            dt_years - dt_head,
+            event_rate,
+            if amp_tail > 1e-14 { amp_tail } else { 0.0 },
+            hawkes_decay,
+            death_eta,
+            cum_h,
+            cif_event,
+            cif_death,
+        );
+        return;
+    }
+
     let lam_d_start = death_hazard_at_age(age0, death_eta);
     let lam_d_end = death_hazard_at_age(age0 + dt_years, death_eta);
-    let total_max = event_rate + lam_d_end;
+    let h_ev_tot = segment_event_cum_hazard(event_rate, hawkes_amp, hawkes_decay, dt_years);
+    let h_d_tot = death_cum_hazard(age0, dt_years, death_eta);
+    let h_tot = h_ev_tot + h_d_tot;
+    let total_max = event_rate + hawkes_amp.max(0.0) + lam_d_end;
 
-    // Exact analytical asymptotic split for ultra-stiff segments (e.g. rate >= 500/yr):
-    // Survival collapses within microseconds while age is essentially constant at `age0`.
-    if !total_max.is_finite() || total_max * dt_years > 40.0 {
+    // Exact analytical asymptotic split for ultra-stiff segments (e.g. total hazard mass > 40):
+    // Survival collapses rapidly while age is essentially constant at `age0`.
+    if !total_max.is_finite() || !h_tot.is_finite() || (!has_hawkes && total_max * dt_years > 40.0) || (has_hawkes && h_tot > 40.0) {
         let s_start = (-*cum_h).exp();
-        let total_0 = event_rate + lam_d_start;
+        let ev_0 = event_rate + hawkes_amp.max(0.0);
+        let total_0 = ev_0 + lam_d_start;
         if total_0.is_infinite() {
-            // Instantaneous death or event dominated by overflow
-            if lam_d_start.is_infinite() && !event_rate.is_infinite() {
+            if lam_d_start.is_infinite() && !ev_0.is_infinite() {
                 *cif_death += s_start;
-            } else if event_rate.is_infinite() && !lam_d_start.is_infinite() {
+            } else if ev_0.is_infinite() && !lam_d_start.is_infinite() {
                 *cif_event += s_start;
             } else {
                 *cif_death += s_start;
@@ -1572,14 +1625,30 @@ fn integrate_subsegment(
             *cum_h = f64::INFINITY;
             return;
         }
-        // Split off the active decay head `[0, min(dt_years, 36.0 / total_0)]` and integrate
-        // with adaptive GL16; anything beyond 36 e-foldings contributes < 2.3e-16.
-        let active_dt = (36.0 / total_0.max(1e-12)).min(dt_years);
-        let n_sub = (((event_rate + death_hazard_at_age(age0 + active_dt, death_eta)) * active_dt
+        // Split off the active decay head `[0, min(dt_years, 36.0 / total_0)]` (or full `dt_years`
+        // if Hawkes decay reduces the effective rate) and integrate with adaptive GL16.
+        let active_dt = if has_hawkes {
+            dt_years
+        } else {
+            (36.0 / total_0.max(1e-12)).min(dt_years)
+        };
+        let n_sub = (((event_rate + hawkes_amp.max(0.0) + death_hazard_at_age(age0 + active_dt, death_eta))
+            * active_dt
             / 0.25)
+            .max(if has_hawkes {
+                hawkes_decay * active_dt / 1.5
+            } else {
+                0.0
+            })
             .ceil() as usize)
             .clamp(1, 256);
         let step = active_dt / n_sub as f64;
+        let mut amp_cur = hawkes_amp.max(0.0);
+        let decay_step = if has_hawkes {
+            (-hawkes_decay * step).exp()
+        } else {
+            1.0
+        };
         for k in 0..n_sub {
             let a = age0 + k as f64 * step;
             let half = 0.5 * step;
@@ -1587,28 +1656,50 @@ fn integrate_subsegment(
             let mut sub_de = 0.0;
             for i in 0..16 {
                 let u = half * (GL16_X[i] + 1.0);
+                let h_ev = segment_event_cum_hazard(event_rate, amp_cur, hawkes_decay, u);
                 let h_d = death_cum_hazard(a, u, death_eta);
-                let s_u = (-(*cum_h + event_rate * u + h_d)).exp();
+                let s_u = (-(*cum_h + h_ev + h_d)).exp();
+                let lam_ev = if has_hawkes {
+                    event_rate + amp_cur * (-hawkes_decay * u).exp()
+                } else {
+                    event_rate + amp_cur
+                };
                 let lam_d = death_hazard_at_age(a + u, death_eta);
-                sub_ev += GL16_W[i] * s_u * event_rate;
+                sub_ev += GL16_W[i] * s_u * lam_ev;
                 sub_de += GL16_W[i] * s_u * lam_d;
             }
             *cif_event += sub_ev * half;
             *cif_death += sub_de * half;
-            *cum_h += event_rate * step + death_cum_hazard(a, step, death_eta);
+            *cum_h += segment_event_cum_hazard(event_rate, amp_cur, hawkes_decay, step)
+                + death_cum_hazard(a, step, death_eta);
+            amp_cur *= decay_step;
             if *cum_h > 700.0 {
                 return;
             }
         }
         if active_dt < dt_years {
-            *cum_h += event_rate * (dt_years - active_dt)
-                + death_cum_hazard(age0 + active_dt, dt_years - active_dt, death_eta);
+            *cum_h += segment_event_cum_hazard(
+                event_rate,
+                amp_cur,
+                hawkes_decay,
+                dt_years - active_dt,
+            ) + death_cum_hazard(age0 + active_dt, dt_years - active_dt, death_eta);
         }
         return;
     }
 
-    let n_sub = ((total_max * dt_years / 0.25).ceil() as usize).clamp(1, 256);
+    let n_sub = if has_hawkes {
+        ((h_tot / 0.25).max(hawkes_decay * dt_years / 1.5).ceil() as usize).clamp(1, 256)
+    } else {
+        ((total_max * dt_years / 0.25).ceil() as usize).clamp(1, 256)
+    };
     let step = dt_years / n_sub as f64;
+    let mut amp_cur = hawkes_amp.max(0.0);
+    let decay_step = if has_hawkes {
+        (-hawkes_decay * step).exp()
+    } else {
+        1.0
+    };
     for k in 0..n_sub {
         let a = age0 + k as f64 * step;
         let half = 0.5 * step;
@@ -1616,15 +1707,23 @@ fn integrate_subsegment(
         let mut sub_de = 0.0;
         for i in 0..16 {
             let u = half * (GL16_X[i] + 1.0);
+            let h_ev = segment_event_cum_hazard(event_rate, amp_cur, hawkes_decay, u);
             let h_d = death_cum_hazard(a, u, death_eta);
-            let s_u = (-(*cum_h + event_rate * u + h_d)).exp();
+            let s_u = (-(*cum_h + h_ev + h_d)).exp();
+            let lam_ev = if has_hawkes {
+                event_rate + amp_cur * (-hawkes_decay * u).exp()
+            } else {
+                event_rate + amp_cur
+            };
             let lam_d = death_hazard_at_age(a + u, death_eta);
-            sub_ev += GL16_W[i] * s_u * event_rate;
+            sub_ev += GL16_W[i] * s_u * lam_ev;
             sub_de += GL16_W[i] * s_u * lam_d;
         }
         *cif_event += sub_ev * half;
         *cif_death += sub_de * half;
-        *cum_h += event_rate * step + death_cum_hazard(a, step, death_eta);
+        *cum_h += segment_event_cum_hazard(event_rate, amp_cur, hawkes_decay, step)
+            + death_cum_hazard(a, step, death_eta);
+        amp_cur *= decay_step;
         if *cum_h > 700.0 {
             return;
         }
@@ -1663,6 +1762,8 @@ pub fn exact_competing_risk_piecewise(
             age0,
             dt_years,
             seg.event_rate.max(0.0),
+            seg.hawkes_amp.max(0.0),
+            seg.hawkes_decay.max(0.0),
             eta,
             &mut cum_h,
             &mut cif_event,
@@ -1718,6 +1819,8 @@ pub fn exact_competing_risk_piecewise_checkpoints(
                 age0,
                 dt_years,
                 seg.event_rate.max(0.0),
+                seg.hawkes_amp.max(0.0),
+                seg.hawkes_decay.max(0.0),
                 eta,
                 &mut cum_h,
                 &mut cif_event,
@@ -1849,6 +1952,8 @@ pub fn exact_competing_risk(
         end_day: start_day + h_days,
         event_rate: event_annual_rate,
         death_eta_shift: 0.0,
+        hawkes_amp: 0.0,
+        hawkes_decay: 0.0,
     };
     exact_competing_risk_piecewise(0, death_eta, &[seg], event_annual_rate)
 }
@@ -2015,12 +2120,16 @@ mod tests {
                 end_day: 365.0,
                 event_rate: 0.05,
                 death_eta_shift: 0.0,
+                hawkes_amp: 0.0,
+                hawkes_decay: 0.0,
             },
             CompetingSegment {
                 start_day: 365.0,
                 end_day: 730.0,
                 event_rate: 0.20,
                 death_eta_shift: 0.60,
+                hawkes_amp: 0.0,
+                hawkes_decay: 0.0,
             },
         ];
         let exact = exact_competing_risk_piecewise(birth_day, base_eta, &segs, 0.05);
@@ -2092,6 +2201,96 @@ mod tests {
         assert!(
             winter > summer * 2,
             "seasonal flu did not peak in winter: winter={winter}, summer={summer}"
+        );
+    }
+
+    #[test]
+    fn monte_carlo_matches_exact_hawkes_competing_risk() {
+        let birth_day = -25_567; // ~70y at day 0
+        let base_eta = 0.25;
+        let base_daily = 0.0002; // ~0.073/yr
+        let alpha_daily = 0.045; // sharp Hawkes spike ~16.4/yr decaying at 0.14/d
+        let decay_daily = 0.14;
+        let trigger_day = 20_i32;
+
+        // Exact 2-segment competing risk: [0, 20) base only; [20, 120) base + Hawkes spike
+        let segs = [
+            CompetingSegment {
+                start_day: 0.0,
+                end_day: f64::from(trigger_day),
+                event_rate: base_daily * DAYS_PER_YEAR,
+                death_eta_shift: 0.0,
+                hawkes_amp: 0.0,
+                hawkes_decay: 0.0,
+            },
+            CompetingSegment {
+                start_day: f64::from(trigger_day),
+                end_day: 120.0,
+                event_rate: base_daily * DAYS_PER_YEAR,
+                death_eta_shift: 0.0,
+                hawkes_amp: alpha_daily * DAYS_PER_YEAR,
+                hawkes_decay: decay_daily * DAYS_PER_YEAR,
+            },
+        ];
+        let exact = exact_competing_risk_piecewise(birth_day, base_eta, &segs, base_daily * DAYS_PER_YEAR);
+        let sum = exact.true_risk + exact.true_survival + exact.true_competing_death_risk;
+        assert!(
+            (sum - 1.0).abs() < 1e-12,
+            "Hawkes competing-risk partition of unity failed: sum={sum}"
+        );
+        assert!(exact.true_risk > 0.20, "expected substantial Hawkes risk, got {}", exact.true_risk);
+
+        let base_ints = [HazardInterval {
+            start_day: 0,
+            end_day: 120,
+            annual_rate: base_daily,
+        }];
+        let triggers = [trigger_day];
+        let n = 40_000_usize;
+        let mut hits_e = 0_usize;
+        let mut hits_d = 0_usize;
+        for pid in 1..=n as u64 {
+            let mut rng = Pcg64::for_person(777, pid, StreamDomain::Biology);
+            let td = sample_piecewise_gompertz(&mut rng, 0, 120, birth_day, base_eta, &[]);
+            let evs = sample_hawkes_events_piecewise(
+                &mut rng,
+                0,
+                120,
+                &base_ints,
+                &triggers,
+                0.0,
+                0,
+                None,
+                alpha_daily,
+                alpha_daily,
+                decay_daily,
+                30,
+                1,
+            );
+            let te = evs.first().copied();
+            match (te, td) {
+                (Some(e), Some(d)) if e < d => hits_e += 1,
+                (Some(e), Some(d)) if d < e => hits_d += 1,
+                (Some(_), None) => hits_e += 1,
+                (None, Some(_)) => hits_d += 1,
+                _ => {}
+            }
+        }
+        let emp_e = hits_e as f64 / n as f64;
+        let emp_d = hits_d as f64 / n as f64;
+        let se_e = (exact.true_risk * (1.0 - exact.true_risk) / n as f64).sqrt();
+        let se_d = (exact.true_competing_death_risk * (1.0 - exact.true_competing_death_risk)
+            / n as f64)
+            .sqrt();
+        assert!(
+            (emp_e - exact.true_risk).abs() < 3.5 * se_e,
+            "Hawkes event CIF mismatch: emp={emp_e:.5} vs exact={:.5} (se={se_e:.5})",
+            exact.true_risk
+        );
+        assert!(
+            (emp_d - exact.true_competing_death_risk).abs() < 3.5 * se_d,
+            "Hawkes death CIF mismatch: emp={emp_d:.5} vs exact={:.5} (se={se_d:.5})",
+            exact.true_competing_death_risk
         );
     }
 }
