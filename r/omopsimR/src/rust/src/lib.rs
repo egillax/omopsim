@@ -8,7 +8,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use _native::core_vocab::core_vocab_content_sha256;
-use _native::network::generate_network_with_effects;
+use _native::network::{generate_network_with_options, NetworkClinicalOptions};
 use _native::oracle::{evaluate_marginal_effect, evaluate_risk_batch, true_structural_hr};
 use _native::oracle_prep::{
     normalize_outcome_name, prepare_oracle_cohort_from_parquet, read_oracle_metadata,
@@ -238,10 +238,35 @@ fn rust_generate_network(
     write_oracle: bool,
     threads: Nullable<i32>,
     effects_json: Nullable<String>,
+    negative_control_count: Nullable<i32>,
+    misclassification: Nullable<bool>,
+    unmeasured_confounding: Nullable<f64>,
 ) -> Result<List> {
     if bg_cloud < 0 {
         return Err(to_err("`background_cloud` must be a non-negative integer."));
     }
+    let nc_count = match negative_control_count {
+        Nullable::NotNull(v) if v >= 0 => v as usize,
+        Nullable::NotNull(_) => {
+            return Err(to_err(
+                "`negative_control_count` must be a non-negative integer.",
+            ));
+        }
+        Nullable::Null => 25,
+    };
+    let misc_enabled = match misclassification {
+        Nullable::NotNull(v) => v,
+        Nullable::Null => false,
+    };
+    let uc_override = match unmeasured_confounding {
+        Nullable::NotNull(v) if v.is_finite() && v >= 0.0 => Some(v),
+        Nullable::NotNull(_) => {
+            return Err(to_err(
+                "`unmeasured_confounding` must be a finite non-negative number.",
+            ));
+        }
+        Nullable::Null => None,
+    };
     let mut counts_usize = Vec::with_capacity(counts.len());
     for (idx, c) in counts.iter().enumerate() {
         if *c <= 0 {
@@ -258,7 +283,7 @@ fn rust_generate_network(
     let athena_path = parse_optional_path(athena_dir);
     let effects = parse_effects_arg(effects_json)?;
 
-    let summary = generate_network_with_effects(
+    let summary = generate_network_with_options(
         Path::new(root_dir),
         &sites,
         &counts_usize,
@@ -274,6 +299,11 @@ fn rust_generate_network(
         Some("parquet"),
         num_threads,
         &effects,
+        NetworkClinicalOptions {
+            negative_control_count: nc_count,
+            misclassification: misc_enabled,
+            unmeasured_confounding: uc_override,
+        },
     )
     .map_err(to_err)?;
 

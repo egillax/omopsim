@@ -29,6 +29,13 @@
 #' @param effects Optional declarative drug-to-outcome causal effects (`data.frame` or list of
 #'   lists with `drug`/`ingredient_concept_id`, `outcome`/`outcome_concept_id`, `hr`/`log_hr`,
 #'   and optional `baseline_annual_rate`) applied consistently across all sites.
+#' @param negativeControlCount Non-negative integer count of exact-null negative-control
+#'   outcomes generated per site (default `25L`).
+#' @param misclassification Logical; whether to enable realistic per-archetype Layer-2
+#'   coding misclassification (rule-out false positives, reverse miscoding, imperfect
+#'   ascertainment; default `FALSE`).
+#' @param unmeasuredConfounding Optional non-negative numeric override for Layer-1
+#'   unmeasured confounding (`NULL` keeps canonical archetype defaults / `0.5` in coupled mode).
 #' @return An S3 `omopsim_network` object containing `$root_dir`, `$mode`, `$format`,
 #'   `$sites` (named list of `omopsim_dataset`), `$manifest`, and `$manifest_path`.
 #' @examples
@@ -57,11 +64,25 @@ omopsimNetwork <- function(
     athenaDir = NULL,
     oracle = TRUE,
     threads = NULL,
-    effects = NULL) {
+    effects = NULL,
+    negativeControlCount = 25L,
+    misclassification = FALSE,
+    unmeasuredConfounding = NULL) {
   mode <- match.arg(mode)
   format <- match.arg(format)
   cdmVersion <- match.arg(cdmVersion)
   oracle <- .validate_scalar_flag(oracle, "oracle")
+  misclassification <- .validate_scalar_flag(misclassification, "misclassification")
+  nc_int <- .as_pos_int(negativeControlCount, "negativeControlCount", allow_zero = TRUE)
+  uc_num <- if (is.null(unmeasuredConfounding)) {
+    NULL
+  } else {
+    if (!is.numeric(unmeasuredConfounding) || length(unmeasuredConfounding) != 1L ||
+        !is.finite(unmeasuredConfounding) || unmeasuredConfounding < 0) {
+      stop("`unmeasuredConfounding` must be NULL or a finite non-negative numeric scalar.", call. = FALSE)
+    }
+    as.numeric(unmeasuredConfounding)
+  }
   effects_json <- .normalize_effects_json(effects)
   if (!is.character(sites) || length(sites) == 0L || anyNA(sites)) {
     stop("`sites` must be a non-empty character vector of site archetypes.", call. = FALSE)
@@ -98,7 +119,10 @@ omopsimNetwork <- function(
     root_dir = outDir, sites = sites, counts = counts, mode = mode, format = format,
     cdm_version = cdmVersion, seed_str = seed_str, cal_start = cal_start, cal_end = cal_end,
     bg_cloud = bg_int, athena_dir = athena_norm, write_oracle = oracle, threads = threads_int,
-    effects_json = effects_json
+    effects_json = effects_json,
+    negative_control_count = nc_int,
+    misclassification = misclassification,
+    unmeasured_confounding = uc_num
   )
 
   root_norm <- normalizePath(outDir, mustWork = TRUE)

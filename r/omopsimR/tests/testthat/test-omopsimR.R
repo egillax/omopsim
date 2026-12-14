@@ -473,4 +473,23 @@ test_that("declarative clinical.effects work through configPath, omopsimTrueHr, 
   )
   expect_equal(omopsimTrueHr(net_eff$sites$eu_gp, "ami", "hydrochlorothiazide", "lisinopril"), 0.84, tolerance = 1e-12)
   expect_equal(omopsimTrueHr(net_eff$sites$hospital_ehr, "hypokalemia", "hydrochlorothiazide", "lisinopril"), 2.80, tolerance = 1e-12)
+
+  net_opts <- omopsimNetwork(
+    outDir = file.path(td, "net_opts"),
+    sites = c("eu_gp", "hospital_ehr"),
+    nPerSite = 25L,
+    mode = "coupled",
+    format = "parquet",
+    seed = 2022L,
+    threads = 1L,
+    negativeControlCount = 60L,
+    misclassification = TRUE,
+    unmeasuredConfounding = 0.0
+  )
+  expect_identical(net_opts$sites$eu_gp$bio_spec_sha256, net_opts$sites$hospital_ehr$bio_spec_sha256)
+  expect_false(identical(net_opts$sites$eu_gp$spec_sha256, net_opts$sites$hospital_ehr$spec_sha256))
+  cfg_txt <- paste(readLines(file.path(td, "net_opts", "eu_gp", "study.json")), collapse = "\n")
+  expect_match(cfg_txt, "\"negative_control_count\":\\s*60")
+  expect_match(cfg_txt, "\"unmeasured_confounding\":\\s*0\\.0")
+  expect_match(cfg_txt, "\"enabled\":\\s*true")
 })

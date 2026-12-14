@@ -442,6 +442,24 @@ pub fn generate_network(
     )
 }
 
+/// Optional clinical/lens overrides for [`generate_network_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NetworkClinicalOptions {
+    pub negative_control_count: usize,
+    pub misclassification: bool,
+    pub unmeasured_confounding: Option<f64>,
+}
+
+impl Default for NetworkClinicalOptions {
+    fn default() -> Self {
+        Self {
+            negative_control_count: 25,
+            misclassification: false,
+            unmeasured_confounding: None,
+        }
+    }
+}
+
 /// Generate a multi-site federated synthetic OMOP CDM network with optional declarative
 /// drug-to-outcome causal effects applied consistently across all sites.
 #[allow(clippy::too_many_arguments)]
@@ -461,6 +479,47 @@ pub fn generate_network_with_effects(
     parquet_subdir: Option<&str>,
     num_threads: Option<usize>,
     effects: &[DrugOutcomeEffectSpec],
+) -> Result<NetworkGenerationSummary, String> {
+    generate_network_with_options(
+        root_dir,
+        sites,
+        counts,
+        mode,
+        format,
+        cdm_version,
+        master_seed,
+        calendar_start,
+        calendar_end,
+        background_cloud_size,
+        athena_dir,
+        write_oracle,
+        parquet_subdir,
+        num_threads,
+        effects,
+        NetworkClinicalOptions::default(),
+    )
+}
+
+/// Generate a multi-site federated synthetic OMOP CDM network with optional declarative
+/// drug-to-outcome causal effects and clinical/observation-lens options applied across sites.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_network_with_options(
+    root_dir: &Path,
+    sites: &[String],
+    counts: &[usize],
+    mode: &str,
+    format: &str,
+    cdm_version: &str,
+    master_seed: u64,
+    calendar_start: &str,
+    calendar_end: &str,
+    background_cloud_size: usize,
+    athena_dir: Option<&Path>,
+    write_oracle: bool,
+    parquet_subdir: Option<&str>,
+    num_threads: Option<usize>,
+    effects: &[DrugOutcomeEffectSpec],
+    options: NetworkClinicalOptions,
 ) -> Result<NetworkGenerationSummary, String> {
     if sites.is_empty() {
         return Err("sites must be non-empty".to_string());
@@ -526,14 +585,27 @@ pub fn generate_network_with_effects(
             calendar_start,
             calendar_end,
             background_cloud_size,
-            25,
-            false,
+            options.negative_control_count,
+            options.misclassification,
             None,
             needs_int64,
             athena_dir,
         )?;
+        let mut needs_revalidation = false;
+        if let Some(uc) = options.unmeasured_confounding {
+            if !uc.is_finite() || uc < 0.0 {
+                return Err(format!(
+                    "unmeasured_confounding must be finite and >= 0.0, got {uc}"
+                ));
+            }
+            spec.clinical.unmeasured_confounding = uc;
+            needs_revalidation = true;
+        }
         if !effects.is_empty() {
             spec.clinical.effects = effects.to_vec();
+            needs_revalidation = true;
+        }
+        if needs_revalidation {
             spec.validate()?;
         }
 
@@ -920,6 +992,40 @@ mod tests {
             fs::read(base.join("coupled/hospital_ehr/parquet/oracle/oracle_person.parquet"))
                 .unwrap();
         assert_eq!(op_gp, op_ehr);
+
+        // Coupled mode with custom clinical/lens options preserves coupled bio invariant
+        let net_opts = generate_network_with_options(
+            &base.join("coupled_opts"),
+            &fwd_sites,
+            &[25, 25],
+            "coupled",
+            "parquet",
+            "5.4",
+            42,
+            "2016-01-01",
+            "2024-12-31",
+            200,
+            None,
+            true,
+            Some("parquet"),
+            Some(1),
+            &[],
+            NetworkClinicalOptions {
+                negative_control_count: 60,
+                misclassification: true,
+                unmeasured_confounding: Some(0.0),
+            },
+        )
+        .unwrap();
+        assert_eq!(net_opts.sites[0].bio_spec_sha256, net_opts.sites[1].bio_spec_sha256);
+        assert_ne!(net_opts.sites[0].spec_sha256, net_opts.sites[1].spec_sha256);
+        let spec_gp: SimulationSpec = serde_json::from_str(
+            &fs::read_to_string(base.join("coupled_opts/eu_gp/study.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec_gp.clinical.negative_control_count, 60);
+        assert_eq!(spec_gp.clinical.unmeasured_confounding, 0.0);
+        assert!(spec_gp.site.misclassification.enabled);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -19,7 +19,10 @@ omopsimNetwork(
   athenaDir = NULL,
   oracle = TRUE,
   threads = NULL,
-  effects = NULL
+  effects = NULL,
+  negativeControlCount = 25L,
+  misclassification = FALSE,
+  unmeasuredConfounding = NULL
 )
 }
 \arguments{
@@ -55,6 +58,16 @@ or non-negative base-10 digit string up to \code{2^64 - 1}).}
 lists with \code{drug}/\code{ingredient_concept_id}, \code{outcome}/\code{outcome_concept_id},
 \code{hr}/\code{log_hr}, and optional \code{baseline_annual_rate}) applied consistently across
 all sites.}
+
+\item{negativeControlCount}{Non-negative integer count of exact-null negative-control
+outcomes generated per site (default \code{25L}).}
+
+\item{misclassification}{Logical; whether to enable realistic per-archetype Layer-2
+coding misclassification (rule-out false positives, reverse miscoding, imperfect
+ascertainment; default \code{FALSE}).}
+
+\item{unmeasuredConfounding}{Optional non-negative numeric override for Layer-1
+unmeasured confounding (\code{NULL} keeps canonical archetype defaults / \code{0.5} in coupled mode).}
 }
 \value{
 An S3 \code{omopsim_network} object containing \verb{$root_dir}, \verb{$mode}, \verb{$format},

@@ -15,7 +15,7 @@ rust_generate_from_preset <- function(out_dir, n, site, cdm_version, seed_str, c
 rust_generate_from_config <- function(config_path, out_dir, write_oracle, threads) .Call(wrap__rust_generate_from_config, config_path, out_dir, write_oracle, threads)
 
 # Generate a multi-site federated synthetic OMOP CDM network directly in-process.
-rust_generate_network <- function(root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads, effects_json = NULL) .Call(wrap__rust_generate_network, root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads, effects_json)
+rust_generate_network <- function(root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads, effects_json = NULL, negative_control_count = NULL, misclassification = NULL, unmeasured_confounding = NULL) .Call(wrap__rust_generate_network, root_dir, sites, counts, mode, format, cdm_version, seed_str, cal_start, cal_end, bg_cloud, athena_dir, write_oracle, threads, effects_json, negative_control_count, misclassification, unmeasured_confounding)
 
 # Evaluate forward-conditioned Rao-Blackwellized Oracle risk in-process (zero CSV I/O).
 rust_evaluate_oracle_risk <- function(oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads) .Call(wrap__rust_evaluate_oracle_risk, oracle_dir, person_ids, start_days, outcome, horizon_days, intervention, peer_intervention, threads)
